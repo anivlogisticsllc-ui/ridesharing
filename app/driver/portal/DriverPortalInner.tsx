@@ -2,7 +2,7 @@
 
 "use client";
 
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useSession } from "next-auth/react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { TripMeter } from "@/components/driver/TripMeter";
@@ -334,6 +334,8 @@ export default function DriverPortalInner() {
 
   const [acceptedRides, setAcceptedRides] = useState<DriverRide[]>([]);
   const [completedRides, setCompletedRides] = useState<DriverRide[]>([]);
+  // Prevent an older polling response from restoring a locally completed ride.
+  const locallyCompletedRidesRef = useRef<Map<string, DriverRide>>(new Map());
   const [ridesLoading, setRidesLoading] = useState(true);
   const [ridesError, setRidesError] = useState<string | null>(null);
 
@@ -372,8 +374,28 @@ export default function DriverPortalInner() {
         throw new Error(msg);
       }
 
-      setAcceptedRides(data.accepted.map(normalizeRide));
-      setCompletedRides(data.completed.map(normalizeRide));
+      const serverCompleted = data.completed.map(normalizeRide);
+      const serverCompletedIds = new Set(serverCompleted.map((ride) => ride.rideId));
+      // Once the server confirms completion, its record becomes authoritative.
+      for (const rideId of locallyCompletedRidesRef.current.keys()) {
+        if (serverCompletedIds.has(rideId)) locallyCompletedRidesRef.current.delete(rideId);
+      }
+
+      const accepted = data.accepted
+        .map(normalizeRide)
+        .filter((ride) =>
+          (ride.status === "ACCEPTED" || ride.status === "IN_ROUTE") &&
+          !serverCompletedIds.has(ride.rideId) &&
+          !locallyCompletedRidesRef.current.has(ride.rideId)
+        );
+
+      const completed = [...serverCompleted];
+      for (const localRide of locallyCompletedRidesRef.current.values()) {
+        if (!serverCompletedIds.has(localRide.rideId)) completed.push(localRide);
+      }
+
+      setAcceptedRides(accepted);
+      setCompletedRides(completed);
       setRidesError(null);
     } catch (err) {
       const message = err instanceof Error ? err.message : "Could not load rides.";
@@ -649,6 +671,7 @@ export default function DriverPortalInner() {
           riderRequestedCompletionAt: null,
         };
 
+        locallyCompletedRidesRef.current.set(rideId, completedRide);
         setCompletedRides((prevCompleted) => {
           const withoutThis = prevCompleted.filter((r) => r.rideId !== rideId);
           return [completedRide, ...withoutThis];
@@ -759,6 +782,15 @@ export default function DriverPortalInner() {
 
   const today = useMemo(() => new Date(), []);
 
+  // Publish the vehicle position while at least one assigned ride is active.
+  // This component manages a single browser GPS watcher for the portal.
+  const vehicleTrackingRideIds = useMemo(
+    () => acceptedRides
+      .filter((ride) => ride.status === "ACCEPTED" || ride.status === "IN_ROUTE")
+      .map((ride) => ride.rideId),
+    [acceptedRides]
+  );
+
   const sortedAcceptedRides = useMemo(() => {
     const copy = [...acceptedRides];
     copy.sort((a, b) => {
@@ -828,6 +860,11 @@ export default function DriverPortalInner() {
             </div>
           ) : null}
         </section>
+
+        <VehicleLocationPublisher
+          rideIds={vehicleTrackingRideIds}
+          enabled={status === "authenticated" && (sessionRole === "DRIVER" || sessionRole === "BOTH")}
+        />
 
         {rideActionError ? (
           <section>
@@ -1266,6 +1303,117 @@ function ChatOverlay(props: { context: ActiveChatContext; onClose: () => void })
         </div>
         <iframe src={src} title="Driver chat" className="h-full w-full border-0" />
       </div>
+    </div>
+  );
+}
+
+/** Browser GPS publisher for the vehicle, independent of the trip meter. */
+function VehicleLocationPublisher({
+  rideIds,
+  enabled,
+}: {
+  rideIds: string[];
+  enabled: boolean;
+}) {
+  const rideIdsKey = [...new Set(rideIds.filter(Boolean))].sort().join("|");
+  const [gpsMessage, setGpsMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!enabled || !rideIdsKey) {
+      setGpsMessage(null);
+      return;
+    }
+
+    if (typeof navigator === "undefined" || !navigator.geolocation) {
+      setGpsMessage("Vehicle GPS is unavailable in this browser.");
+      return;
+    }
+
+    const ids = rideIdsKey.split("|");
+    const rejected = new Set<string>();
+    let disposed = false;
+    let inFlight = false;
+    let lastSentAt = 0;
+    const minIntervalMs = 5000;
+
+    async function publish(position: GeolocationPosition) {
+      if (disposed || inFlight || Date.now() - lastSentAt < minIntervalMs) return;
+
+      const { latitude, longitude, accuracy, heading, speed } = position.coords;
+      if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return;
+
+      inFlight = true;
+      lastSentAt = Date.now();
+
+      try {
+        for (const rideId of ids) {
+          if (disposed) break;
+          if (rejected.has(rideId)) continue;
+
+          const response = await fetch("/api/mobile/location/update", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              rideId,
+              source: "VEHICLE",
+              latitude,
+              longitude,
+              accuracyMeters: Number.isFinite(accuracy) && accuracy >= 0 ? accuracy : null,
+              headingDegrees: heading != null && Number.isFinite(heading) && heading >= 0 && heading <= 360 ? heading : null,
+              speedMetersSec: speed != null && Number.isFinite(speed) && speed >= 0 ? speed : null,
+            }),
+          });
+
+          if (!response.ok) {
+            const result = (await response.json().catch(() => null)) as { error?: string } | null;
+            console.warn("[vehicle GPS] Update rejected:", rideId, response.status, result?.error);
+            if (response.status === 403 || response.status === 404 || response.status === 409) {
+              rejected.add(rideId);
+            }
+            // A completed/cancelled ride may reject an in-flight GPS request.
+            // Stop publishing for that ride without showing a false GPS warning.
+            if (!disposed) {
+              if (response.status === 409) setGpsMessage(null);
+              else setGpsMessage(`Vehicle GPS update failed (HTTP ${response.status}).`);
+            }
+          } else if (!disposed) {
+            setGpsMessage(null);
+          }
+        }
+      } catch (error) {
+        console.warn("[vehicle GPS] Unable to publish position:", error);
+        if (!disposed) setGpsMessage("Vehicle GPS connection failed. Retrying.");
+      } finally {
+        inFlight = false;
+      }
+    }
+
+    const watchId = navigator.geolocation.watchPosition(
+      (position) => { void publish(position); },
+      (error) => {
+        if (disposed) return;
+        console.warn("[vehicle GPS] Browser location error:", error.message);
+        setGpsMessage(
+          error.code === 1
+            ? "Allow location access in your browser to share the vehicle position."
+            : `Vehicle GPS unavailable: ${error.message}`
+        );
+      },
+      { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
+    );
+
+    return () => {
+      disposed = true;
+      navigator.geolocation.clearWatch(watchId);
+    };
+  }, [enabled, rideIdsKey]);
+
+  if (!enabled || !rideIdsKey || !gpsMessage) return null;
+
+  return (
+    <div role="status" className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+      {gpsMessage}
     </div>
   );
 }

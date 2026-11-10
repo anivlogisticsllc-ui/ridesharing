@@ -199,38 +199,41 @@ model EmailVerificationToken {
 }
 
 model Ride {
-  id              String         @id @default(cuid())
-  driverId        String?
-  originCity      String
-  originLat       Float
-  originLng       Float
-  destinationCity String
-  destinationLat  Float
-  destinationLng  Float
-  departureTime   DateTime
-  distanceMiles   Float
-  vehicleMake     String?
-  vehicleModel    String?
-  vehicleColor    String?
-  licensePlate    String?
-  preferencesJson Json?
-  status          RideStatus     @default(OPEN)
-  createdAt       DateTime       @default(now())
-  updatedAt       DateTime       @updatedAt
-  riderId         String?
-  passengerCount  Int            @default(1)
-  totalPriceCents Int            @default(0)
-  tripCompletedAt DateTime?
-  tripStartedAt   DateTime?
-  clientRequestId String?        @unique
-  bookings        Booking[]
-  conversations   Conversation[]
-  disputes        Dispute[]
-  notifications   Notification[]
-  driver          User?          @relation("DriverRides", fields: [driverId], references: [id])
-  rider           User?          @relation("RiderRides", fields: [riderId], references: [id])
-  ridePayments    RidePayment[]
-  transactions    Transaction[]
+  id                  String                @id @default(cuid())
+  driverId            String?
+  originCity          String
+  originLat           Float
+  originLng           Float
+  destinationCity     String
+  destinationLat      Float
+  destinationLng      Float
+  departureTime       DateTime
+  distanceMiles       Float
+  vehicleMake         String?
+  vehicleModel        String?
+  vehicleColor        String?
+  licensePlate        String?
+  preferencesJson     Json?
+  status              RideStatus            @default(OPEN)
+  createdAt           DateTime              @default(now())
+  updatedAt           DateTime              @updatedAt
+  riderId             String?
+  passengerCount      Int                   @default(1)
+  totalPriceCents     Int                   @default(0)
+  tripCompletedAt     DateTime?
+  tripStartedAt       DateTime?
+  clientRequestId     String?               @unique
+  bookings            Booking[]
+  conversations       Conversation[]
+  disputes            Dispute[]
+  notifications       Notification[]
+  driver              User?                 @relation("DriverRides", fields: [driverId], references: [id])
+  rider               User?                 @relation("RiderRides", fields: [riderId], references: [id])
+  ridePayments        RidePayment[]
+  transactions        Transaction[]
+  riderLiveLocation   RiderLiveLocation?
+  vehicleLiveLocation VehicleLiveLocation?
+  locationHistory     RideLocationHistory[]
 
   @@index([driverId, status])
   @@index([riderId, status])
@@ -278,6 +281,52 @@ model Booking {
   @@index([originalPaymentType])
   @@index([cashNotPaidAt])
   @@index([cashNotPaidReason])
+}
+
+model RiderLiveLocation {
+  id             String   @id @default(cuid())
+  rideId         String   @unique
+  latitude       Float
+  longitude      Float
+  accuracyMeters Float?
+  headingDegrees Float?
+  speedMetersSec Float?
+  recordedAt     DateTime
+  updatedAt      DateTime @updatedAt
+
+  ride Ride @relation(fields: [rideId], references: [id], onDelete: Cascade)
+}
+
+model VehicleLiveLocation {
+  id             String   @id @default(cuid())
+  rideId         String   @unique
+  latitude       Float
+  longitude      Float
+  accuracyMeters Float?
+  headingDegrees Float?
+  speedMetersSec Float?
+  recordedAt     DateTime
+  updatedAt      DateTime @updatedAt
+
+  ride Ride @relation(fields: [rideId], references: [id], onDelete: Cascade)
+}
+
+model RideLocationHistory {
+  id             String         @id @default(cuid())
+  rideId         String
+  source         LocationSource
+  latitude       Float
+  longitude      Float
+  accuracyMeters Float?
+  headingDegrees Float?
+  speedMetersSec Float?
+  recordedAt     DateTime
+  createdAt      DateTime       @default(now())
+
+  ride Ride @relation(fields: [rideId], references: [id], onDelete: Cascade)
+
+  @@index([rideId, recordedAt])
+  @@index([createdAt])
 }
 
 model Conversation {
@@ -392,14 +441,15 @@ model RidePayment {
   paymentMethod         PaymentMethod?    @relation("RidePaymentPaymentMethod", fields: [paymentMethodId], references: [id])
   ride                  Ride              @relation(fields: [rideId], references: [id], onDelete: Cascade)
   rider                 User              @relation(fields: [riderId], references: [id], onDelete: Cascade)
-  tipAmountCents        Int?      @default(0)
+  tipAmountCents        Int?              @default(0)
   tipPercent            Int?
   tipSelectedAt         DateTime?
   tipChargedAt          DateTime?
-  stripeTipChargeId     String?   @unique
-  tipStatus             TipStatus @default(NOT_OFFERED)  
-  tipSkippedAt          DateTime?  
+  stripeTipChargeId     String?           @unique
+  tipStatus             TipStatus         @default(NOT_OFFERED)
+  tipSkippedAt          DateTime?
   tipEligibleUntil      DateTime?
+
   @@index([riderId])
   @@index([rideId])
   @@index([paymentMethodId])
@@ -689,4 +739,9 @@ enum TipStatus {
   SUCCEEDED
   FAILED
   SKIPPED
+}
+
+enum LocationSource {
+  RIDER
+  VEHICLE
 }

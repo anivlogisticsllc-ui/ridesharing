@@ -1,3 +1,4 @@
+
 {
   "expo": {
     "name": "mobile",
@@ -24,7 +25,15 @@
     "plugins": [
       "expo-router",
       "expo-status-bar",
-      "@react-native-community/datetimepicker"
+      "@react-native-community/datetimepicker",
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "HDRIVEN uses your location during an accepted ride to help your assigned driver find your pickup location and to show the vehicle's position.",
+          "isIosBackgroundLocationEnabled": false,
+          "isAndroidBackgroundLocationEnabled": false
+        }
+      ]
     ]
   }
 }
