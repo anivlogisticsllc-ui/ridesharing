@@ -234,10 +234,40 @@ model Ride {
   riderLiveLocation   RiderLiveLocation?
   vehicleLiveLocation VehicleLiveLocation?
   locationHistory     RideLocationHistory[]
+  meter               RideMeter?
 
   @@index([driverId, status])
   @@index([riderId, status])
   @@index([departureTime])
+}
+
+model RideMeter {
+  id     String @id @default(cuid())
+  rideId String @unique
+
+  // Pricing snapshot, in cents
+  baseFareCents  Int @default(300)
+  perMinuteCents Int @default(50)
+  perMileCents   Int @default(120)
+
+  // Authoritative meter readings
+  distanceMiles  Float @default(0)
+  elapsedSeconds Int   @default(0)
+  fareCents      Int   @default(0)
+
+  // Last accepted GPS observation used for meter mileage
+  lastLatitude      Float?
+  lastLongitude     Float?
+  lastGpsRecordedAt DateTime?
+
+  // Meter lifecycle
+  startedAt DateTime?
+  stoppedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  ride Ride @relation(fields: [rideId], references: [id], onDelete: Cascade)
 }
 
 model Booking {
