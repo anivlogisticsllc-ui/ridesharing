@@ -140,6 +140,8 @@ export default async function handler(
     //
     // VehicleLiveLocation is intentionally preserved.
     // RideLocationHistory is intentionally preserved.
+
+
     const updated = await prisma.$transaction(async (tx) => {
       const result = await tx.ride.updateMany({
         where: {
@@ -155,6 +157,30 @@ export default async function handler(
       });
 
       if (result.count === 1) {
+        // Initialize the authoritative meter.
+        await tx.rideMeter.create({
+          data: {
+            rideId: cleanRideId,
+
+            baseFareCents: 300,
+            perMinuteCents: 50,
+            perMileCents: 120,
+
+            distanceMiles: 0,
+            elapsedSeconds: 0,
+            fareCents: 300,
+
+            startedAt: now,
+            stoppedAt: null,
+
+            lastLatitude: null,
+            lastLongitude: null,
+            lastGpsRecordedAt: null,
+          },
+        });
+
+        // Stop separate rider GPS sharing.
+        // Preserve vehicle location and GPS history.
         await tx.riderLiveLocation.deleteMany({
           where: {
             rideId: cleanRideId,
