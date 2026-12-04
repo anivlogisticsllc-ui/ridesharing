@@ -1,195 +1,135 @@
-
- // mobile/services/liveLocation.ts
-
 import * as Location from "expo-location";
-
+import { AppState } from "react-native";
 import { apiRequest } from "./api";
 import { getAuthToken } from "./auth";
 
-type UpdateResponse = {
-  ok: boolean;
-  rideId?: string;
-  source?: "RIDER";
-  recordedAt?: string;
-  error?: string;
-};
+type Source = "RIDER" | "VEHICLE";
+type UpdateResponse = { ok: boolean; error?: string };
+const SEND_INTERVAL_MS = 5000;
+const REFRESH_INTERVAL_MS = 10000;
+const MAX_FIX_AGE_MS = 15000;
 
-let subscription: Location.LocationSubscription | null = null;
-let activeRideId: string | null = null;
+// Each publisher owns its requests and timers. A stopped session cannot
+// submit a new request after a permission prompt or GPS acquisition finishes.
+function createPublisher(source: Source) {
+  type Session = {
+    rideId: string;
+    watch: Location.LocationSubscription | null;
+    timer: ReturnType<typeof setInterval> | null;
+    sending: boolean;
+    acquiring: boolean;
+    lastSentAt: number;
+    lastWarningAt: number;
+  };
+  let session: Session | null = null;
 
-let generation = 0;
-let starting = false;
-let sending = false;
-let lastSentAt = 0;
-
-const MIN_SEND_INTERVAL_MS = 5000;
-
-export function stopRiderLiveLocation(): void {
-  generation += 1;
-  activeRideId = null;
-  starting = false;
-
-  subscription?.remove();
-  subscription = null;
-
-  // Requests already sent cannot be recalled.
-  // The backend rejects rider GPS updates after
-  // the ride enters IN_ROUTE or ends.
-}
-
-export async function startRiderLiveLocation(
-  rideId: string
-): Promise<void> {
-  const normalizedRideId = rideId.trim();
-
-  if (!normalizedRideId) return;
-
-  if (
-    activeRideId === normalizedRideId &&
-    (subscription || starting)
-  ) {
-    return;
+  function stop(): void {
+    const previous = session;
+    session = null;
+    previous?.watch?.remove();
+    if (previous?.timer) clearInterval(previous.timer);
+    // Backend ride-status checks reject any already submitted late updates.
   }
 
-  stopRiderLiveLocation();
-
-  const myGeneration = generation;
-  activeRideId = normalizedRideId;
-  starting = true;
-
-  try {
-    const existing =
-      await Location.getForegroundPermissionsAsync();
-
-    const permission = existing.granted
-      ? existing
-      : await Location.requestForegroundPermissionsAsync();
-
-    if (
-      !permission.granted ||
-      generation !== myGeneration
-    ) {
-      return;
+  async function start(rawRideId: string): Promise<void> {
+    const rideId = rawRideId.trim();
+    if (!rideId) return;
+    if (session?.rideId === rideId) return;
+    stop();
+    const current: Session = {
+      rideId, watch: null, timer: null, sending: false,
+      acquiring: false, lastSentAt: 0, lastWarningAt: 0,
+    };
+    session = current;
+    const isCurrent = () => session === current;
+    const isForeground = () => AppState.currentState === "active";
+    function warn(error: unknown) {
+      if (!isCurrent() || Date.now() - current.lastWarningAt < 60000) return;
+      current.lastWarningAt = Date.now();
+      console.warn(`[${source} GPS]`, error);
     }
 
-    const locationServicesEnabled =
-      await Location.hasServicesEnabledAsync();
-
-    if (
-      !locationServicesEnabled ||
-      generation !== myGeneration
-    ) {
-      return;
+    async function send(position: Location.LocationObject): Promise<void> {
+      if (!isCurrent() || !isForeground() || current.sending) return;
+      if (Date.now() - current.lastSentAt < SEND_INTERVAL_MS) return;
+      const age = Date.now() - position.timestamp;
+      const { latitude, longitude, accuracy, heading, speed } = position.coords;
+      if (!Number.isFinite(age) || age < -5000 || age > MAX_FIX_AGE_MS ||
+          !Number.isFinite(latitude) || Math.abs(latitude) > 90 ||
+          !Number.isFinite(longitude) || Math.abs(longitude) > 180) return;
+      current.sending = true;
+      try {
+        const token = await getAuthToken();
+        if (!isCurrent()) return;
+        if (!token) { stop(); return; }
+        if (!isForeground() || Date.now() - position.timestamp > MAX_FIX_AGE_MS) return;
+        const result = await apiRequest<UpdateResponse>("/api/mobile/location/update", {
+          method: "POST", token,
+          body: {
+            rideId, source, latitude, longitude,
+            accuracyMeters: accuracy != null && Number.isFinite(accuracy) && accuracy >= 0 ? accuracy : null,
+            headingDegrees: heading != null && Number.isFinite(heading) && heading >= 0 && heading <= 360 ? heading : null,
+            speedMetersSec: speed != null && Number.isFinite(speed) && speed >= 0 ? speed : null,
+          },
+        });
+        if (!result.ok) throw new Error(result.error || "Location update failed.");
+        current.lastSentAt = Date.now();
+      } catch (error) {
+        if (!isCurrent()) return;
+        if (error instanceof Error && /location sharing has stopped/i.test(error.message)) {
+          stop();
+        } else warn(error);
+      } finally { current.sending = false; }
     }
 
-    const watch = await Location.watchPositionAsync(
-      {
-        accuracy: Location.Accuracy.Balanced,
-        timeInterval: MIN_SEND_INTERVAL_MS,
-        distanceInterval: 10,
-      },
-      (position) => {
-        if (
-          generation !== myGeneration ||
-          activeRideId !== normalizedRideId
-        ) {
-          return;
-        }
+    async function acquireFreshPosition(): Promise<void> {
+      if (!isCurrent() || !isForeground() || current.acquiring) return;
+      current.acquiring = true;
+      try {
+        // Obtain a new fix, including while stationary. Never renew a cached
+        // coordinate's server timestamp just to hide a stale GPS signal.
+        const position = await Location.getCurrentPositionAsync({
+          accuracy: source === "VEHICLE" ? Location.Accuracy.High : Location.Accuracy.Balanced,
+        });
+        await send(position);
+      } catch (error) { warn(error); }
+      finally { current.acquiring = false; }
+    }
 
-        if (
-          sending ||
-          Date.now() - lastSentAt < MIN_SEND_INTERVAL_MS
-        ) {
-          return;
-        }
-
-        const {
-          latitude,
-          longitude,
-          accuracy,
-          heading,
-          speed,
-        } = position.coords;
-
-        if (
-          !Number.isFinite(latitude) ||
-          !Number.isFinite(longitude)
-        ) {
-          return;
-        }
-
-        sending = true;
-        lastSentAt = Date.now();
-
-        void (async () => {
-          try {
-            const token = await getAuthToken();
-
-            if (
-              !token ||
-              generation !== myGeneration
-            ) {
-              return;
-            }
-
-            await apiRequest<UpdateResponse>(
-              "/api/mobile/location/update",
-              {
-                method: "POST",
-                token,
-                body: {
-                  rideId: normalizedRideId,
-                  source: "RIDER",
-                  latitude,
-                  longitude,
-                  accuracyMeters:
-                    accuracy != null &&
-                    Number.isFinite(accuracy) &&
-                    accuracy >= 0
-                      ? accuracy
-                      : null,
-                  headingDegrees:
-                    heading != null &&
-                    Number.isFinite(heading) &&
-                    heading >= 0 &&
-                    heading <= 360
-                      ? heading
-                      : null,
-                  speedMetersSec:
-                    speed != null &&
-                    Number.isFinite(speed) &&
-                    speed >= 0
-                      ? speed
-                      : null,
-                },
-              }
-            );
-          } catch (error) {
-            console.warn(
-              "[rider GPS] Location update failed:",
-              error
-            );
-          } finally {
-            sending = false;
-          }
-        })();
+    try {
+      const existing = await Location.getForegroundPermissionsAsync();
+      if (!isCurrent()) return;
+      const permission = existing.granted ? existing : await Location.requestForegroundPermissionsAsync();
+      if (!isCurrent()) return;
+      if (!permission.granted) { warn("Location permission is required for trip sharing."); stop(); return; }
+      const enabled = await Location.hasServicesEnabledAsync();
+      if (!isCurrent()) return;
+      if (!enabled) { warn("Location services are disabled."); stop(); return; }
+      current.timer = setInterval(() => { void acquireFreshPosition(); }, REFRESH_INTERVAL_MS);
+      void acquireFreshPosition();
+      try {
+        const watch = await Location.watchPositionAsync({
+          accuracy: source === "VEHICLE" ? Location.Accuracy.High : Location.Accuracy.Balanced,
+          timeInterval: SEND_INTERVAL_MS,
+          distanceInterval: 0,
+        }, position => { void send(position); });
+        if (!isCurrent()) { watch.remove(); return; }
+        current.watch = watch;
+      } catch (error) {
+        // Periodic fresh acquisition remains available if watch setup fails.
+        warn(error);
       }
-    );
-
-    if (generation !== myGeneration) {
-      watch.remove();
-      return;
-    }
-
-    subscription = watch;
-  } catch (error) {
-    console.warn(
-      "[rider GPS] Unable to start location tracking:",
-      error
-    );
-  } finally {
-    if (generation === myGeneration) {
-      starting = false;
+    } catch (error) {
+      warn(error);
+      if (isCurrent()) stop();
     }
   }
+  return { start, stop };
 }
+
+const riderPublisher = createPublisher("RIDER");
+const vehiclePublisher = createPublisher("VEHICLE");
+export const startRiderLiveLocation = riderPublisher.start;
+export const stopRiderLiveLocation = riderPublisher.stop;
+export const startVehicleLiveLocation = vehiclePublisher.start;
+export const stopVehicleLiveLocation = vehiclePublisher.stop;

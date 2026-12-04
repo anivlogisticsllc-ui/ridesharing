@@ -1,0 +1,32 @@
+
+import { Text, View } from "react-native";
+
+type Props = {
+  location: { latitude: number; longitude: number } | null;
+  height?: number;
+};
+
+// Native placeholder. Web uses VehicleTrackingMap.web.tsx.
+// A native map requires a separate Expo-compatible implementation.
+export default function VehicleTrackingMap({ location, height = 280 }: Props) {
+  return (
+    <View
+      style={{
+        height,
+        borderRadius: 14,
+        backgroundColor: "#e5e7eb",
+        padding: 16,
+        justifyContent: "center",
+      }}
+    >
+      <Text style={{ color: "#374151" }}>
+        {location
+          ? `Vehicle location: ${location.latitude.toFixed(5)}, ${location.longitude.toFixed(5)}`
+          : "Waiting for vehicle location..."}
+      </Text>
+      <Text style={{ color: "#6b7280", marginTop: 8 }}>
+        Native map view is not yet configured. Open the web app to view the map.
+      </Text>
+    </View>
+  );
+}

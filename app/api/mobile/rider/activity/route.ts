@@ -2,17 +2,12 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { jwtVerify } from "jose";
-import { RideStatus } from "@prisma/client";
+import { BookingStatus, RideStatus } from "@prisma/client";
 
 import { prisma } from "@/lib/prisma";
 
-const JWT_SECRET = process.env.MOBILE_JWT_SECRET;
-
-if (!JWT_SECRET) {
-  throw new Error("MOBILE_JWT_SECRET is not configured");
-}
-
-const secret = new TextEncoder().encode(JWT_SECRET);
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "http://localhost:8081",
@@ -20,12 +15,6 @@ const corsHeaders = {
   "Access-Control-Allow-Methods": "GET,OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
   "Cache-Control": "no-store, max-age=0",
-};
-
-type MobileJwtPayload = {
-  sub?: string;
-  role?: string;
-  email?: string;
 };
 
 type ActiveRide = {
@@ -48,279 +37,192 @@ type ApiResponse =
       error: string;
     };
 
-async function getMobileUserId(
-  req: NextRequest
-): Promise<string | null> {
-  const authHeader =
-    req.headers.get("authorization") || "";
+function respond(body: ApiResponse, status = 200) {
+  return NextResponse.json(body, {
+    status,
+    headers: corsHeaders,
+  });
+}
 
-  if (!authHeader.startsWith("Bearer ")) {
+async function getMobileRiderId(
+  req: NextRequest,
+  secret: Uint8Array
+): Promise<string | null> {
+  const authorization = req.headers.get("authorization") ?? "";
+
+  if (!authorization.startsWith("Bearer ")) {
     return null;
   }
 
-  const token = authHeader
-    .slice("Bearer ".length)
-    .trim();
+  const token = authorization.slice("Bearer ".length).trim();
 
   if (!token) {
     return null;
   }
 
   try {
-    const verified = await jwtVerify(
-      token,
-      secret
-    );
+    const { payload } = await jwtVerify(token, secret);
 
-    const payload =
-      verified.payload as MobileJwtPayload;
+    if (
+      payload.role !== "RIDER" ||
+      typeof payload.sub !== "string" ||
+      !payload.sub
+    ) {
+      return null;
+    }
 
-    return typeof payload.sub === "string" &&
-      payload.sub
-      ? payload.sub
-      : null;
+    return payload.sub;
   } catch {
     return null;
   }
 }
 
-function ridePriority(
-  rideStatus: RideStatus
-): number {
-  if (
-    rideStatus === RideStatus.IN_ROUTE
-  ) {
-    return 20;
-  }
-
-  if (
-    rideStatus === RideStatus.ACCEPTED
-  ) {
-    return 10;
-  }
-
+function ridePriority(status: string): number {
+  if (status === RideStatus.IN_ROUTE) return 20;
+  if (status === RideStatus.ACCEPTED) return 10;
   return 0;
 }
 
-export async function OPTIONS() {
+export function OPTIONS() {
   return new NextResponse(null, {
     status: 204,
     headers: corsHeaders,
   });
 }
 
-export async function GET(
-  req: NextRequest
-) {
+export async function GET(req: NextRequest) {
   try {
-    const riderId =
-      await getMobileUserId(req);
+    const jwtSecret = process.env.MOBILE_JWT_SECRET;
 
-    if (!riderId) {
-      return NextResponse.json<ApiResponse>(
-        {
-          ok: false,
-          error: "Not authenticated",
-        },
-        {
-          status: 401,
-          headers: corsHeaders,
-        }
+    if (!jwtSecret) {
+      console.error(
+        "[mobile/rider/activity] MOBILE_JWT_SECRET is not configured"
+      );
+
+      return respond(
+        { ok: false, error: "Mobile authentication is unavailable." },
+        500
       );
     }
 
-    /*
-     * We only need active/accepted rides here.
-     *
-     * Do NOT load:
-     * - completed ride history
-     * - disputes
-     * - refunds
-     * - RidePayment records
-     * - tip information
-     * - fare breakdowns
-     *
-     * Those belong in /api/mobile/rider/bookings.
-     */
-    const bookings =
-      await prisma.booking.findMany({
-        where: {
-          riderId,
-          ride: {
-            status: {
-              in: [
-                RideStatus.ACCEPTED,
-                RideStatus.IN_ROUTE,
-              ],
-            },
-          },
-        },
-        orderBy: {
-          createdAt: "desc",
-        },
-        take: 5,
-        select: {
-          id: true,
-          status: true,
+    const riderId = await getMobileRiderId(
+      req,
+      new TextEncoder().encode(jwtSecret)
+    );
 
-          conversation: {
-            select: {
-              id: true,
-            },
-          },
+    if (!riderId) {
+      return respond(
+        { ok: false, error: "Not authenticated as a rider." },
+        401
+      );
+    }
 
-          ride: {
-            select: {
-              id: true,
-              status: true,
-              departureTime: true,
-              tripStartedAt: true,
-            },
-          },
-        },
-      });
-
-    /*
-     * Normally the rider's active trip has a Booking.
-     *
-     * We still preserve support for ride-only records
-     * because your existing bookings endpoint supports them.
-     */
-    const rideOnly =
-      await prisma.ride.findMany({
-        where: {
-          riderId,
+    const bookings = await prisma.booking.findMany({
+      where: {
+        riderId,
+        status: BookingStatus.ACCEPTED,
+        ride: {
           status: {
-            in: [
-              RideStatus.ACCEPTED,
-              RideStatus.IN_ROUTE,
-            ],
-          },
-          bookings: {
-            none: {},
+            in: [RideStatus.ACCEPTED, RideStatus.IN_ROUTE],
           },
         },
-        orderBy: {
-          createdAt: "desc",
+      },
+      orderBy: {
+        createdAt: "desc",
+      },
+      take: 5,
+      select: {
+        id: true,
+        status: true,
+        conversation: {
+          select: {
+            id: true,
+          },
         },
-        take: 5,
-        select: {
-          id: true,
-          status: true,
-          departureTime: true,
-          tripStartedAt: true,
+        ride: {
+          select: {
+            id: true,
+            status: true,
+            departureTime: true,
+            tripStartedAt: true,
+          },
         },
-      });
+      },
+    });
+
+    const rideOnly = await prisma.ride.findMany({
+      where: {
+        riderId,
+        status: {
+          in: [RideStatus.ACCEPTED, RideStatus.IN_ROUTE],
+        },
+        bookings: {
+          none: {},
+        },
+      },
+      orderBy: {
+        createdAt: "desc",
+      },
+      take: 5,
+      select: {
+        id: true,
+        status: true,
+        departureTime: true,
+        tripStartedAt: true,
+      },
+    });
 
     const candidates: ActiveRide[] = [
       ...bookings.map(
         (booking): ActiveRide => ({
           rideId: booking.ride.id,
           bookingId: booking.id,
-
-          bookingStatus: String(
-            booking.status
-          ),
-
-          rideStatus: String(
-            booking.ride.status
-          ),
-
-          conversationId:
-            booking.conversation?.id ??
-            null,
-
-          departureTime:
-            booking.ride.departureTime.toISOString(),
-
+          bookingStatus: booking.status,
+          rideStatus: booking.ride.status,
+          conversationId: booking.conversation?.id ?? null,
+          departureTime: booking.ride.departureTime.toISOString(),
           tripStartedAt:
-            booking.ride.tripStartedAt
-              ? booking.ride.tripStartedAt.toISOString()
-              : null,
+            booking.ride.tripStartedAt?.toISOString() ?? null,
         })
       ),
-
       ...rideOnly.map(
         (ride): ActiveRide => ({
           rideId: ride.id,
           bookingId: null,
-
-          bookingStatus: "PENDING",
-
-          rideStatus: String(
-            ride.status
-          ),
-
+          bookingStatus: BookingStatus.PENDING,
+          rideStatus: ride.status,
           conversationId: null,
-
-          departureTime:
-            ride.departureTime.toISOString(),
-
-          tripStartedAt:
-            ride.tripStartedAt
-              ? ride.tripStartedAt.toISOString()
-              : null,
+          departureTime: ride.departureTime.toISOString(),
+          tripStartedAt: ride.tripStartedAt?.toISOString() ?? null,
         })
       ),
     ];
 
-    /*
-     * IN_ROUTE always wins over ACCEPTED.
-     *
-     * If multiple rides somehow have the same priority,
-     * prefer the most recently scheduled one.
-     */
+    // Preserve the existing selection order:
+    // IN_ROUTE first, then the latest departure within each status.
     candidates.sort((a, b) => {
       const priorityDifference =
-        ridePriority(
-          b.rideStatus as RideStatus
-        ) -
-        ridePriority(
-          a.rideStatus as RideStatus
-        );
+        ridePriority(b.rideStatus) - ridePriority(a.rideStatus);
 
       if (priorityDifference !== 0) {
         return priorityDifference;
       }
 
       return (
-        new Date(
-          b.departureTime
-        ).getTime() -
-        new Date(
-          a.departureTime
-        ).getTime()
+        Date.parse(b.departureTime) - Date.parse(a.departureTime)
       );
     });
 
-    const activeRide =
-      candidates[0] ?? null;
+    return respond({
+      ok: true,
+      activeRide: candidates[0] ?? null,
+    });
+  } catch (error) {
+    console.error("[mobile/rider/activity] GET failed:", error);
 
-    return NextResponse.json<ApiResponse>(
-      {
-        ok: true,
-        activeRide,
-      },
-      {
-        headers: corsHeaders,
-      }
-    );
-  } catch (err) {
-    console.error(
-      "[mobile/rider/activity] error:",
-      err
-    );
-
-    return NextResponse.json<ApiResponse>(
-      {
-        ok: false,
-        error:
-          "Failed to load rider activity",
-      },
-      {
-        status: 500,
-        headers: corsHeaders,
-      }
+    return respond(
+      { ok: false, error: "Failed to load rider activity." },
+      500
     );
   }
 }

@@ -1,7 +1,7 @@
 // pages/api/driver/book-ride.ts
 
 import type { NextApiRequest, NextApiResponse } from "next";
-import { getServerSession } from "next-auth/next";
+import { getDriverRouteUser, prepareDriverRoute } from "@/lib/mobile/driverRouteAuth";
 import {
   BookingStatus,
   PaymentType,
@@ -10,7 +10,6 @@ import {
   UserRole,
 } from "@prisma/client";
 
-import { authOptions } from "../auth/[...nextauth]";
 import { prisma } from "@/lib/prisma";
 import { stripe } from "@/lib/stripe";
 import { guardMembership } from "@/lib/guardMembership";
@@ -20,6 +19,8 @@ type Resp =
       ok: true;
       rideId: string;
       bookingId: string;
+      conversationId: string;
+      presetMessage: string;
       payment?: {
         method: "CARD" | "CASH";
         authorizedAmountCents?: number;
@@ -34,6 +35,10 @@ type Resp =
 type BookRideBody = {
   rideId?: string;
 };
+
+function firstName(value: string | null | undefined, fallback: string) {
+  return value?.trim().split(/\s+/)[0] || fallback;
+}
 
 const AUTH_RECHECK_AFTER_MS = 4 * 24 * 60 * 60 * 1000;
 
@@ -124,8 +129,10 @@ export default async function handler(
   req: NextApiRequest,
   res: NextApiResponse<Resp>
 ) {
+  if (prepareDriverRoute(req, res)) return;
+
   if (req.method !== "POST") {
-    res.setHeader("Allow", "POST");
+    res.setHeader("Allow", "POST, OPTIONS");
 
     return res.status(405).json({
       ok: false,
@@ -134,18 +141,7 @@ export default async function handler(
   }
 
   try {
-    const session = await getServerSession(
-      req,
-      res,
-      authOptions
-    );
-
-    const user = session?.user as
-      | {
-          id?: string;
-          role?: UserRole | string;
-        }
-      | undefined;
+    const user = await getDriverRouteUser(req, res);
 
     const driverId =
       typeof user?.id === "string"
@@ -208,6 +204,10 @@ export default async function handler(
           "Membership required.",
       });
     }
+
+    const driverUser = await prisma.user.findUnique({
+      where: { id: driverId }, select: { name: true },
+    });
 
     const body =
       (req.body ?? {}) as BookRideBody;
@@ -575,7 +575,7 @@ export default async function handler(
      * Only mark the ride ACCEPTED after CARD payment
      * preparation succeeds. CASH can proceed immediately.
      */
-    await prisma.$transaction(
+    const conversation = await prisma.$transaction(
       async (tx) => {
         await tx.ride.update({
           where: {
@@ -597,6 +597,13 @@ export default async function handler(
               BookingStatus.ACCEPTED,
           },
         });
+
+        return tx.conversation.upsert({
+          where: { bookingId: booking.id },
+          update: {},
+          create: { rideId: ride.id, driverId, riderId, bookingId: booking.id },
+          select: { id: true },
+        });
       }
     );
 
@@ -604,6 +611,8 @@ export default async function handler(
       ok: true,
       rideId: ride.id,
       bookingId: booking.id,
+      conversationId: conversation.id,
+      presetMessage: `Hi ${firstName(booking.rider?.name, "there")}, this is ${firstName(driverUser?.name, "your driver")}. I will be at your location in 10 minutes.`,
       ...(paymentResponse
         ? {
             payment:

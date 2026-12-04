@@ -1,12 +1,10 @@
-
- // mobile/app/rider/_layout.tsx
+// mobile/app/rider/_layout.tsx
 
 import { Stack, usePathname, useRouter } from "expo-router";
 import { useEffect, useRef } from "react";
 
 import { apiRequest } from "../../services/api";
 import { getAuthToken } from "../../services/auth";
-
 import {
   startRiderLiveLocation,
   stopRiderLiveLocation,
@@ -23,14 +21,8 @@ type RiderActivity = {
 };
 
 type RiderActivityResponse =
-  | {
-      ok: true;
-      activeRide: RiderActivity | null;
-    }
-  | {
-      ok: false;
-      error: string;
-    };
+  | { ok: true; activeRide: RiderActivity | null }
+  | { ok: false; error: string };
 
 type ChatNotification = {
   conversationId: string;
@@ -49,46 +41,39 @@ type ChatNotificationsResponse =
       totalUnread: number;
       notifications: ChatNotification[];
     }
-  | {
-      ok: false;
-      error: string;
-    };
+  | { ok: false; error: string };
 
 export default function RiderLayout() {
   const router = useRouter();
   const pathname = usePathname();
 
-  const seenRideStateRef =
-    useRef<Map<string, string>>(new Map());
-
-  const seenMessageRef =
-    useRef<Set<string>>(new Set());
-
-  const busyRef = useRef(false);
-
+  const seenRideStateRef = useRef(new Map<string, string>());
+  const seenMessageRef = useRef(new Set<string>());
   const pathnameRef = useRef(pathname);
+
   pathnameRef.current = pathname;
 
   useEffect(() => {
     let cancelled = false;
+    let busy = false;
 
     async function checkRiderActivity() {
-      if (busyRef.current) return;
-
-      busyRef.current = true;
+      if (cancelled || busy) return;
+      busy = true;
 
       try {
         const token = await getAuthToken();
+        if (cancelled) return;
 
-        if (!token || cancelled) {
-          if (!token) {
-            stopRiderLiveLocation();
-          }
+        if (!token) {
+          stopRiderLiveLocation();
+          seenRideStateRef.current.clear();
+          seenMessageRef.current.clear();
           return;
         }
 
-        const [activityResult, notificationsResult] =
-          await Promise.all([
+        const [activityRequest, notificationsRequest] =
+          await Promise.allSettled([
             apiRequest<RiderActivityResponse>(
               "/api/mobile/rider/activity",
               { token }
@@ -101,131 +86,101 @@ export default function RiderLayout() {
 
         if (cancelled) return;
 
-        const currentPathname = pathnameRef.current;
+        const activityResult =
+          activityRequest.status === "fulfilled"
+            ? activityRequest.value
+            : null;
 
-        const isTripScreen =
-          currentPathname.startsWith("/rider/trip/");
+        const notificationsResult =
+          notificationsRequest.status === "fulfilled"
+            ? notificationsRequest.value
+            : null;
 
-        const isChatScreen =
-          currentPathname.startsWith("/rider/chat/");
+        const activeRide =
+          activityResult?.ok ? activityResult.activeRide : null;
 
-        const isReceiptScreen =
-          currentPathname.startsWith("/rider/receipt/");
-
-        const canAutoNavigate =
-          !isTripScreen &&
-          !isChatScreen &&
-          !isReceiptScreen;
-
-        // Manage rider GPS independently of navigation.
-        if (activityResult.ok) {
-          const activeRide = activityResult.activeRide;
-
+        // Rider GPS runs before meter start and stops afterward.
+        if (activityResult?.ok) {
           if (
             activeRide?.rideStatus === "ACCEPTED" &&
             !activeRide.tripStartedAt
           ) {
-            void startRiderLiveLocation(
-              activeRide.rideId
-            );
+            void startRiderLiveLocation(activeRide.rideId);
           } else {
             stopRiderLiveLocation();
           }
         }
 
-        // Highest priority: unread driver messages.
-        if (
-          canAutoNavigate &&
-          notificationsResult.ok
-        ) {
-          const unreadDriverMessage =
-            notificationsResult.notifications.find(
-              (item) =>
-                item.rideId &&
-                (item.rideStatus === "ACCEPTED" ||
-                  item.rideStatus === "IN_ROUTE") &&
-                item.unreadCount > 0 &&
-                item.senderType === "DRIVER" &&
-                item.latestMessageId &&
-                !seenMessageRef.current.has(
-                  item.latestMessageId
-                )
+        const currentPath = pathnameRef.current.replace(/\/+$/, "");
+
+        const navigationProtected =
+          currentPath === "/rider/chat" ||
+          currentPath.startsWith("/rider/chat/") ||
+          currentPath === "/rider/receipt" ||
+          currentPath.startsWith("/rider/receipt/");
+
+        if (navigationProtected) return;
+
+        const hasActiveRide =
+          activeRide &&
+          (activeRide.rideStatus === "ACCEPTED" ||
+            activeRide.rideStatus === "IN_ROUTE");
+
+        // Acceptance and meter start each trigger navigation.
+        if (hasActiveRide) {
+          const targetPath =
+            `/rider/trip/${encodeURIComponent(activeRide.rideId)}`;
+
+          const currentState =
+            `${activeRide.bookingStatus}:${activeRide.rideStatus}`;
+
+          const previousState =
+            seenRideStateRef.current.get(activeRide.rideId);
+
+          if (previousState !== currentState) {
+            seenRideStateRef.current.set(
+              activeRide.rideId,
+              currentState
             );
 
-          if (
-            unreadDriverMessage?.rideId &&
-            unreadDriverMessage.latestMessageId
-          ) {
-            seenMessageRef.current.add(
-              unreadDriverMessage.latestMessageId
-            );
-
-            router.replace(
-              `/rider/trip/${encodeURIComponent(
-                unreadDriverMessage.rideId
-              )}`
-            );
+            if (currentPath !== targetPath) {
+              router.replace(targetPath);
+            }
 
             return;
           }
         }
 
-        if (!activityResult.ok) {
-          return;
-        }
-
-        const activeRide = activityResult.activeRide;
-
-        if (!activeRide) {
-          return;
-        }
-
-        const currentState =
-          `${activeRide.bookingStatus}:${activeRide.rideStatus}`;
-
-        const previousState =
-          seenRideStateRef.current.get(
-            activeRide.rideId
+        // Preserve navigation triggered by a new driver message.
+        if (notificationsResult?.ok) {
+          const message = notificationsResult.notifications.find(
+            (item) =>
+              item.rideId &&
+              (item.rideStatus === "ACCEPTED" ||
+                item.rideStatus === "IN_ROUTE") &&
+              item.unreadCount > 0 &&
+              item.senderType === "DRIVER" &&
+              item.latestMessageId &&
+              !seenMessageRef.current.has(item.latestMessageId)
           );
 
-        // First time observing an active ride.
-        if (!previousState) {
-          seenRideStateRef.current.set(
-            activeRide.rideId,
-            currentState
-          );
+          if (message?.rideId && message.latestMessageId) {
+            seenMessageRef.current.add(message.latestMessageId);
 
-          if (canAutoNavigate) {
-            router.replace(
-              `/rider/trip/${encodeURIComponent(
-                activeRide.rideId
-              )}`
-            );
-          }
+            const targetPath =
+              `/rider/trip/${encodeURIComponent(message.rideId)}`;
 
-          return;
-        }
-
-        // Redirect when ride state changes.
-        if (previousState !== currentState) {
-          seenRideStateRef.current.set(
-            activeRide.rideId,
-            currentState
-          );
-
-          if (canAutoNavigate) {
-            router.replace(
-              `/rider/trip/${encodeURIComponent(
-                activeRide.rideId
-              )}`
-            );
+            if (currentPath !== targetPath) {
+              router.replace(targetPath);
+            }
           }
         }
-      } catch {
-        // GPS and activity errors must not block
-        // the rider's normal navigation.
+      } catch (error) {
+        if (!cancelled) {
+          console.error("Failed to check rider activity:", error);
+        }
       } finally {
-        busyRef.current = false;
+        busy = false;
       }
     }
 
@@ -242,11 +197,5 @@ export default function RiderLayout() {
     };
   }, [router]);
 
-  return (
-    <Stack
-      screenOptions={{
-        headerShown: false,
-      }}
-    />
-  );
+  return <Stack screenOptions={{ headerShown: false }} />;
 }

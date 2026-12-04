@@ -138,7 +138,6 @@ export default function RiderChatScreen() {
       }
 
       setDraft("");
-      setDraft("");
       setMessages((current) => [...current, data.message]);
 
       setTimeout(() => {

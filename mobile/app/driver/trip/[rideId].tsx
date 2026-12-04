@@ -1,0 +1,784 @@
+//mobile/app/driver/trip/[rideId].tsx
+
+import { useEffect, useRef, useState } from "react";
+import { useLocalSearchParams, useRouter } from "expo-router";
+import {
+  ActivityIndicator,
+  Pressable,
+  ScrollView,
+  Text,
+  View,
+} from "react-native";
+
+import { apiRequest } from "../../../services/api";
+import { getAuthToken } from "../../../services/auth";
+import { startVehicleLiveLocation, stopVehicleLiveLocation } from "../../../services/liveLocation";
+import DriverBookingChatModal from "../../../components/DriverBookingChatModal";
+import DriverActionButton from "../../../components/DriverActionButton";
+import VehicleTrackingMap from "../../../components/VehicleTrackingMap";
+
+// Show a GPS warning only after this long without a fresh position.
+const GPS_WARNING_DELAY_MS = 60_000;
+
+type DriverMeter = {
+  rideId: string;
+  elapsedSeconds: number;
+  distanceMiles: number;
+  fareCents: number;
+  running: boolean;
+  startedAt: string;
+  stoppedAt: string | null;
+};
+
+type DriverPayment = {
+  status: string;
+  paymentType: string | null;
+  tipStatus: string | null;
+  tipAmountCents: number;
+  tipPercent: number | null;
+  capturedAt: string | null;
+  totalChargedCents: number | null;
+};
+
+type DriverRide = {
+  rideId: string;
+  originCity: string;
+  destinationCity: string;
+  departureTime: string;
+  status: string;
+  riderName: string | null;
+  riderPublicId: string | null;
+  bookingId: string | null;
+  paymentType: string | null;
+  cashDiscountBps: number | null;
+  conversationId: string | null;
+  unreadCount: number;
+  tripStartedAt: string | null;
+  tripCompletedAt: string | null;
+  distanceMiles: number | null;
+  fareCents: number;
+  meter?: DriverMeter | null;
+  payment?: DriverPayment | null;
+};
+
+type DriverActivityResponse =
+  | {
+      ok: true;
+      activeRide: DriverRide | null;
+      accepted: DriverRide[];
+      completed: DriverRide[];
+    }
+  | { ok: false; error: string };
+
+type LocationSource = "RIDER" | "VEHICLE";
+
+type LocationPoint = {
+  source: LocationSource;
+  latitude: number;
+  longitude: number;
+  recordedAt: string;
+};
+
+type LiveLocationResponse =
+  | {
+      ok: true;
+      rideId: string;
+      rideStatus: string;
+      trackingActive: boolean;
+      locations: LocationPoint[];
+      lastKnownLocations?: LocationPoint[];
+    }
+  | { ok: false; error: string };
+
+type Position = {
+  latitude: number;
+  longitude: number;
+};
+
+function formatMoney(cents: number) {
+  return `$${(cents / 100).toFixed(2)}`;
+}
+
+function formatDuration(seconds: number) {
+  const total = Math.max(0, Math.floor(seconds));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const remainder = total % 60;
+
+  const minutesLabel = String(minutes).padStart(2, "0");
+  const secondsLabel = String(remainder).padStart(2, "0");
+
+  return hours > 0
+    ? `${hours}:${minutesLabel}:${secondsLabel}`
+    : `${minutesLabel}:${secondsLabel}`;
+}
+
+function DetailRow({
+  label,
+  value,
+}: {
+  label: string;
+  value: string;
+}) {
+  return (
+    <View
+      style={{
+        padding: 14,
+        borderWidth: 1,
+        borderColor: "#e5e7eb",
+        borderRadius: 12,
+        backgroundColor: "#ffffff",
+        marginBottom: 10,
+      }}
+    >
+      <Text style={{ fontSize: 12, color: "#6b7280" }}>
+        {label}
+      </Text>
+
+      <Text
+        style={{
+          fontSize: 16,
+          color: "#111827",
+          fontWeight: "600",
+          marginTop: 4,
+        }}
+      >
+        {value}
+      </Text>
+    </View>
+  );
+}
+
+export default function DriverTripDetailsScreen() {
+  const router = useRouter();
+  const params = useLocalSearchParams<{ rideId?: string; welcome?: string; conversationId?: string; prefill?: string }>();
+  const rideId = typeof params.rideId === "string" ? params.rideId : "";
+
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatConversationId, setChatConversationId] = useState<string | null>(null);
+  const [chatPrefill, setChatPrefill] = useState("");
+  const welcomeKey = useRef<string | null>(null);
+  useEffect(() => {
+    if (params.welcome !== "1" || typeof params.conversationId !== "string" || !params.conversationId) return;
+    const key = `${rideId}:${params.conversationId}`;
+    if (welcomeKey.current === key) return;
+    welcomeKey.current = key;
+    setChatConversationId(params.conversationId);
+    setChatPrefill(typeof params.prefill === "string" ? params.prefill : "Hi, I will be at your location in 10 minutes.");
+    setChatOpen(true);
+  }, [rideId, params.welcome, params.conversationId, params.prefill]);
+
+  function closeChat() {
+    setChatOpen(false);
+    setRefreshKey((value) => value + 1);
+    router.setParams({ welcome: "0", prefill: "" });
+  }
+
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const actionPending = useRef(false);
+
+  async function performRideAction(action: "start-route" | "complete-ride") {
+    if (actionPending.current || !rideId) return;
+    const targetRideId = rideId;
+    actionPending.current = true;
+    setActionBusy(true);
+    setActionError(null);
+    try {
+      const token = await getAuthToken();
+      if (!token) throw new Error("Please sign in.");
+      const result = await apiRequest<{ ok: true } | { ok: false; error: string }>(
+        `/api/driver/${action}`,
+        { token, method: "POST", body: { rideId: targetRideId } }
+      );
+      if (!result.ok) throw new Error(result.error);
+      if (action === "complete-ride") stopVehicleLiveLocation();
+      setRefreshKey((value) => value + 1);
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "Unable to update ride. Please retry.");
+      // A timeout can occur after the server commits. Refresh the authoritative state.
+      setRefreshKey((value) => value + 1);
+    } finally {
+      actionPending.current = false;
+      setActionBusy(false);
+    }
+  }
+
+  const [ride, setRide] = useState<DriverRide | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [mapPosition, setMapPosition] = useState<Position | null>(null);
+  const [locationMessage, setLocationMessage] = useState<string | null>(
+    null
+  );
+
+  const currentRide = ride?.rideId === rideId ? ride : null;
+  const isAccepted = currentRide?.status === "ACCEPTED";
+  const isLive = currentRide?.status === "IN_ROUTE";
+  const isCompleted = currentRide?.status === "COMPLETED";
+
+  const meter =
+    currentRide?.meter?.rideId === rideId &&
+    (isLive || (isCompleted && !currentRide.meter.running))
+      ? currentRide.meter
+      : null;
+
+  useEffect(() => {
+    setActionError(null);
+  }, [rideId, currentRide?.status]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let pending = false;
+
+    if (refreshKey === 0) {
+      setRide(null);
+      setLoading(true);
+    }
+    setError(null);
+
+    async function loadRide() {
+      if (cancelled || pending) return;
+
+      if (!rideId) {
+        setError("Ride ID is missing.");
+        setLoading(false);
+        return;
+      }
+
+      pending = true;
+
+      try {
+        const token = await getAuthToken();
+        if (cancelled) return;
+
+        if (!token) {
+          setError("Please sign in.");
+          return;
+        }
+
+        const response = await apiRequest<DriverActivityResponse>(
+          "/api/mobile/driver/activity",
+          { token }
+        );
+
+        if (cancelled) return;
+
+        if (!response.ok) {
+          setError(response.error);
+          return;
+        }
+
+        const found = [...response.accepted, ...response.completed].find(
+          (item) => item.rideId === rideId
+        );
+
+        if (!found) {
+          setError("Ride not found.");
+          return;
+        }
+
+        setRide(found);
+        setError(null);
+      } catch (err) {
+        if (!cancelled) {
+          setError(
+            err instanceof Error
+              ? err.message
+              : "Failed to load trip details."
+          );
+        }
+      } finally {
+        pending = false;
+        if (!cancelled) setLoading(false);
+      }
+    }
+
+    void loadRide();
+
+    const interval = setInterval(() => {
+      void loadRide();
+    }, 3000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [rideId, refreshKey]);
+
+  const trackingActive =
+    currentRide?.status === "ACCEPTED" ||
+    currentRide?.status === "IN_ROUTE";
+
+  // Foreground vehicle sharing belongs to this trip screen, including its chat modal.
+  useEffect(() => {
+    if (rideId && trackingActive) void startVehicleLiveLocation(rideId);
+    else stopVehicleLiveLocation();
+    return () => stopVehicleLiveLocation();
+  }, [rideId, trackingActive]);
+
+  const desiredSource: LocationSource | null =
+    currentRide?.status === "ACCEPTED"
+      ? "RIDER"
+      : currentRide?.status === "IN_ROUTE"
+        ? "VEHICLE"
+        : null;
+
+  useEffect(() => {
+    setMapPosition(null);
+    setLocationMessage(null);
+
+    if (!rideId || !trackingActive || !desiredSource) return;
+
+    let cancelled = false;
+    let pending = false;
+    const waitingSince = Date.now();
+    let lastFixAt: number | null = null;
+
+    function gpsWarningIsDue() {
+      return Date.now() - (lastFixAt ?? waitingSince) >= GPS_WARNING_DELAY_MS;
+    }
+
+    async function refreshLocation() {
+      if (cancelled || pending) return;
+      pending = true;
+
+      try {
+        const token = await getAuthToken();
+        if (cancelled) return;
+
+        if (!token) {
+          setLocationMessage("Please sign in to view live location.");
+          return;
+        }
+
+        const response = await apiRequest<LiveLocationResponse>(
+          `/api/mobile/location/live?rideId=${encodeURIComponent(rideId)}`,
+          { token }
+        );
+
+        if (cancelled) return;
+
+        if (!response.ok) throw new Error(response.error || "Location temporarily unavailable.");
+
+        if (response.rideId !== rideId) return;
+
+        if (
+          !response.trackingActive ||
+          (response.rideStatus !== "ACCEPTED" &&
+            response.rideStatus !== "IN_ROUTE")
+        ) {
+          setMapPosition(null);
+          setLocationMessage("Live tracking has ended.");
+          return;
+        }
+
+        const responseSource =
+          response.rideStatus === "ACCEPTED" ? "RIDER" : "VEHICLE";
+
+        if (responseSource !== desiredSource) {
+          setMapPosition(null);
+          setLocationMessage("Refreshing trip location.");
+          return;
+        }
+
+        const livePoint = response.locations.find((item) => item.source === desiredSource);
+        const point = livePoint ?? response.lastKnownLocations?.find((item) => item.source === desiredSource);
+
+        if (
+          point &&
+          Number.isFinite(point.latitude) &&
+          Number.isFinite(point.longitude)
+        ) {
+          setMapPosition((previous) =>
+            previous?.latitude === point.latitude &&
+            previous?.longitude === point.longitude
+              ? previous
+              : {
+                  latitude: point.latitude,
+                  longitude: point.longitude,
+                }
+          );
+
+          const timestamp = Date.parse(point.recordedAt);
+          lastFixAt = Number.isFinite(timestamp) ? timestamp : null;
+          setLocationMessage(gpsWarningIsDue()
+            ? "GPS signal unavailable. Showing last known location."
+            : null);
+        } else {
+          setLocationMessage(gpsWarningIsDue()
+            ? lastFixAt !== null
+              ? "GPS signal unavailable. Showing last known location."
+              : "Waiting for a GPS signal."
+            : null);
+        }
+      } catch {
+        if (!cancelled) {
+          setLocationMessage(gpsWarningIsDue()
+            ? lastFixAt !== null
+              ? "Unable to refresh GPS. Showing last known location."
+              : "Unable to load GPS. Retrying connection."
+            : null);
+        }
+      } finally {
+        pending = false;
+      }
+    }
+
+    void refreshLocation();
+
+    const interval = setInterval(() => {
+      void refreshLocation();
+    }, 5000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [rideId, trackingActive, desiredSource]);
+
+  return (
+    <>
+    <DriverBookingChatModal visible={chatOpen} conversationId={chatConversationId} prefill={chatPrefill} onClose={closeChat} />
+    <ScrollView
+      style={{ flex: 1, backgroundColor: "#f9fafb" }}
+      contentContainerStyle={{
+        padding: 20,
+        paddingTop: 32,
+        paddingBottom: 48,
+      }}
+    >
+      <Pressable
+        onPress={() => router.back()}
+        style={{ marginBottom: 20 }}
+      >
+        <Text style={{ color: "#2563eb", fontSize: 16 }}>
+          ← Back
+        </Text>
+      </Pressable>
+
+      <Text
+        style={{
+          fontSize: 28,
+          fontWeight: "800",
+          color: "#111827",
+          marginBottom: 20,
+        }}
+      >
+        Driver trip details
+      </Text>
+
+      {currentRide?.conversationId ? (
+        <View style={{ marginBottom: 14, alignSelf: "flex-start" }}>
+          <DriverActionButton variant="secondary" compact
+            title={currentRide.unreadCount > 0 ? `Chat with rider (${currentRide.unreadCount} new)` : "Chat with rider"}
+            onPress={() => {
+              setChatConversationId(currentRide.conversationId);
+              setChatPrefill("");
+              setChatOpen(true);
+            }} />
+        </View>
+      ) : null}
+
+      {loading ? <ActivityIndicator size="large" /> : null}
+
+      {error ? (
+        <Text style={{ color: "#b91c1c", marginBottom: 16 }}>
+          {error}
+        </Text>
+      ) : null}
+
+      {currentRide ? (
+        <>
+
+          {trackingActive ? (
+            <View
+              style={{
+                marginBottom: 14,
+                borderWidth: 1,
+                borderColor: "#e5e7eb",
+                borderRadius: 16,
+                padding: 14,
+                backgroundColor: "#ffffff",
+              }}
+            >
+              <Text
+                style={{
+                  fontSize: 17,
+                  fontWeight: "700",
+                  color: "#111827",
+                  marginBottom: 10,
+                }}
+              >
+                {desiredSource === "RIDER"
+                  ? "Live rider location"
+                  : "Live vehicle location"}
+              </Text>
+
+              <VehicleTrackingMap
+                location={mapPosition}
+                height={280}
+              />
+
+              {locationMessage ? (
+                <Text
+                  style={{
+                    color: "#b45309",
+                    fontSize: 12,
+                    marginTop: 8,
+                  }}
+                >
+                  {locationMessage}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
+
+          {actionError ? <Text style={{ color: "#b91c1c", marginBottom: 12 }}>{actionError}</Text> : null}
+
+          {isAccepted || isLive || isCompleted ? (
+            <View
+              style={{
+                marginBottom: 14,
+                padding: 16,
+                borderWidth: 1,
+                borderColor: isLive ? "#86efac" : "#d1d5db",
+                borderRadius: 16,
+                backgroundColor: isLive ? "#f0fdf4" : "#f9fafb",
+              }}
+            >
+              <View
+                style={{
+                  flexDirection: "row",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: 8,
+                  marginBottom: 12,
+                }}
+              >
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                    gap: 8,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 17,
+                      fontWeight: "700",
+                      color: isLive ? "#166534" : "#111827",
+                    }}
+                  >
+                    {isAccepted ? "Trip meter" : isLive ? "Meter running" : "Final meter"}
+                  </Text>
+
+                  {currentRide.paymentType ? (
+                    <Text
+                      style={{
+                        fontSize: 11,
+                        fontWeight: "700",
+                        color: "#374151",
+                        backgroundColor: "#ffffff",
+                        borderWidth: 1,
+                        borderColor: "#d1d5db",
+                        borderRadius: 999,
+                        paddingHorizontal: 8,
+                        paddingVertical: 4,
+                      }}
+                    >
+                      {currentRide.paymentType}
+                    </Text>
+                  ) : null}
+                </View>
+
+                <Text
+                  style={{
+                    fontSize: 24,
+                    fontWeight: "800",
+                    color: "#111827",
+                    fontVariant: ["tabular-nums"],
+                  }}
+                >
+                  {isAccepted ? "00:00" : meter ? formatDuration(meter.elapsedSeconds) : "—"}
+                </Text>
+              </View>
+
+              <View
+                style={{
+                  flexDirection: "row",
+                  flexWrap: "wrap",
+                  gap: 10,
+                }}
+              >
+                <View
+                  style={{
+                    flex: 1,
+                    minWidth: 130,
+                    padding: 12,
+                    borderRadius: 12,
+                    borderWidth: 1,
+                    borderColor: "#e5e7eb",
+                    backgroundColor: "#ffffff",
+                  }}
+                >
+                  <Text style={{ fontSize: 12, color: "#6b7280" }}>
+                    GPS distance
+                  </Text>
+
+                  <Text
+                    style={{
+                      marginTop: 6,
+                      fontSize: 22,
+                      fontWeight: "800",
+                      color: "#111827",
+                    }}
+                  >
+                    {meter ? `${meter.distanceMiles.toFixed(2)} mi` : "—"}
+                  </Text>
+                </View>
+
+                <View
+                  style={{
+                    flex: 1,
+                    minWidth: 130,
+                    padding: 12,
+                    borderRadius: 12,
+                    borderWidth: 1,
+                    borderColor: "#e5e7eb",
+                    backgroundColor: "#ffffff",
+                  }}
+                >
+                  <Text style={{ fontSize: 12, color: "#6b7280" }}>
+                    {isCompleted ? "Meter fare" : "Estimated fare"}
+                  </Text>
+
+                  <Text
+                    style={{
+                      marginTop: 6,
+                      fontSize: 22,
+                      fontWeight: "800",
+                      color: "#111827",
+                    }}
+                  >
+                    {meter ? formatMoney(meter.fareCents) : "—"}
+                  </Text>
+                </View>
+              </View>
+
+              {!isAccepted && !meter ? (
+                <Text style={{ marginTop: 10, fontSize: 12, color: "#b45309" }}>
+                  Meter reading temporarily unavailable.
+                </Text>
+              ) : null}
+
+              {(isAccepted || isLive) && currentRide.paymentType === "CASH" ? (
+                <Text style={{ marginTop: 10, fontSize: 12, color: "#166534" }}>
+                  Cash discount applies at trip completion.
+                </Text>
+              ) : null}
+              {isAccepted ? (
+                <View style={{ marginTop: 14 }}>
+                  <Text style={{ color: "#374151", marginBottom: 12 }}>Start the meter when the rider is aboard and the trip begins.</Text>
+                  <DriverActionButton
+                    title={actionBusy ? "Starting..." : "Start trip / Start meter"}
+                    variant="start" loading={actionBusy}
+                    onPress={() => void performRideAction("start-route")}
+                  />
+                </View>
+              ) : null}
+              {isLive ? (
+                <View style={{ marginTop: 14 }}>
+                  <DriverActionButton
+                    title={actionBusy ? "Completing..." : "Complete ride"}
+                    variant="complete" loading={actionBusy}
+                    onPress={() => void performRideAction("complete-ride")}
+                  />
+                </View>
+              ) : null}
+            </View>
+          ) : null}
+
+          {isCompleted ? (
+            <View style={{ marginBottom: 14, padding: 16, borderWidth: 1, borderColor: "#d1d5db", borderRadius: 16, backgroundColor: "#ffffff" }}>
+              <Text style={{ fontSize: 20, fontWeight: "700", marginBottom: 12 }}>Trip completed</Text>
+              <DetailRow label="Ride fare" value={formatMoney(currentRide.fareCents)} />
+              <DetailRow label="Tip" value={currentRide.payment ? `${formatMoney(currentRide.payment.tipAmountCents)} (${currentRide.payment.tipStatus ?? "Not selected"})` : "Not available"} />
+              <DetailRow label="Payment status" value={currentRide.payment?.status ?? "Not available"} />
+              <DetailRow label="Total charged" value={currentRide.payment?.totalChargedCents != null ? formatMoney(currentRide.payment.totalChargedCents) : "Not confirmed"} />
+              {currentRide.payment?.capturedAt ? <DetailRow label="Payment captured" value={new Date(currentRide.payment.capturedAt).toLocaleString()} /> : null}
+              {currentRide.bookingId ? (
+                <DriverActionButton
+                  title="View receipt" variant="primary"
+                  onPress={() => router.push(`/driver/receipt/${encodeURIComponent(currentRide.bookingId!)}`)}
+                />
+              ) : <Text style={{ color: "#6b7280" }}>Receipt unavailable for this ride.</Text>}
+            </View>
+          ) : null}
+
+          <DetailRow label="Pickup" value={currentRide.originCity} />
+          <DetailRow
+            label="Destination"
+            value={currentRide.destinationCity}
+          />
+          <DetailRow
+            label="Rider"
+            value={currentRide.riderName ?? "Not available"}
+          />
+          <DetailRow label="Ride status" value={currentRide.status} />
+          <DetailRow
+            label="Departure"
+            value={new Date(currentRide.departureTime).toLocaleString()}
+          />
+          <DetailRow
+            label="Payment method"
+            value={currentRide.paymentType ?? "Not available"}
+          />
+
+          {!isLive && !isCompleted ? (
+            <DetailRow
+              label="Fare"
+              value={formatMoney(currentRide.fareCents)}
+            />
+          ) : null}
+
+          {!isLive && !isCompleted ? (
+            <DetailRow
+              label="Estimated route distance"
+              value={
+                currentRide.distanceMiles != null
+                  ? `${currentRide.distanceMiles.toFixed(2)} miles`
+                  : "Not available"
+              }
+            />
+          ) : null}
+
+          <DetailRow
+            label="Unread messages"
+            value={String(currentRide.unreadCount)}
+          />
+          <DetailRow
+            label="Trip started"
+            value={
+              currentRide.tripStartedAt
+                ? new Date(currentRide.tripStartedAt).toLocaleString()
+                : "Not started"
+            }
+          />
+          <DetailRow
+            label="Trip completed"
+            value={
+              currentRide.tripCompletedAt
+                ? new Date(currentRide.tripCompletedAt).toLocaleString()
+                : "Not completed"
+            }
+          />
+        </>
+      ) : null}
+    </ScrollView>
+    </>
+  );
+}

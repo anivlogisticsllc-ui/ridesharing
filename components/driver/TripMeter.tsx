@@ -1,218 +1,137 @@
 // components/driver/TripMeter.tsx
-
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
 
-type RideStatus = "OPEN" | "FULL" | "IN_ROUTE" | "COMPLETED";
+type RideStatus = "OPEN" | "FULL" | "ACCEPTED" | "IN_ROUTE" | "COMPLETED";
 type PaymentType = "CARD" | "CASH";
+type MeterSnapshot = {
+  rideId: string;
+  startedAt: string;
+  stoppedAt: string | null;
+  running: boolean;
+  elapsedSeconds: number;
+  distanceMiles: number;
+  fareCents: number;
+};
+type MeterResponse =
+  | { ok: true; meter: MeterSnapshot }
+  | { ok: false; error: string };
 
 type TripMeterProps = {
   rideId?: string | null;
   status: RideStatus;
   tripStartedAt: string | Date | null;
   tripCompletedAt: string | Date | null;
-
   onStartRide: () => Promise<void> | void;
   onCompleteRide: (summary: {
     elapsedSeconds: number;
     distanceMiles: number;
     fareCents: number;
   }) => Promise<void> | void;
-
   paymentType?: PaymentType | null;
   cashDiscountBps?: number | null;
-
   initialDistanceMiles?: number | null;
   initialFareCents?: number | null;
-
+  // Retained for compatibility with existing callers. Rates come from the server.
   baseFare?: number;
   perMinute?: number;
   perMile?: number;
 };
 
-function parseDate(value: string | Date | null): Date | null {
-  if (!value) return null;
-  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
-  const d = new Date(value);
-  return Number.isNaN(d.getTime()) ? null : d;
+function formatDuration(totalSeconds: number): string {
+  const seconds = Math.max(0, Math.floor(totalSeconds));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const remainder = seconds % 60;
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return hours > 0
+    ? `${pad(hours)}:${pad(minutes)}:${pad(remainder)}`
+    : `${pad(minutes)}:${pad(remainder)}`;
 }
-
-function formatDuration(ms: number): string {
-  const safeMs = Math.max(0, ms);
-  const totalSeconds = Math.floor(safeMs / 1000);
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-
-  const pad = (n: number) => n.toString().padStart(2, "0");
-
-  if (hours > 0) return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`;
-  return `${pad(minutes)}:${pad(seconds)}`;
-}
-
 function formatMoney(cents: number): string {
   return `$${(Math.max(0, Math.round(cents)) / 100).toFixed(2)}`;
 }
-
-function bpsToPercentLabel(bps: number): string {
-  const pct = bps / 100;
-  const label = Number.isInteger(pct) ? String(pct) : pct.toFixed(1);
-  return `${label}%`;
+function discountLabel(bps: number | null): string {
+  if (!bps || bps <= 0) return "";
+  const percent = bps / 100;
+  return ` (-${Number.isInteger(percent) ? percent : percent.toFixed(1)}%)`;
 }
 
 export function TripMeter({
   rideId = null,
   status,
-  tripStartedAt,
-  tripCompletedAt,
+  tripStartedAt: _tripStartedAt,
+  tripCompletedAt: _tripCompletedAt,
   onStartRide,
   onCompleteRide,
   paymentType = null,
   cashDiscountBps = null,
   initialDistanceMiles = null,
   initialFareCents = null,
-  baseFare = 3.0,
-  perMinute = 0.5,
-  perMile = 1.2,
 }: TripMeterProps) {
-  const startedAt = useMemo(() => parseDate(tripStartedAt), [tripStartedAt]);
-  const completedAt = useMemo(() => parseDate(tripCompletedAt), [tripCompletedAt]);
-
-  const [now, setNow] = useState<Date>(() => new Date());
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [isSyncingMeter, setIsSyncingMeter] = useState(false);
-
-  const lastSyncedDistanceRef = useRef<number>(0);
-  const lastSyncedFareRef = useRef<number>(0);
-  const completingRef = useRef(false);
-
   const isActive = status === "IN_ROUTE";
   const isCompleted = status === "COMPLETED";
   const showCash = paymentType === "CASH";
-  const showCard = paymentType === "CARD";
+  const [meter, setMeter] = useState<MeterSnapshot | null>(null);
+  const [loadingMeter, setLoadingMeter] = useState(false);
+  const [meterError, setMeterError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const completingRef = useRef(false);
 
+  const meterUrl = useMemo(() =>
+    rideId ? `/api/driver/meter?rideId=${encodeURIComponent(rideId)}` : null,
+    [rideId]
+  );
+
+  // No local fare or distance calculation. Each snapshot comes from the server.
   useEffect(() => {
-    if (!isActive) return;
-
-    const id = window.setInterval(() => setNow(new Date()), 1000);
-    return () => window.clearInterval(id);
-  }, [isActive]);
-
-  const elapsedMs = useMemo(() => {
-    if (!startedAt) return 0;
-
-    if (isCompleted && completedAt) {
-      return Math.max(0, completedAt.getTime() - startedAt.getTime());
-    }
-
-    if (isActive) {
-      return Math.max(0, now.getTime() - startedAt.getTime());
-    }
-
-    return 0;
-  }, [startedAt, completedAt, isCompleted, isActive, now]);
-
-  const elapsedSeconds = Math.max(0, Math.floor(elapsedMs / 1000));
-  const elapsedMinutes = elapsedMs / 1000 / 60;
-
-  const liveDistanceMilesRaw = Math.max(0, elapsedMinutes * 0.416);
-  const liveDistanceMiles = Number.isFinite(liveDistanceMilesRaw)
-    ? liveDistanceMilesRaw
-    : 0;
-
-  const distanceMiles =
-    isCompleted &&
-    typeof initialDistanceMiles === "number" &&
-    Number.isFinite(initialDistanceMiles)
-      ? initialDistanceMiles
-      : liveDistanceMiles;
-
-  const estimatedFareDollarsRaw =
-    baseFare + Math.max(0, elapsedMinutes * perMinute) + liveDistanceMiles * perMile;
-
-  const estimatedFareDollars = Number.isFinite(estimatedFareDollarsRaw)
-    ? estimatedFareDollarsRaw
-    : 0;
-
-  const liveGrossFareCents = Math.round(estimatedFareDollars * 100);
-
-  const grossFareCents =
-    isCompleted &&
-    typeof initialFareCents === "number" &&
-    Number.isFinite(initialFareCents)
-      ? Math.round(initialFareCents)
-      : liveGrossFareCents;
-
-  const cashDiscountCents =
-    showCash &&
-    isCompleted &&
-    typeof cashDiscountBps === "number" &&
-    cashDiscountBps > 0
-      ? Math.round(grossFareCents * (cashDiscountBps / 10000))
-      : 0;
-
-  const displayedFareCents =
-    showCash && isCompleted
-      ? Math.max(0, grossFareCents - cashDiscountCents)
-      : grossFareCents;
-
-  useEffect(() => {
-    if (!isActive || !rideId) return;
-
+    setMeter(null);
+    setMeterError(null);
+    if (!meterUrl || (!isActive && !isCompleted)) return;
     let cancelled = false;
-
-    async function syncMeter() {
-      if (completingRef.current) return;
-
-      const roundedDistance = Number(distanceMiles.toFixed(2));
-      const roundedFare = Math.round(grossFareCents);
-
-      const distanceChanged =
-        Math.abs(roundedDistance - lastSyncedDistanceRef.current) >= 0.15;
-
-      const fareChanged =
-        Math.abs(roundedFare - lastSyncedFareRef.current) >= 25;
-
-      if (!distanceChanged && !fareChanged) return;
-
+    let pending = false;
+    const refresh = async () => {
+      if (cancelled || pending || completingRef.current) return;
+      pending = true;
       try {
-        setIsSyncingMeter(true);
-
-        const res = await fetch("/api/driver/update-meter", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            rideId,
-            distanceMiles: roundedDistance,
-            fareCents: roundedFare,
-          }),
-        });
-
-        if (!res.ok || cancelled) return;
-
-        lastSyncedDistanceRef.current = roundedDistance;
-        lastSyncedFareRef.current = roundedFare;
-      } catch (err) {
-        console.error("Live meter sync failed:", err);
+        setLoadingMeter(true);
+        const response = await fetch(meterUrl, { cache: "no-store" });
+        const body = (await response.json()) as MeterResponse;
+        if (cancelled) return;
+        if (!response.ok || !body.ok) {
+          setMeterError(body.ok ? "Meter request failed." : body.error);
+          return;
+        }
+        setMeter(body.meter);
+        setMeterError(null);
+      } catch (error) {
+        if (!cancelled) setMeterError(error instanceof Error ? error.message : "Meter unavailable.");
       } finally {
-        if (!cancelled) setIsSyncingMeter(false);
+        pending = false;
+        if (!cancelled) setLoadingMeter(false);
       }
-    }
-
-    void syncMeter();
-
-    const id = window.setInterval(syncMeter, 10000);
-
+    };
+    void refresh();
+    const interval = isActive ? window.setInterval(() => void refresh(), 2000) : null;
     return () => {
       cancelled = true;
-      window.clearInterval(id);
+      if (interval !== null) window.clearInterval(interval);
     };
-  }, [isActive, rideId, distanceMiles, grossFareCents]);
+  }, [meterUrl, isActive, isCompleted]);
+
+  const elapsedSeconds = meter?.elapsedSeconds ?? 0;
+  const distanceMiles = meter?.distanceMiles ??
+    (isCompleted && typeof initialDistanceMiles === "number" ? initialDistanceMiles : 0);
+  const grossFareCents = meter?.fareCents ??
+    (isCompleted && typeof initialFareCents === "number" ? initialFareCents : 0);
+  const cashDiscountCents = showCash && isCompleted && cashDiscountBps && cashDiscountBps > 0
+    ? Math.round(grossFareCents * cashDiscountBps / 10000)
+    : 0;
+  const displayedFareCents = Math.max(0, grossFareCents - cashDiscountCents);
 
   async function handleStartClick() {
-    if (isSubmitting || status === "IN_ROUTE" || status === "COMPLETED") return;
-
+    if (isSubmitting || isActive || isCompleted) return;
     try {
       setIsSubmitting(true);
       await onStartRide();
@@ -222,250 +141,79 @@ export function TripMeter({
   }
 
   async function handleCompleteClick() {
-    if (isSubmitting || status !== "IN_ROUTE") return;
-
+    if (isSubmitting || !isActive || !meterUrl) return;
     try {
       completingRef.current = true;
       setIsSubmitting(true);
-
-      lastSyncedDistanceRef.current = distanceMiles;
-      lastSyncedFareRef.current = grossFareCents;
-
+      // Refresh once more for the display and callback. The completion API
+      // must independently finalize the authoritative meter inside its transaction.
+      const response = await fetch(meterUrl, { cache: "no-store" });
+      const body = (await response.json()) as MeterResponse;
+      if (!response.ok || !body.ok || !body.meter.running) {
+        setMeterError(body.ok ? "Meter is not running." : body.error);
+        return;
+      }
+      setMeter(body.meter);
+      setMeterError(null);
       await onCompleteRide({
-        elapsedSeconds,
-        distanceMiles,
-        fareCents: grossFareCents,
+        elapsedSeconds: body.meter.elapsedSeconds,
+        distanceMiles: body.meter.distanceMiles,
+        fareCents: body.meter.fareCents,
       });
+    } catch (error) {
+      setMeterError(error instanceof Error ? error.message : "Unable to complete ride.");
     } finally {
       completingRef.current = false;
       setIsSubmitting(false);
     }
   }
 
-  const discountLabel =
-    showCash && typeof cashDiscountBps === "number" && cashDiscountBps > 0
-      ? ` (-${bpsToPercentLabel(cashDiscountBps)})`
-      : "";
-
+  const cardStyle: React.CSSProperties = {
+    flex: 1, padding: 8, borderRadius: 6,
+    background: "#fff", border: "1px dashed #e5e7eb",
+  };
   return (
-    <div
-      style={{
-        border: "1px solid #e5e7eb",
-        borderRadius: 8,
-        padding: 12,
-        display: "flex",
-        flexDirection: "column",
-        gap: 8,
-        background: "#f9fafb",
-      }}
-    >
-      <div
-        style={{
-          display: "flex",
-          alignItems: "flex-start",
-          justifyContent: "space-between",
-          gap: 8,
-        }}
-      >
-        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+    <div style={{ border: "1px solid #e5e7eb", borderRadius: 8, padding: 12, display: "flex", flexDirection: "column", gap: 8, background: "#f9fafb" }}>
+      <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
+        <div>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <div
-              style={{
-                fontSize: 12,
-                fontWeight: 500,
-                textTransform: "uppercase",
-                letterSpacing: 0.5,
-                color: "#4b5563",
-              }}
-            >
-              Live trip estimate
-            </div>
-
-            {(showCard || showCash) && (
-              <span
-                style={{
-                  fontSize: 11,
-                  fontWeight: 700,
-                  padding: "2px 8px",
-                  borderRadius: 999,
-                  border: "1px solid #e5e7eb",
-                  background: "#ffffff",
-                  color: "#111827",
-                  whiteSpace: "nowrap",
-                }}
-                title={showCash ? "Cash payment" : "Card payment"}
-              >
-                {showCash ? `CASH${discountLabel}` : "CARD"}
-              </span>
-            )}
-
-            {isActive && (
-              <span style={{ fontSize: 10, color: "#64748b" }}>
-                {isSyncingMeter ? "syncing..." : "live"}
-              </span>
-            )}
+            <span style={{ fontSize: 12, fontWeight: 600, textTransform: "uppercase", color: "#4b5563" }}>Live trip meter</span>
+            {paymentType && <span style={{ fontSize: 11, fontWeight: 700, border: "1px solid #e5e7eb", borderRadius: 999, background: "#fff", padding: "2px 8px" }}>
+              {paymentType}{showCash ? discountLabel(cashDiscountBps) : ""}
+            </span>}
+            {isActive && <span style={{ fontSize: 10, color: "#64748b" }}>{loadingMeter ? "refreshing..." : "server"}</span>}
           </div>
-
-          <div style={{ fontSize: 11, color: "#6b7280" }}>
-            Final fare is calculated at trip completion and may change as distance/time changes.
-          </div>
+          <div style={{ fontSize: 11, color: "#6b7280", marginTop: 4 }}>Base fare + elapsed time + recorded vehicle GPS distance.</div>
         </div>
-
-        <div
-          style={{
-            fontVariantNumeric: "tabular-nums",
-            fontFamily: "system-ui, sans-serif",
-            fontSize: 20,
-            fontWeight: 600,
-          }}
-        >
-          {formatDuration(elapsedMs)}
+        <div style={{ fontSize: 20, fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>{formatDuration(elapsedSeconds)}</div>
+      </div>
+      {meterError && <div role="alert" style={{ fontSize: 12, color: "#b91c1c" }}>{meterError}</div>}
+      {isActive && !meter && !meterError && <div style={{ fontSize: 12, color: "#64748b" }}>Loading server meter...</div>}
+      <div style={{ display: "flex", gap: 12, fontSize: 12 }}>
+        <div style={cardStyle}>
+          <div style={{ fontSize: 11, color: "#6b7280", marginBottom: 4 }}>GPS distance</div>
+          <div style={{ fontSize: 14, fontWeight: 600 }}>{meter || isCompleted ? `${distanceMiles.toFixed(2)} miles` : "—"}</div>
+          <div style={{ fontSize: 11, color: "#9ca3af", marginTop: 2 }}>Recorded vehicle movement only</div>
+        </div>
+        <div style={cardStyle}>
+          <div style={{ fontSize: 11, color: "#6b7280", marginBottom: 4 }}>{isCompleted ? "Final fare" : "Estimated rider fare"}</div>
+          <div style={{ fontSize: 14, fontWeight: 600 }}>{meter || isCompleted ? formatMoney(displayedFareCents) : "—"}</div>
+          <div style={{ fontSize: 11, color: "#9ca3af", marginTop: 2 }}>Base + time + distance</div>
+          {showCash && !isCompleted && <div style={{ fontSize: 11, color: "#64748b", marginTop: 6 }}>Cash discount applies at completion.</div>}
+          {showCash && isCompleted && cashDiscountCents > 0 && <div style={{ fontSize: 11, color: "#64748b", marginTop: 6 }}>Cash discount: -{formatMoney(cashDiscountCents)}</div>}
         </div>
       </div>
-
-      <div style={{ display: "flex", gap: 12, fontSize: 12, color: "#4b5563" }}>
-        <div
-          style={{
-            flex: 1,
-            padding: 8,
-            borderRadius: 6,
-            background: "#ffffff",
-            border: "1px dashed #e5e7eb",
-          }}
-        >
-          <div style={{ fontSize: 11, color: "#6b7280", marginBottom: 4 }}>
-            Distance (est.)
-          </div>
-
-          <div style={{ fontSize: 14, fontWeight: 600 }}>
-            {distanceMiles > 0 ? `${distanceMiles.toFixed(2)} miles` : "—"}
-          </div>
-
-          <div style={{ fontSize: 11, color: "#9ca3af", marginTop: 2 }}>
-            GPS / odometer integration later
-          </div>
-        </div>
-
-        <div
-          style={{
-            flex: 1,
-            padding: 8,
-            borderRadius: 6,
-            background: "#ffffff",
-            border: "1px dashed #e5e7eb",
-          }}
-        >
-          <div style={{ fontSize: 11, color: "#6b7280", marginBottom: 4 }}>
-            Estimated rider fare
-          </div>
-
-          <div style={{ fontSize: 14, fontWeight: 600 }}>
-            {formatMoney(displayedFareCents)}
-          </div>
-
-          <div style={{ fontSize: 11, color: "#9ca3af", marginTop: 2 }}>
-            Base + time + distance
-          </div>
-
-          {showCash && !isCompleted && (
-            <div style={{ marginTop: 6, fontSize: 11, color: "#64748b" }}>
-              Cash discount applies at completion.
-            </div>
-          )}
-
-          {showCash && isCompleted && cashDiscountCents > 0 && (
-            <div style={{ marginTop: 6, fontSize: 11, color: "#64748b" }}>
-              Cash discount: -{formatMoney(cashDiscountCents)}
-            </div>
-          )}
-        </div>
-      </div>
-
       <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 4 }}>
-        {(status === "OPEN" || status === "FULL") && (
-          <button
-            type="button"
-            onClick={handleStartClick}
-            disabled={isSubmitting}
-            style={{
-              flex: 1,
-              padding: "8px 12px",
-              borderRadius: 6,
-              border: "none",
-              cursor: isSubmitting ? "default" : "pointer",
-              background: "#16a34a",
-              color: "#ffffff",
-              fontSize: 14,
-              fontWeight: 600,
-            }}
-          >
+        {(status === "OPEN" || status === "FULL" || status === "ACCEPTED") &&
+          <button type="button" onClick={handleStartClick} disabled={isSubmitting} style={{ flex: 1, padding: "8px 12px", borderRadius: 6, border: "none", background: "#16a34a", color: "#fff", fontSize: 14, fontWeight: 600, cursor: isSubmitting ? "default" : "pointer" }}>
             {isSubmitting ? "Starting…" : "Start trip / Start meter"}
-          </button>
-        )}
-
-        {status === "IN_ROUTE" && (
-          <button
-            type="button"
-            onClick={handleCompleteClick}
-            disabled={isSubmitting}
-            style={{
-              flex: 1,
-              padding: "8px 12px",
-              borderRadius: 6,
-              border: "none",
-              cursor: isSubmitting ? "default" : "pointer",
-              background: "#2563eb",
-              color: "#ffffff",
-              fontSize: 14,
-              fontWeight: 600,
-            }}
-          >
+          </button>}
+        {isActive &&
+          <button type="button" onClick={handleCompleteClick} disabled={isSubmitting || !meter || !!meterError} style={{ flex: 1, padding: "8px 12px", borderRadius: 6, border: "none", background: "#2563eb", color: "#fff", fontSize: 14, fontWeight: 600, cursor: isSubmitting ? "default" : "pointer", opacity: !meter || meterError ? 0.55 : 1 }}>
             {isSubmitting ? "Completing…" : "Complete ride"}
-          </button>
-        )}
-
-        {isActive && (
-          <span
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 6,
-              padding: "4px 8px",
-              borderRadius: 999,
-              fontSize: 11,
-              fontWeight: 500,
-              background: "#dcfce7",
-              color: "#166534",
-              whiteSpace: "nowrap",
-            }}
-          >
-            <span
-              style={{
-                width: 8,
-                height: 8,
-                borderRadius: 999,
-                background: "#22c55e",
-              }}
-            />
-            Meter running
-          </span>
-        )}
-
-        {isCompleted && (
-          <span
-            style={{
-              padding: "4px 8px",
-              borderRadius: 999,
-              fontSize: 11,
-              fontWeight: 500,
-              background: "#e5e7eb",
-              color: "#374151",
-              whiteSpace: "nowrap",
-            }}
-          >
-            Trip completed
-          </span>
-        )}
+          </button>}
+        {isActive && <span style={{ fontSize: 11, color: "#166534", background: "#dcfce7", borderRadius: 999, padding: "4px 8px" }}>● Meter running</span>}
+        {isCompleted && <span style={{ fontSize: 11, color: "#374151", background: "#e5e7eb", borderRadius: 999, padding: "4px 8px" }}>Trip completed</span>}
       </div>
     </div>
   );

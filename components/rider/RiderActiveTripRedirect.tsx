@@ -1,12 +1,13 @@
 "use client";
 
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useRef } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { useSession } from "next-auth/react";
 
 type RiderBookingLite = {
   rideId: string;
   bookingId: string | null;
+  isRideOnly: boolean;
   rideStatus: string;
   status: string;
   departureTime: string;
@@ -16,153 +17,124 @@ type RiderBookingsResponse =
   | { ok: true; bookings: RiderBookingLite[] }
   | { ok: false; error: string };
 
-function safeTime(value: string | null | undefined): number {
-  if (!value) return 0;
-  const t = new Date(value).getTime();
-  return Number.isFinite(t) ? t : 0;
+function isActiveTrip(booking: RiderBookingLite): boolean {
+  if (
+    !booking.rideId ||
+    (booking.rideStatus !== "ACCEPTED" && booking.rideStatus !== "IN_ROUTE")
+  ) {
+    return false;
+  }
+
+  if (booking.isRideOnly) return true;
+
+  return (
+    Boolean(booking.bookingId) &&
+    booking.status !== "COMPLETED" &&
+    booking.status !== "DECLINED" &&
+    booking.status !== "CANCELLED" &&
+    booking.status !== "EXPIRED"
+  );
 }
 
-function getBestRedirectRideId(bookings: RiderBookingLite[]): string | null {
-  const candidates = bookings
-    .filter(
-      (b) =>
-        !!b.rideId &&
-        !!b.bookingId &&
-        (b.rideStatus === "ACCEPTED" || b.rideStatus === "IN_ROUTE")
-    )
-    .sort((a, b) => {
-      const aScore = a.rideStatus === "IN_ROUTE" ? 2 : 1;
-      const bScore = b.rideStatus === "IN_ROUTE" ? 2 : 1;
-      if (aScore !== bScore) return bScore - aScore;
-      return safeTime(a.departureTime) - safeTime(b.departureTime);
-    });
-
-  return candidates[0]?.rideId ?? null;
+function departureTimeInMs(value: string): number {
+  const time = Date.parse(value);
+  return Number.isFinite(time) ? time : Number.MAX_SAFE_INTEGER;
 }
 
 export default function RiderActiveTripRedirect() {
   const router = useRouter();
   const pathname = usePathname();
   const { data: session, status } = useSession();
+  const user = session?.user as { id?: string; role?: string } | undefined;
+  const riderId = user?.role === "RIDER" ? user.id : undefined;
 
-  const previousAcceptedOrLiveRideIdsRef = useRef<string[]>([]);
-  const hasMountedRef = useRef(false);
-  const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
-
-  const isRider = useMemo(() => {
-    const role = (session?.user as { role?: string } | undefined)?.role;
-    return role === "RIDER";
-  }, [session]);
+  const previousRideStatuses = useRef(new Map<string, string>());
 
   useEffect(() => {
-    if (status !== "authenticated" || !isRider) {
-      if (pollingRef.current) {
-        clearInterval(pollingRef.current);
-        pollingRef.current = null;
-      }
-      previousAcceptedOrLiveRideIdsRef.current = [];
-      hasMountedRef.current = false;
-      return;
-    }
+    previousRideStatuses.current.clear();
+  }, [riderId]);
 
-    let cancelled = false;
+  useEffect(() => {
+    if (status !== "authenticated" || !riderId || window.self !== window.top ||window.opener) return;
+
+    const controller = new AbortController();
+    let checking = false;
 
     async function checkForRedirect() {
+      if (checking || controller.signal.aborted) return;
+      checking = true;
+
       try {
-        const res = await fetch("/api/rider/bookings", {
-          method: "GET",
+        const response = await fetch("/api/rider/bookings", {
           cache: "no-store",
+          signal: controller.signal,
         });
 
-        if (!res.ok) return;
+        if (!response.ok) return;
 
-        const data = (await res.json()) as RiderBookingsResponse;
-        if (!data.ok || cancelled) return;
+        const data = (await response.json()) as RiderBookingsResponse;
+        if (!data.ok || controller.signal.aborted) return;
 
-        const currentAcceptedOrLiveIds = data.bookings
-          .filter(
-            (b) =>
-              !!b.rideId &&
-              !!b.bookingId &&
-              (b.rideStatus === "ACCEPTED" || b.rideStatus === "IN_ROUTE")
-          )
-          .map((b) => b.rideId)
-          .sort();
+        const activeTrips = data.bookings.filter(isActiveTrip);
+        const previousStatuses = previousRideStatuses.current;
 
-        const previousIds = previousAcceptedOrLiveRideIdsRef.current;
+        const candidates = activeTrips.filter((trip) => {
+          const previousStatus = previousStatuses.get(trip.rideId);
+          return (
+            previousStatus === undefined ||
+            (previousStatus === "ACCEPTED" && trip.rideStatus === "IN_ROUTE")
+          );
+        });
 
-        if (!hasMountedRef.current) {
-          hasMountedRef.current = true;
-          previousAcceptedOrLiveRideIdsRef.current = currentAcceptedOrLiveIds;
-          return;
-        }
-
-        const newlyActiveRideId = currentAcceptedOrLiveIds.find(
-          (rideId) => !previousIds.includes(rideId)
+        previousRideStatuses.current = new Map(
+          activeTrips.map((trip) => [trip.rideId, trip.rideStatus])
         );
 
-        if (!newlyActiveRideId) {
-          previousAcceptedOrLiveRideIdsRef.current = currentAcceptedOrLiveIds;
-          return;
-        }
+        candidates.sort((a, b) => {
+          if (a.rideStatus !== b.rideStatus) {
+            return a.rideStatus === "IN_ROUTE" ? -1 : 1;
+          }
 
-        const bestRideId = getBestRedirectRideId(data.bookings) ?? newlyActiveRideId;
-        const targetPath = `/rider/trips/${encodeURIComponent(bestRideId)}`;
+          return (
+            departureTimeInMs(a.departureTime) -
+            departureTimeInMs(b.departureTime)
+          );
+        });
 
-        if (pathname === targetPath) {
-          previousAcceptedOrLiveRideIdsRef.current = currentAcceptedOrLiveIds;
-          return;
-        }
+        const trip = candidates[0];
+        if (!trip) return;
 
-        const storageKey = `rider-trip-redirected:${bestRideId}`;
-        const alreadyRedirected =
-          typeof window !== "undefined" &&
-          window.sessionStorage.getItem(storageKey) === "1";
-
-        if (!alreadyRedirected) {
-          window.sessionStorage.setItem(storageKey, "1");
-          previousAcceptedOrLiveRideIdsRef.current = currentAcceptedOrLiveIds;
+        const targetPath = `/rider/trips/${encodeURIComponent(trip.rideId)}`;
+        if (pathname !== targetPath) {
           router.push(targetPath);
-          return;
         }
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          console.error("RiderActiveTripRedirect error:", error);
+        }
+      } finally {
+        checking = false;
+      }
+    }
 
-        previousAcceptedOrLiveRideIdsRef.current = currentAcceptedOrLiveIds;
-      } catch (err) {
-        console.error("RiderActiveTripRedirect error:", err);
+    function handleVisibilityChange() {
+      if (document.visibilityState === "visible") {
+        void checkForRedirect();
       }
     }
 
     void checkForRedirect();
-
-    pollingRef.current = setInterval(() => {
-      void checkForRedirect();
-    }, 5000);
-
-    const handleFocus = () => {
-      void checkForRedirect();
-    };
-
-    const handleVisibility = () => {
-      if (document.visibilityState === "visible") {
-        void checkForRedirect();
-      }
-    };
-
-    window.addEventListener("focus", handleFocus);
-    document.addEventListener("visibilitychange", handleVisibility);
+    const interval = window.setInterval(checkForRedirect, 5000);
+    window.addEventListener("focus", checkForRedirect);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
 
     return () => {
-      cancelled = true;
-
-      if (pollingRef.current) {
-        clearInterval(pollingRef.current);
-        pollingRef.current = null;
-      }
-
-      window.removeEventListener("focus", handleFocus);
-      document.removeEventListener("visibilitychange", handleVisibility);
+      controller.abort();
+      window.clearInterval(interval);
+      window.removeEventListener("focus", checkForRedirect);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [status, isRider, router, pathname]);
+  }, [status, riderId, router, pathname]);
 
   return null;
 }

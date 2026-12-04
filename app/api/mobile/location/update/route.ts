@@ -8,6 +8,7 @@ import { LocationSource, UserRole } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { authOptions } from "@/pages/api/auth/[...nextauth]";
 import { authorizeLiveLocation } from "@/lib/location/authorizeLiveLocation";
+import { processVehicleMeterGps } from "@/lib/meter/meterService";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -111,6 +112,131 @@ async function authenticate(
 export async function OPTIONS() {
   return new NextResponse(null, { status: 204, headers: corsHeaders });
 }
+
+
+async function updateVehicleLocationAndMeter(input: {
+  rideId: string;
+  latitude: number;
+  longitude: number;
+  accuracy: number | null;
+  heading: number | null;
+  speed: number | null;
+  recordedAt: Date;
+}): Promise<Array<{ id: string }>> {
+  const {
+    rideId,
+    latitude,
+    longitude,
+    accuracy,
+    heading,
+    speed,
+    recordedAt,
+  } = input;
+
+  return prisma.$transaction(
+    async (tx) => {
+      // Lock the Ride row for the entire transaction.
+      // This serializes vehicle GPS updates and ride transitions.
+      const eligible = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id"
+        FROM "Ride"
+        WHERE "id" = ${rideId}
+          AND "status" IN (
+            'ACCEPTED'::"RideStatus",
+            'IN_ROUTE'::"RideStatus"
+          )
+        FOR UPDATE
+      `;
+
+      if (eligible.length === 0) {
+        return [];
+      }
+
+      // Preserve the existing atomic live-location and
+      // location-history write behavior.
+      const updatedRows = await tx.$queryRaw<
+        Array<{ id: string }>
+      >`
+        WITH live_write AS (
+          INSERT INTO "VehicleLiveLocation" (
+            "id", "rideId", "latitude", "longitude",
+            "accuracyMeters", "headingDegrees", "speedMetersSec",
+            "recordedAt", "updatedAt"
+          )
+          VALUES (
+            'loc_' || md5(random()::text || clock_timestamp()::text),
+            ${rideId}, ${latitude}, ${longitude},
+            ${accuracy}, ${heading}, ${speed},
+            ${recordedAt}, NOW()
+          )
+          ON CONFLICT ("rideId") DO UPDATE SET
+            "latitude" = EXCLUDED."latitude",
+            "longitude" = EXCLUDED."longitude",
+            "accuracyMeters" = EXCLUDED."accuracyMeters",
+            "headingDegrees" = EXCLUDED."headingDegrees",
+            "speedMetersSec" = EXCLUDED."speedMetersSec",
+            "recordedAt" = EXCLUDED."recordedAt",
+            "updatedAt" = NOW()
+          RETURNING "id", "rideId"
+        ),
+        history_write AS (
+          INSERT INTO "RideLocationHistory" (
+            "id", "rideId", "source", "latitude", "longitude",
+            "accuracyMeters", "headingDegrees", "speedMetersSec",
+            "recordedAt", "createdAt"
+          )
+          SELECT
+            'hist_' || md5(random()::text || clock_timestamp()::text),
+            lw."rideId", 'VEHICLE'::"LocationSource",
+            ${latitude}, ${longitude},
+            ${accuracy}, ${heading}, ${speed},
+            ${recordedAt}, NOW()
+          FROM live_write AS lw
+          RETURNING "id"
+        )
+        SELECT lw."id"
+        FROM live_write AS lw
+        JOIN history_write AS hw ON TRUE
+      `;
+
+      if (updatedRows.length === 0) {
+        return [];
+      }
+
+      // Process GPS distance using the same transaction and Ride lock.
+      // ACCEPTED rides are not billed for vehicle movement.
+      // IN_ROUTE rides contribute GPS distance to RideMeter.
+      const meterResult = await processVehicleMeterGps(
+        tx,
+        rideId,
+        {
+          latitude,
+          longitude,
+          accuracyMeters: accuracy,
+          recordedAt,
+        },
+        recordedAt
+      );
+
+      if (
+        !meterResult.updated &&
+        meterResult.reason === "METER_NOT_RUNNING"
+      ) {
+        console.warn(
+          "[mobile/location/update] Active ride has no running meter:",
+          rideId
+        );
+      }
+
+      return updatedRows;
+    },
+    {
+      maxWait: 5000,
+      timeout: 15000,
+    }
+  );
+}
+
 
 export async function POST(req: NextRequest) {
   try {
@@ -221,56 +347,15 @@ export async function POST(req: NextRequest) {
           FROM live_write AS lw
           JOIN history_write AS hw ON TRUE
         `
-      : await prisma.$queryRaw<Array<{ id: string }>>`
-          WITH eligible_ride AS MATERIALIZED (
-            SELECT r."id"
-            FROM "Ride" AS r
-            WHERE r."id" = ${cleanRideId}
-              AND r."status" IN (
-                'ACCEPTED'::"RideStatus",
-                'IN_ROUTE'::"RideStatus"
-              )
-            FOR UPDATE OF r
-          ),
-          live_write AS (
-            INSERT INTO "VehicleLiveLocation" (
-              "id", "rideId", "latitude", "longitude",
-              "accuracyMeters", "headingDegrees", "speedMetersSec",
-              "recordedAt", "updatedAt"
-            )
-            SELECT
-              'loc_' || md5(random()::text || clock_timestamp()::text),
-              er."id", ${latitude}, ${longitude}, ${accuracy},
-              ${heading}, ${speed}, ${recordedAt}, NOW()
-            FROM eligible_ride AS er
-            ON CONFLICT ("rideId") DO UPDATE SET
-              "latitude" = EXCLUDED."latitude",
-              "longitude" = EXCLUDED."longitude",
-              "accuracyMeters" = EXCLUDED."accuracyMeters",
-              "headingDegrees" = EXCLUDED."headingDegrees",
-              "speedMetersSec" = EXCLUDED."speedMetersSec",
-              "recordedAt" = EXCLUDED."recordedAt",
-              "updatedAt" = NOW()
-            RETURNING "id", "rideId"
-          ),
-          history_write AS (
-            INSERT INTO "RideLocationHistory" (
-              "id", "rideId", "source", "latitude", "longitude",
-              "accuracyMeters", "headingDegrees", "speedMetersSec",
-              "recordedAt", "createdAt"
-            )
-            SELECT
-              'hist_' || md5(random()::text || clock_timestamp()::text),
-              lw."rideId", 'VEHICLE'::"LocationSource",
-              ${latitude}, ${longitude}, ${accuracy},
-              ${heading}, ${speed}, ${recordedAt}, NOW()
-            FROM live_write AS lw
-            RETURNING "id"
-          )
-          SELECT lw."id"
-          FROM live_write AS lw
-          JOIN history_write AS hw ON TRUE
-        `;
+      : await updateVehicleLocationAndMeter({
+          rideId: cleanRideId,
+          latitude,
+          longitude,
+          accuracy,
+          heading,
+          speed,
+          recordedAt,
+        });
 
     if (updatedRows.length === 0) {
       return respond({ ok: false, error: "Location sharing has stopped." }, 409);

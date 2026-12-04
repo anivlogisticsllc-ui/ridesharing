@@ -194,7 +194,9 @@ export async function GET(
       booking.riderId === userId ||
       ride.rider?.id === userId;
 
-    if (!isRider) {
+    const isAssignedDriver = ride.driverId === userId;
+
+    if (!isRider && !isAssignedDriver) {
       return NextResponse.json(
         { ok: false, error: "Not allowed" },
         { status: 403, headers: corsHeaders }

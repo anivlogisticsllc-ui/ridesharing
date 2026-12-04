@@ -45,6 +45,8 @@ type DriverRide = {
   unreadCount?: number;
 
   fareCents: number;
+  cardPaymentStatus?: string | null;
+  cardCapturedAt?: string | null;
 
   paymentType?: PaymentType | null;
   cashDiscountBps?: number | null;
@@ -343,6 +345,7 @@ export default function DriverPortalInner() {
 
   const [rideActionError, setRideActionError] = useState<string | null>(null);
   const [rideActionBanner, setRideActionBanner] = useState<RideActionBanner>(null);
+  const pendingBillingRideIdRef = useRef<string | null>(null);
   const [busyRideId, setBusyRideId] = useState<string | null>(null);
 
   const [reportingRideId, setReportingRideId] = useState<string | null>(null);
@@ -375,6 +378,26 @@ export default function DriverPortalInner() {
       }
 
       const serverCompleted = data.completed.map(normalizeRide);
+      const pendingBillingRideId = pendingBillingRideIdRef.current;
+
+      if (pendingBillingRideId) {
+        const billedRide = serverCompleted.find(
+          (ride) => ride.rideId === pendingBillingRideId
+        );
+
+        if (
+          billedRide?.cardPaymentStatus === "SUCCEEDED" &&
+          billedRide.cardCapturedAt
+        ) {
+          pendingBillingRideIdRef.current = null;
+          setRideActionBanner({
+            tone: "good",
+            title: "Card payment captured.",
+            body: "Payment for the completed ride was captured successfully.",
+          });
+        }
+      }
+
       const serverCompletedIds = new Set(serverCompleted.map((ride) => ride.rideId));
       // Once the server confirms completion, its record becomes authoritative.
       for (const rideId of locallyCompletedRidesRef.current.keys()) {
@@ -680,6 +703,12 @@ export default function DriverPortalInner() {
         return prevAccepted.filter((r) => r.rideId !== rideId);
       });
 
+      pendingBillingRideIdRef.current =
+        data.payment?.method === "CARD" &&
+        (data.billing?.outstandingAmountCents ?? 0) > 0
+          ? rideId
+          : null;
+
       if (data.billing && data.billing.outstandingAmountCents > 0) {
         setRideActionBanner({
           tone: "warning",
@@ -759,7 +788,7 @@ export default function DriverPortalInner() {
     }
 
     if (state === "ACTIVE") {
-      return { tone: "good" as const, title: "Driver membership is active.", body: "Thanks — billing is active for your account." };
+      return { tone: "good" as const, title: "Driver membership is active.", body: "Thanks. Billing is active for your account." };
     }
 
     if (state === "EXPIRED") {
@@ -824,7 +853,7 @@ export default function DriverPortalInner() {
   }, [completedRides, today, nowTick]);
 
   if (status === "loading" || !session) {
-    return <p className="py-10 text-center text-slate-600">Loading…</p>;
+    return <p className="py-10 text-center text-slate-600">Loading...</p>;
   }
 
   const driverName = sessionUser?.name || "your driver";
@@ -834,7 +863,7 @@ export default function DriverPortalInner() {
       <div className="mx-auto max-w-4xl space-y-8 px-4 py-10">
         <section>
           {membershipLoading ? (
-            <p className="text-xs text-slate-500">Checking membership…</p>
+            <p className="text-xs text-slate-500">Checking membership...</p>
           ) : membershipBanner ? (
             <div
               className={`rounded-2xl border px-4 py-3 text-xs ${
@@ -894,7 +923,7 @@ export default function DriverPortalInner() {
           <h2 className="text-sm font-semibold text-slate-800">My accepted rides</h2>
 
           {ridesLoading ? (
-            <p className="text-sm text-slate-500">Loading rides…</p>
+            <p className="text-sm text-slate-500">Loading rides...</p>
           ) : ridesError ? (
             <p className="text-sm text-rose-600">{ridesError}</p>
           ) : sortedAcceptedRides.length === 0 ? (
@@ -1008,7 +1037,7 @@ export default function DriverPortalInner() {
           <h2 className="text-sm font-semibold text-slate-800">Rides completed today</h2>
 
           {ridesLoading ? (
-            <p className="text-sm text-slate-500">Loading…</p>
+            <p className="text-sm text-slate-500">Loading...</p>
           ) : dedupedTodayCompletedRides.length === 0 ? (
             <p className="text-sm text-slate-500">No rides completed today.</p>
           ) : (
@@ -1113,7 +1142,7 @@ export default function DriverPortalInner() {
                           }`}
                           title={canReport ? "Report unpaid (cash rides only)" : "Disabled after 10 minutes from completion"}
                         >
-                          {reportingRideId === ride.rideId ? "Reporting…" : "Report unpaid"}
+                          {reportingRideId === ride.rideId ? "Reporting..." : "Report unpaid"}
                         </button>
                       ) : null}
                     </div>
@@ -1136,7 +1165,7 @@ export default function DriverPortalInner() {
           <h2 className="text-sm font-semibold text-slate-800">My service cities</h2>
 
           {serviceLoading ? (
-            <p className="text-sm text-slate-500">Loading service area…</p>
+            <p className="text-sm text-slate-500">Loading service area...</p>
           ) : serviceCities.length === 0 ? (
             <p className="text-sm text-slate-500">You haven&apos;t added any cities yet.</p>
           ) : (
@@ -1181,7 +1210,7 @@ export default function DriverPortalInner() {
               disabled={savingCity || !cityName.trim()}
               className="rounded-full bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-60"
             >
-              {savingCity ? "Adding…" : "Add city"}
+              {savingCity ? "Adding..." : "Add city"}
             </button>
           </form>
           {cityError ? <p className="mt-2 text-xs text-rose-600">{cityError}</p> : null}
@@ -1260,7 +1289,7 @@ export default function DriverPortalInner() {
                   className="rounded-full bg-rose-600 px-4 py-2 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-60"
                   disabled={!!reportingRideId}
                 >
-                  {reportingRideId ? "Submitting…" : "Submit report"}
+                  {reportingRideId ? "Submitting..." : "Submit report"}
                 </button>
               </div>
             </div>

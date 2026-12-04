@@ -49,7 +49,14 @@ export default function LoginScreen() {
         user: data.user,
       });
 
-      router.replace("/rider");
+      if (data.user.role === "DRIVER") {
+        router.replace("/driver");
+      } else if (data.user.role === "RIDER") {
+        router.replace("/rider");
+      } else {
+        router.replace("/");
+      }
+
     } catch (err) {
       setError(err instanceof Error ? err.message : "Login failed.");
     } finally {

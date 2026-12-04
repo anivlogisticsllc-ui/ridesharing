@@ -1,75 +1,121 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import {
-  RideStatus,
-  PaymentType,
   bpsToPercentLabel,
-  buildTripMeterSnapshot,
   formatTripDuration,
+  type PaymentType,
+  type RideStatus,
 } from "@/lib/trip-meter";
 
 type RiderTripMeterProps = {
+  rideId: string;
   status: RideStatus;
-  tripStartedAt: string | Date | null;
-  tripCompletedAt: string | Date | null;
   paymentType?: PaymentType | null;
   cashDiscountBps?: number | null;
-
+  driverName?: string | null;
   onRequestCompleteTrip?: () => Promise<void> | void;
   requestBusy?: boolean;
   requestSent?: boolean;
+};
 
-  baseFare?: number;
-  perMinute?: number;
-  perMile?: number;
+type MeterSnapshot = {
+  rideId: string;
+  elapsedSeconds: number;
+  distanceMiles: number;
+  fareCents: number;
+  running: boolean;
+};
 
-  driverName?: string | null;
+type MeterResponse =
+  | { ok: true; meter: MeterSnapshot }
+  | { ok: false; error: string };
+
+const readingStyle = {
+  flex: 1,
+  minWidth: 160,
+  padding: 8,
+  borderRadius: 8,
+  background: "#f8fafc",
+  border: "1px solid #e5e7eb",
+};
+
+const labelStyle = {
+  fontSize: 11,
+  color: "#6b7280",
+  marginBottom: 4,
+};
+
+const valueStyle = {
+  fontSize: 14,
+  fontWeight: 700,
+  color: "#111827",
 };
 
 export function RiderTripMeter({
+  rideId,
   status,
-  tripStartedAt,
-  tripCompletedAt,
   paymentType = null,
   cashDiscountBps = null,
+  driverName = null,
   onRequestCompleteTrip,
   requestBusy = false,
   requestSent = false,
-  baseFare = 3.0,
-  perMinute = 0.5,
-  perMile = 1.2,
-  driverName = null,
 }: RiderTripMeterProps) {
-  const [now, setNow] = useState<Date>(() => new Date());
-
+  const [meter, setMeter] = useState<MeterSnapshot | null>(null);
   const isActive = status === "IN_ROUTE";
   const isCompleted = status === "COMPLETED";
 
+  const snapshot =
+    meter?.rideId === rideId &&
+    (isActive || (isCompleted && !meter.running))
+      ? meter
+      : null;
+
   useEffect(() => {
-    if (!isActive) return;
-    const id = setInterval(() => setNow(new Date()), 1000);
-    return () => clearInterval(id);
-  }, [isActive]);
+    if (!rideId || (!isActive && !isCompleted)) return;
 
-  const snapshot = useMemo(
-    () =>
-      buildTripMeterSnapshot({
-        status,
-        tripStartedAt,
-        tripCompletedAt,
-        now,
-        baseFare,
-        perMinute,
-        perMile,
-      }),
-    [status, tripStartedAt, tripCompletedAt, now, baseFare, perMinute, perMile]
-  );
+    const controller = new AbortController();
+    let nextPoll: number | undefined;
 
-  const showCash = paymentType === "CASH";
-  const showCard = paymentType === "CARD";
+    async function loadMeter() {
+      let stopped = false;
+
+      try {
+        const response = await fetch(
+          `/api/rider/meter?rideId=${encodeURIComponent(rideId)}`,
+          { cache: "no-store", signal: controller.signal }
+        );
+
+        if (!response.ok) return;
+
+        const data = (await response.json()) as MeterResponse;
+        if (!data.ok || controller.signal.aborted) return;
+        if (data.meter.rideId !== rideId) return;
+
+        stopped = !data.meter.running;
+        setMeter(data.meter);
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          console.error("Failed to load rider meter:", error);
+        }
+      } finally {
+        if (!controller.signal.aborted && !stopped) {
+          nextPoll = window.setTimeout(() => void loadMeter(), 2000);
+        }
+      }
+    }
+
+    void loadMeter();
+
+    return () => {
+      controller.abort();
+      if (nextPoll !== undefined) window.clearTimeout(nextPoll);
+    };
+  }, [rideId, isActive, isCompleted]);
+
   const discountLabel =
-    showCash && typeof cashDiscountBps === "number" && cashDiscountBps > 0
+    paymentType === "CASH" && cashDiscountBps != null && cashDiscountBps > 0
       ? ` (-${bpsToPercentLabel(cashDiscountBps)})`
       : "";
 
@@ -88,143 +134,89 @@ export function RiderTripMeter({
       <div
         style={{
           display: "flex",
-          justifyContent: "space-between",
           alignItems: "center",
           gap: 8,
           flexWrap: "wrap",
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <div
+        <strong style={{ fontSize: 12, color: "#4b5563" }}>Ride meter</strong>
+
+        {paymentType === "CASH" || paymentType === "CARD" ? (
+          <span
             style={{
-              fontSize: 12,
-              fontWeight: 600,
-              textTransform: "uppercase",
-              letterSpacing: 0.5,
-              color: "#4b5563",
+              fontSize: 11,
+              fontWeight: 700,
+              padding: "2px 8px",
+              borderRadius: 999,
+              border: "1px solid #e5e7eb",
+              background: "#f8fafc",
             }}
           >
-            Ride meter
-          </div>
+            {paymentType}
+            {discountLabel}
+          </span>
+        ) : null}
 
-          {(showCash || showCard) && (
-            <span
-              style={{
-                fontSize: 11,
-                fontWeight: 700,
-                padding: "2px 8px",
-                borderRadius: 999,
-                border: "1px solid #e5e7eb",
-                background: "#f8fafc",
-                color: "#111827",
-                whiteSpace: "nowrap",
-              }}
-            >
-              {showCash ? `CASH${discountLabel}` : "CARD"}
-            </span>
-          )}
+        {driverName ? (
+          <span style={{ fontSize: 12, color: "#6b7280" }}>
+            Driver: <strong>{driverName}</strong>
+          </span>
+        ) : null}
 
-          {driverName ? (
-            <span style={{ fontSize: 12, color: "#6b7280" }}>
-              Driver: <span style={{ fontWeight: 600, color: "#111827" }}>{driverName}</span>
-            </span>
-          ) : null}
-        </div>
-
-        <div
+        <strong
           style={{
-            fontVariantNumeric: "tabular-nums",
-            fontFamily: "system-ui, sans-serif",
+            marginLeft: "auto",
             fontSize: 20,
-            fontWeight: 700,
-            color: "#111827",
+            fontVariantNumeric: "tabular-nums",
           }}
         >
-          {formatTripDuration(snapshot.elapsedMs)}
-        </div>
+          {snapshot
+            ? formatTripDuration(snapshot.elapsedSeconds * 1000)
+            : "—"}
+        </strong>
       </div>
 
-      <div style={{ display: "flex", gap: 12, flexWrap: "wrap", fontSize: 12 }}>
-        <div
-          style={{
-            flex: 1,
-            minWidth: 160,
-            padding: 8,
-            borderRadius: 8,
-            background: "#f8fafc",
-            border: "1px solid #e5e7eb",
-          }}
-        >
-          <div style={{ fontSize: 11, color: "#6b7280", marginBottom: 4 }}>
-            Distance (est.)
-          </div>
-          <div style={{ fontSize: 14, fontWeight: 700, color: "#111827" }}>
-            {snapshot.distanceMiles > 0 ? `${snapshot.distanceMiles.toFixed(2)} miles` : "—"}
+      <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+        <div style={readingStyle}>
+          <div style={labelStyle}>GPS distance</div>
+          <div style={valueStyle}>
+            {snapshot ? `${snapshot.distanceMiles.toFixed(2)} miles` : "—"}
           </div>
         </div>
 
-        <div
-          style={{
-            flex: 1,
-            minWidth: 160,
-            padding: 8,
-            borderRadius: 8,
-            background: "#f8fafc",
-            border: "1px solid #e5e7eb",
-          }}
-        >
-          <div style={{ fontSize: 11, color: "#6b7280", marginBottom: 4 }}>
-            Fare (est.)
+        <div style={readingStyle}>
+          <div style={labelStyle}>
+            {isCompleted ? "Meter fare" : "Estimated fare"}
           </div>
-          <div style={{ fontSize: 14, fontWeight: 700, color: "#111827" }}>
-            ${snapshot.estimatedFareDollars.toFixed(2)}
+          <div style={valueStyle}>
+            {snapshot ? `$${(snapshot.fareCents / 100).toFixed(2)}` : "—"}
           </div>
         </div>
       </div>
 
-      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 4 }}>
-        {isActive && (
-          <span
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 6,
-              padding: "4px 8px",
-              borderRadius: 999,
-              fontSize: 11,
-              fontWeight: 600,
-              background: "#dcfce7",
-              color: "#166534",
-              whiteSpace: "nowrap",
-            }}
-          >
-            <span
-              style={{
-                width: 8,
-                height: 8,
-                borderRadius: 999,
-                background: "#22c55e",
-              }}
-            />
-            Meter running
-          </span>
-        )}
-
-        {isCompleted && (
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: 8,
+          flexWrap: "wrap",
+          marginTop: 4,
+        }}
+      >
+        {isCompleted || isActive ? (
           <span
             style={{
               padding: "4px 8px",
               borderRadius: 999,
               fontSize: 11,
               fontWeight: 600,
-              background: "#e5e7eb",
-              color: "#374151",
-              whiteSpace: "nowrap",
+              background: isCompleted ? "#e5e7eb" : "#dcfce7",
+              color: isCompleted ? "#374151" : "#166534",
             }}
           >
-            Trip completed
+            {isCompleted ? "Trip completed" : "Meter running"}
           </span>
-        )}
+        ) : null}
 
         {isActive && onRequestCompleteTrip ? (
           <button
@@ -246,8 +238,8 @@ export function RiderTripMeter({
             {requestBusy
               ? "Sending..."
               : requestSent
-              ? "Request sent"
-              : "Complete Trip"}
+                ? "Request sent"
+                : "Complete Trip"}
           </button>
         ) : null}
       </div>

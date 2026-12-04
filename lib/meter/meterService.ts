@@ -193,6 +193,20 @@ export async function processVehicleMeterGps(
     };
   }
 
+    const observationTime = new Date(currentPoint.recordedAt).getTime();
+    const meterStartTime = meter.startedAt.getTime();
+
+    if (
+    !Number.isFinite(observationTime) ||
+    observationTime < meterStartTime
+    ) {
+    return {
+        updated: false,
+        reason: "GPS_BEFORE_METER_START",
+        meter: getSnapshot(meter, asOf),
+    };
+    }
+
   const previousPoint: MeterGpsPoint | null =
     meter.lastLatitude !== null &&
     meter.lastLongitude !== null &&

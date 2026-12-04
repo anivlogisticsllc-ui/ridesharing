@@ -62,6 +62,22 @@ type Booking = {
 
 type ApiResponse = { ok: true; bookings: Booking[] } | { ok: false; error: string };
 
+
+type ServerRideMeter = {
+  rideId: string;
+  distanceMiles: number;
+  elapsedSeconds: number;
+  fareCents: number;
+  startedAt: string;
+  stoppedAt: string | null;
+  running: boolean;
+};
+
+type MeterApiResponse =
+  | { ok: true; meter: ServerRideMeter }
+  | { ok: false; error: string };
+
+
 function safeDate(value: string | null | undefined): Date | null {
   if (!value) return null;
   const d = new Date(value);
@@ -182,6 +198,10 @@ export default function RiderTripPage() {
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [hasUnreadChat, setHasUnreadChat] = useState(false);
 
+  const [serverMeter, setServerMeter] = useState<ServerRideMeter | null>(null);
+  const [meterError, setMeterError] = useState<string | null>(null);
+
+
   async function loadTrip(targetRideId: string, opts?: { silent?: boolean }) {
     try {
       if (!opts?.silent) {
@@ -235,6 +255,7 @@ export default function RiderTripPage() {
     };
   }, [rideId, booking?.rideStatus, booking?.tipStatus, booking?.paymentType]);
 
+
   useEffect(() => {
     if (!booking?.tripStartedAt || booking.rideStatus !== "IN_ROUTE") {
       setElapsedSeconds(0);
@@ -244,15 +265,73 @@ export default function RiderTripPage() {
     const startedAt = new Date(booking.tripStartedAt).getTime();
 
     function tick() {
-      const diff = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+      const diff = Math.max(
+        0,
+        Math.floor((Date.now() - startedAt) / 1000)
+      );
       setElapsedSeconds(diff);
     }
 
     tick();
+
     const id = window.setInterval(tick, 1000);
 
     return () => window.clearInterval(id);
   }, [booking?.tripStartedAt, booking?.rideStatus]);
+
+  useEffect(() => {
+    if (!rideId || booking?.rideStatus !== "IN_ROUTE") {
+      setServerMeter(null);
+      setMeterError(null);
+      return;
+    }
+
+    let cancelled = false;
+
+    async function loadServerMeter() {
+      try {
+        const response = await fetch(
+          `/api/rider/meter?rideId=${encodeURIComponent(rideId!)}`,
+          { cache: "no-store" }
+        );
+
+        const data = (await response.json()) as MeterApiResponse;
+
+        if (!response.ok || !data.ok) {
+          throw new Error(
+            !data.ok
+              ? data.error
+              : `Meter request failed: ${response.status}`
+          );
+        }
+
+        if (cancelled) return;
+
+        setServerMeter(data.meter);
+        setMeterError(null);
+      } catch (error) {
+        if (cancelled) return;
+
+        setServerMeter(null);
+        setMeterError(
+          error instanceof Error
+            ? error.message
+            : "Unable to load ride meter."
+        );
+      }
+    }
+
+    void loadServerMeter();
+
+    const intervalId = window.setInterval(() => {
+      void loadServerMeter();
+    }, 2000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+    };
+  }, [rideId, booking?.rideStatus]);
 
   const isTripCompletedOrClosed = useMemo(
     () => (booking ? isChatReadOnly(booking) : true),
@@ -404,27 +483,17 @@ export default function RiderTripPage() {
   const baseFareCents = getBaseFareCents(booking);
   const effectiveFareCents = getEffectiveFareCents(booking);
 
+
   const isLiveMeterRunning = booking.rideStatus === "IN_ROUTE";
 
-  const liveElapsedMinutes = isLiveMeterRunning ? elapsedSeconds / 60 : 0;
-
-  const liveMeterDistanceMiles = isLiveMeterRunning
-    ? Math.max(0, liveElapsedMinutes * 0.416)
-    : 0;
-
-  const liveMeterGrossFareCents = isLiveMeterRunning
-    ? Math.round((3.0 + liveElapsedMinutes * 0.5 + liveMeterDistanceMiles * 1.2) * 100)
-    : null;
-
   const liveDisplayFareCents = isLiveMeterRunning
-    ? liveMeterGrossFareCents
+    ? serverMeter?.fareCents ?? null
     : effectiveFareCents;
 
   const liveDisplayDistanceMiles = isLiveMeterRunning
-    ? liveMeterDistanceMiles
-    : typeof booking.distanceMiles === "number"
-    ? booking.distanceMiles
-    : 0;
+    ? serverMeter?.distanceMiles ?? null
+    : booking.distanceMiles ?? null;
+
 
   const tipAmountCents = normalizeCents(booking.tipAmountCents);
   const hasTip = tipAmountCents > 0;
@@ -928,8 +997,9 @@ async function handleRequestDriverStopMeter() {
               }}
             >
               <div style={{ fontSize: 12, color: "#64748b", marginBottom: 8 }}>
-                Distance (est.)
+                GPS Distance
               </div>
+
               <div
                 style={{
                   fontSize: 32,
@@ -938,9 +1008,13 @@ async function handleRequestDriverStopMeter() {
                   lineHeight: 1.1,
                 }}
               >
-                {booking.distanceMiles != null ? booking.distanceMiles.toFixed(2) : "0.00"} miles
+                {liveDisplayDistanceMiles !== null
+                  ? `${liveDisplayDistanceMiles.toFixed(2)} miles`
+                  : "Unavailable"}
               </div>
             </div>
+
+
 
             <div
               style={{
@@ -961,7 +1035,9 @@ async function handleRequestDriverStopMeter() {
                   lineHeight: 1.1,
                 }}
               >
-                ${formatMoney(liveDisplayFareCents ?? 0)}
+                {liveDisplayFareCents !== null
+                  ? `$${formatMoney(liveDisplayFareCents)}`
+                  : "Unavailable"}
               </div>
               <div style={{ marginTop: 6, fontSize: 12, color: "#64748b" }}>
                 Base + time + distance
@@ -974,30 +1050,24 @@ async function handleRequestDriverStopMeter() {
               </div>
             ) : null}
 
-            <div
-              style={{
-                border: "1px dashed #cbd5e1",
-                borderRadius: 12,
-                padding: 14,
-                background: "#fff",
-              }}
-            >
-              <div style={{ fontSize: 12, color: "#64748b", marginBottom: 8 }}>
-                Elapsed
-              </div>
-              <div
-                style={{
-                  fontSize: 32,
-                  fontWeight: 800,
-                  color: "#111827",
-                  lineHeight: 1.1,
-                  fontVariantNumeric: "tabular-nums",
-                }}
-              >
-                {formatElapsed(elapsedSeconds)}
-              </div>
-            </div>
           </div>
+
+              {meterError && (
+                <div
+                  role="alert"
+                  style={{
+                    marginTop: 10,
+                    padding: 10,
+                    border: "1px solid #fca5a5",
+                    borderRadius: 8,
+                    background: "#fef2f2",
+                    color: "#991b1b",
+                    fontSize: 13,
+                  }}
+                >
+                  Meter unavailable: {meterError}
+                </div>
+              )}
 
           {booking.tripStartedAt && (
             <div
@@ -1087,15 +1157,16 @@ async function handleRequestDriverStopMeter() {
             </div>
           )}
 
-          {booking.distanceMiles != null && (
+          {liveDisplayDistanceMiles !== null && (
             <div>
-              <strong>Distance:</strong> {liveDisplayDistanceMiles > 0 ? `${liveDisplayDistanceMiles.toFixed(2)} miles` : "—"}
+              <strong>Distance:</strong> {" "}
+              {liveDisplayDistanceMiles.toFixed(2)} miles
             </div>
           )}
 
           {typeof baseFareCents === "number" && (
             <div>
-              <strong>Estimated ride fare:</strong>{" "}
+              <strong>Original booking fare:</strong>{" "}
               <span style={{ fontWeight: 700 }}>${formatMoney(baseFareCents)}</span>
             </div>
           )}

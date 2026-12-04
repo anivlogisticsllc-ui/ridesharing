@@ -11,23 +11,19 @@ type PortalRide = {
   destinationCity: string;
   departureTime: string;
   status: string;
-
   riderName: string | null;
   riderPublicId: string | null;
-
   conversationId: string | null;
   unreadCount: number;
-
   bookingId: string | null;
   paymentType: string | null;
   cashDiscountBps: number | null;
-
   tripStartedAt: string | null;
   tripCompletedAt: string | null;
   distanceMiles: number | null;
-
   fareCents: number;
-
+  cardPaymentStatus: string | null;
+  cardCapturedAt: string | null;
   riderRequestedCompletion: boolean;
   riderRequestedCompletionAt: string | null;
 };
@@ -47,7 +43,6 @@ function computeFareCents(args: {
   bookingFinalAmountCents: number | null | undefined;
 }) {
   const { rideTotalCents, bookingFinalAmountCents } = args;
-
   if (
     typeof bookingFinalAmountCents === "number" &&
     Number.isFinite(bookingFinalAmountCents) &&
@@ -55,7 +50,6 @@ function computeFareCents(args: {
   ) {
     return bookingFinalAmountCents;
   }
-
   return typeof rideTotalCents === "number" && Number.isFinite(rideTotalCents)
     ? rideTotalCents
     : 0;
@@ -65,18 +59,14 @@ export async function GET() {
   try {
     const session = await getServerSession(authOptions);
     const user = (session?.user ?? null) as SessionUser | null;
-
     const userId = user?.id;
-    const role = user?.role;
-
     if (!userId) {
       return NextResponse.json(
         { ok: false, error: "Not authenticated" } satisfies ApiResponse,
         { status: 401 }
       );
     }
-
-    if (!isDriverRole(role)) {
+    if (!isDriverRole(user?.role)) {
       return NextResponse.json(
         { ok: false, error: "Not a driver" } satisfies ApiResponse,
         { status: 403 }
@@ -84,10 +74,7 @@ export async function GET() {
     }
 
     const accepted = await prisma.ride.findMany({
-      where: {
-        driverId: userId,
-        status: { in: ["ACCEPTED", "IN_ROUTE"] },
-      },
+      where: { driverId: userId, status: { in: ["ACCEPTED", "IN_ROUTE"] } },
       orderBy: { departureTime: "asc" },
       include: {
         bookings: {
@@ -107,20 +94,12 @@ export async function GET() {
           take: 1,
           select: { id: true },
         },
-        rider: {
-          select: {
-            name: true,
-            publicId: true,
-          },
-        },
+        rider: { select: { name: true, publicId: true } },
       },
     });
 
     const completed = await prisma.ride.findMany({
-      where: {
-        driverId: userId,
-        status: "COMPLETED",
-      },
+      where: { driverId: userId, status: "COMPLETED" },
       orderBy: { tripCompletedAt: "desc" },
       include: {
         bookings: {
@@ -140,33 +119,37 @@ export async function GET() {
           take: 1,
           select: { id: true },
         },
-        rider: {
-          select: {
-            name: true,
-            publicId: true,
-          },
-        },
+        rider: { select: { name: true, publicId: true } },
       },
     });
 
     const allRides = [...accepted, ...completed];
+    const cardPayments = allRides.length
+      ? await prisma.ridePayment.findMany({
+          where: {
+            rideId: { in: allRides.map((ride) => ride.id) },
+            paymentType: "CARD",
+          },
+          orderBy: { createdAt: "desc" },
+          select: { rideId: true, status: true, capturedAt: true },
+        })
+      : [];
+    const cardPaymentByRideId = new Map<string, (typeof cardPayments)[number]>();
+    for (const payment of cardPayments) {
+      if (!cardPaymentByRideId.has(payment.rideId)) {
+        cardPaymentByRideId.set(payment.rideId, payment);
+      }
+    }
 
-    const conversationIds = Array.from(
-      new Set(
-        allRides
-          .map((ride) => ride.conversations?.[0]?.id ?? null)
-          .filter((value): value is string => typeof value === "string" && value.length > 0)
-      )
-    );
-
+    const conversationIds = Array.from(new Set(
+      allRides.map((ride) => ride.conversations[0]?.id ?? null)
+        .filter((value): value is string => typeof value === "string" && value.length > 0)
+    ));
     const unreadByConversationId: Record<string, number> = {};
-
     if (conversationIds.length) {
       const rows = await prisma.$queryRaw<{ conversationId: string; unreadCount: bigint }[]>(
         Prisma.sql`
-          SELECT
-            c."id" as "conversationId",
-            COUNT(m."id")::bigint as "unreadCount"
+          SELECT c."id" as "conversationId", COUNT(m."id")::bigint as "unreadCount"
           FROM "Conversation" c
           LEFT JOIN "Message" m
             ON m."conversationId" = c."id"
@@ -177,25 +160,18 @@ export async function GET() {
           GROUP BY c."id"
         `
       );
-
       for (const row of rows) {
         unreadByConversationId[row.conversationId] = Number(row.unreadCount);
       }
     }
 
-    const bookingIds = Array.from(
-      new Set(
-        allRides
-          .map((ride) => ride.bookings?.[0]?.id ?? null)
-          .filter((value): value is string => typeof value === "string" && value.length > 0)
-      )
-    );
-
+    const bookingIds = Array.from(new Set(
+      allRides.map((ride) => ride.bookings[0]?.id ?? null)
+        .filter((value): value is string => typeof value === "string" && value.length > 0)
+    ));
     const riderCompletionByBookingId: Record<
-      string,
-      { requested: boolean; requestedAt: string | null }
+      string, { requested: boolean; requestedAt: string | null }
     > = {};
-
     if (bookingIds.length) {
       const auditLogs = await prisma.rideAuditLog.findMany({
         where: {
@@ -203,12 +179,8 @@ export async function GET() {
           type: "RIDER_REQUESTED_TRIP_COMPLETION",
         },
         orderBy: [{ createdAt: "desc" }],
-        select: {
-          bookingId: true,
-          createdAt: true,
-        },
+        select: { bookingId: true, createdAt: true },
       });
-
       for (const log of auditLogs) {
         if (!riderCompletionByBookingId[log.bookingId]) {
           riderCompletionByBookingId[log.bookingId] = {
@@ -220,63 +192,45 @@ export async function GET() {
     }
 
     const mapRide = (ride: (typeof accepted)[number]): PortalRide => {
-      const booking = ride.bookings?.[0] ?? null;
-      const conversationId = ride.conversations?.[0]?.id ?? null;
-
-      const fareCents = computeFareCents({
-        rideTotalCents: ride.totalPriceCents,
-        bookingFinalAmountCents: booking?.finalAmountCents ?? null,
-      });
-
-      const riderCompletion =
-        booking?.id != null
-          ? riderCompletionByBookingId[booking.id] ?? {
-              requested: false,
-              requestedAt: null,
-            }
-          : {
-              requested: false,
-              requestedAt: null,
-            };
-
+      const booking = ride.bookings[0] ?? null;
+      const cardPayment = cardPaymentByRideId.get(ride.id);
+      const conversationId = ride.conversations[0]?.id ?? null;
+      const riderCompletion = booking
+        ? riderCompletionByBookingId[booking.id]
+        : undefined;
       return {
         rideId: ride.id,
         originCity: ride.originCity,
         destinationCity: ride.destinationCity,
         departureTime: ride.departureTime.toISOString(),
         status: ride.status,
-
         riderName: ride.rider?.name ?? null,
         riderPublicId: ride.rider?.publicId ?? null,
-
         conversationId,
         unreadCount: conversationId ? unreadByConversationId[conversationId] ?? 0 : 0,
-
         bookingId: booking?.id ?? null,
         paymentType: booking?.paymentType ?? null,
         cashDiscountBps: booking?.cashDiscountBps ?? null,
-
-        tripStartedAt: ride.tripStartedAt ? ride.tripStartedAt.toISOString() : null,
-        tripCompletedAt: ride.tripCompletedAt ? ride.tripCompletedAt.toISOString() : null,
+        tripStartedAt: ride.tripStartedAt?.toISOString() ?? null,
+        tripCompletedAt: ride.tripCompletedAt?.toISOString() ?? null,
         distanceMiles: ride.distanceMiles ?? null,
-
-        fareCents,
-
-        riderRequestedCompletion: riderCompletion.requested,
-        riderRequestedCompletionAt: riderCompletion.requestedAt,
+        fareCents: computeFareCents({
+          rideTotalCents: ride.totalPriceCents,
+          bookingFinalAmountCents: booking?.finalAmountCents ?? null,
+        }),
+        cardPaymentStatus: cardPayment?.status ?? null,
+        cardCapturedAt: cardPayment?.capturedAt?.toISOString() ?? null,
+        riderRequestedCompletion: riderCompletion?.requested ?? false,
+        riderRequestedCompletionAt: riderCompletion?.requestedAt ?? null,
       };
     };
 
     return NextResponse.json(
-      {
-        ok: true,
-        accepted: accepted.map(mapRide),
-        completed: completed.map(mapRide),
-      } satisfies ApiResponse,
-      { status: 200 }
+      { ok: true, accepted: accepted.map(mapRide), completed: completed.map(mapRide) } satisfies ApiResponse,
+      { status: 200, headers: { "Cache-Control": "no-store" } }
     );
-  } catch (err) {
-    console.error("GET /api/driver/portal-rides error:", err);
+  } catch (error) {
+    console.error("GET /api/driver/portal-rides error:", error);
     return NextResponse.json(
       { ok: false, error: "Internal server error" } satisfies ApiResponse,
       { status: 500 }

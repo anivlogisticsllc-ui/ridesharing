@@ -12,15 +12,43 @@ import {
 
 import { apiRequest } from "../../../services/api";
 import { getAuthToken } from "../../../services/auth";
+import VehicleTrackingMap from "../../../components/VehicleTrackingMap";
 import type {
   RiderBooking,
   RiderBookingsResponse,
 } from "../../../types/rider";
 
+type ServerMeter = {
+  rideId: string;
+  elapsedSeconds: number;
+  distanceMiles: number;
+  fareCents: number;
+  running: boolean;
+};
+
+type ServerMeterResponse =
+  | { ok: true; meter: ServerMeter }
+  | { ok: false; error: string };
+
 type NotificationRow = {
   conversationId: string;
   unreadCount: number;
 };
+
+type LiveLocationResponse =
+  | {
+      ok: true;
+      rideId: string;
+      rideStatus: string;
+      trackingActive: boolean;
+      locations: Array<{
+        source: "RIDER" | "VEHICLE";
+        latitude: number;
+        longitude: number;
+        recordedAt: string;
+      }>;
+    }
+  | { ok: false; error: string };
 
 type NotificationResponse =
   | {
@@ -134,7 +162,76 @@ export default function RiderTripDetailsScreen() {
       : "";
 
   const [booking, setBooking] =
-    useState<RiderBooking | null>(null);
+      useState<RiderBooking | null>(null);
+
+    const [serverMeter, setServerMeter] =
+      useState<ServerMeter | null>(null);
+
+    const meterRideStatus = booking?.rideStatus;
+
+    const meter =
+      serverMeter?.rideId === rideId &&
+      (meterRideStatus === "IN_ROUTE" ||
+        (meterRideStatus === "COMPLETED" && !serverMeter.running))
+        ? serverMeter
+        : null;
+
+    useEffect(() => {
+      if (
+        !rideId ||
+        (meterRideStatus !== "IN_ROUTE" &&
+          meterRideStatus !== "COMPLETED")
+      ) {
+        return;
+      }
+
+      let cancelled = false;
+      let nextPoll: ReturnType<typeof setTimeout> | undefined;
+
+      async function loadMeter() {
+        let stopped = false;
+
+        try {
+          const token = await getAuthToken();
+          if (!token || cancelled) return;
+
+          const response = await apiRequest<ServerMeterResponse>(
+            `/api/rider/meter?rideId=${encodeURIComponent(rideId)}`,
+            { token }
+          );
+
+          if (cancelled) return;
+
+          if (!response.ok) {
+            console.error("Failed to load rider meter:", response.error);
+            return;
+          }
+
+          if (response.meter.rideId !== rideId) return;
+
+          stopped = !response.meter.running;
+          setServerMeter(response.meter);
+        } catch (error) {
+          if (!cancelled) {
+            console.error("Failed to load rider meter:", error);
+          }
+        } finally {
+          if (!cancelled && !stopped) {
+            nextPoll = setTimeout(() => void loadMeter(), 2000);
+          }
+        }
+      }
+
+      void loadMeter();
+
+      return () => {
+        cancelled = true;
+
+        if (nextPoll !== undefined) {
+          clearTimeout(nextPoll);
+        }
+      };
+    }, [rideId, meterRideStatus]);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] =
@@ -142,6 +239,14 @@ export default function RiderTripDetailsScreen() {
 
   const [unreadCount, setUnreadCount] = useState(0);
   const [now, setNow] = useState(() => new Date());
+
+  const [vehicleLocation, setVehicleLocation] = useState<{
+   latitude: number;
+   longitude: number;
+  } | null>(null);
+
+  const [locationMessage, setLocationMessage] =
+   useState<string | null>(null);
 
   const [selectedTipPercent, setSelectedTipPercent] =
     useState<number | null>(null);
@@ -234,6 +339,107 @@ export default function RiderTripDetailsScreen() {
 
     return () => clearInterval(id);
   }, [rideId]);
+
+
+  useEffect(() => {
+    if (
+      !rideId ||
+      (booking?.rideStatus !== "ACCEPTED" &&
+        booking?.rideStatus !== "IN_ROUTE")
+    ) {
+      setVehicleLocation(null);
+      setLocationMessage(null);
+      return;
+    }
+
+    let active = true;
+    let pending = false;
+
+    const fetchVehicleLocation = async () => {
+      if (pending) return;
+
+      pending = true;
+
+      try {
+        const token = await getAuthToken();
+
+        const response = await apiRequest<LiveLocationResponse>(
+          `/api/mobile/location/live?rideId=${encodeURIComponent(rideId)}`,
+          { token }
+        );
+
+        if (!active) return;
+
+        if (!response.ok) {
+          // Keep the last known position.
+          setLocationMessage(
+            response.error || "Vehicle location temporarily unavailable."
+          );
+          return;
+        }
+
+        if (!response.trackingActive) {
+          // Tracking has ended.
+          setVehicleLocation(null);
+          setLocationMessage(null);
+          return;
+        }
+
+        const vehicle = response.locations.find(
+          (location) => location.source === "VEHICLE"
+        );
+
+        if (
+          vehicle &&
+          Number.isFinite(vehicle.latitude) &&
+          Number.isFinite(vehicle.longitude)
+        ) {
+          setVehicleLocation((previous) => {
+            if (
+              previous &&
+              previous.latitude === vehicle.latitude &&
+              previous.longitude === vehicle.longitude
+            ) {
+              return previous;
+            }
+
+            return {
+              latitude: vehicle.latitude,
+              longitude: vehicle.longitude,
+            };
+          });
+
+          setLocationMessage(null);
+        } else {
+          // GPS may temporarily be stale or unavailable.
+          // Preserve the last known position.
+          setLocationMessage(
+            "Vehicle GPS temporarily unavailable. Showing last known location."
+          );
+        }
+      } catch {
+        if (active) {
+          // Network errors should not destroy the map.
+          setLocationMessage(
+            "Unable to refresh GPS. Showing last known location."
+          );
+        }
+      } finally {
+        pending = false;
+      }
+    };
+
+    void fetchVehicleLocation();
+
+    const interval = setInterval(() => {
+      void fetchVehicleLocation();
+    }, 5000);
+
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, [rideId, booking?.rideStatus]);
 
   useEffect(() => {
     const conversationId =
@@ -378,7 +584,7 @@ export default function RiderTripDetailsScreen() {
 
   const liveFare =
     booking.rideStatus === "IN_ROUTE"
-      ? booking.totalPriceCents ?? normalFare
+      ? meter?.fareCents ?? null
       : normalFare;
 
   const baseFareCents = getBaseFareCents(booking);
@@ -660,6 +866,49 @@ export default function RiderTripDetailsScreen() {
         </View>
       ) : null}
 
+      {(booking.rideStatus === "ACCEPTED" ||
+        booking.rideStatus === "IN_ROUTE") ? (
+        <View
+          style={{
+            marginBottom: 14,
+            borderWidth: 1,
+            borderColor: "#e5e7eb",
+            borderRadius: 16,
+            padding: 14,
+            backgroundColor: "#ffffff",
+          }}
+        >
+          <Text
+            style={{
+              fontSize: 17,
+              fontWeight: "700",
+              color: "#111827",
+              marginBottom: 10,
+            }}
+          >
+            Live vehicle location
+          </Text>
+
+      <VehicleTrackingMap
+        location={vehicleLocation}
+        height={280}
+      />
+
+      {locationMessage ? (
+        <Text
+          style={{
+            color: "#b45309",
+            fontSize: 12,
+            marginTop: 8,
+          }}
+        >
+          {locationMessage}
+        </Text>
+      ) : null}
+
+        </View>
+      ) : null}
+
       {isLive ? (
         <View
           style={{
@@ -708,7 +957,7 @@ export default function RiderTripDetailsScreen() {
                 fontVariant: ["tabular-nums"],
               }}
             >
-              {formatDuration(elapsedMs)}
+              {meter ? formatDuration(meter.elapsedSeconds * 1000) : "—"}
             </Text>
           </View>
 
@@ -720,17 +969,13 @@ export default function RiderTripDetailsScreen() {
             }}
           >
             <LiveValue
-              label="Distance"
-              value={
-                typeof booking.distanceMiles === "number"
-                  ? `${booking.distanceMiles.toFixed(2)} mi`
-                  : "—"
-              }
+              label="GPS distance"
+              value={meter ? `${meter.distanceMiles.toFixed(2)} mi` : "—"}
             />
 
             <LiveValue
               label="Estimated fare"
-              value={formatMoney(liveFare)}
+              value={meter ? formatMoney(meter.fareCents) : "—"}
             />
           </View>
 

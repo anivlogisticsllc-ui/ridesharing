@@ -1,6 +1,6 @@
 // pages/api/driver/complete-ride.ts
 import type { NextApiRequest, NextApiResponse } from "next";
-import { getServerSession } from "next-auth";
+import { getDriverRouteUser, prepareDriverRoute } from "@/lib/mobile/driverRouteAuth";
 import {
   BookingStatus,
   PaymentType,
@@ -10,10 +10,11 @@ import {
   TransactionStatus,
   UserRole,
 } from "@prisma/client";
-import { authOptions } from "../auth/[...nextauth]";
+
 import { prisma } from "@/lib/prisma";
 import { guardMembership } from "@/lib/guardMembership";
-import { computeDistanceMiles } from "@/lib/distance";
+import { calculateFare } from "@/lib/meter/calculateFare";
+
 type ApiResponse =
   | {
       ok: true;
@@ -30,27 +31,22 @@ type ApiResponse =
       };
     }
   | { ok: false; error: string };
+
 type CompleteRideBody = {
   rideId?: string;
+  // Legacy fields are intentionally ignored. The server owns the meter.
   elapsedSeconds?: number | null;
   distanceMiles?: number | null;
   fareCents?: number | null;
   unpaid?: boolean;
   note?: string | null;
 };
+
 const PLATFORM_FEE_BPS = 1000;
 const TIP_WINDOW_MS = 24 * 60 * 60 * 1000;
 function asMessage(err: unknown) {
   if (err instanceof Error) return err.message;
   return typeof err === "string" ? err : "Unknown error";
-}
-function clampInt(v: unknown): number | null {
-  const n = typeof v === "number" ? v : typeof v === "string" ? Number(v) : NaN;
-  if (!Number.isFinite(n)) return null;
-  return Math.max(0, Math.round(n));
-}
-function isPositiveNumber(v: unknown): v is number {
-  return typeof v === "number" && Number.isFinite(v) && v > 0;
 }
 function clampCashDiscountBps(bps: unknown) {
   if (typeof bps !== "number" || !Number.isFinite(bps)) return 0;
@@ -159,20 +155,21 @@ export default async function handler(
   req: NextApiRequest,
   res: NextApiResponse<ApiResponse>
 ) {
-  const startedAt = Date.now();
+  if (prepareDriverRoute(req, res)) return;
+
+  const requestStartedAt = Date.now();
   const mark = (label: string) => {
-    console.log(`[complete-ride] ${label}: ${Date.now() - startedAt}ms`);
+    console.log(`[complete-ride] ${label}: ${Date.now() - requestStartedAt}ms`);
   };
-  mark("start");
+
   if (req.method !== "POST") {
-    res.setHeader("Allow", "POST");
+    res.setHeader("Allow", "POST, OPTIONS");
     return res.status(405).json({ ok: false, error: "Method not allowed" });
   }
+
   try {
-    mark("before session");
-    const session = await getServerSession(req, res, authOptions);
-    mark("after session");
-    const user = session?.user as { id?: string; role?: UserRole | string } | undefined;
+    const user = await getDriverRouteUser(req, res);
+
     if (!user?.id) {
       return res.status(401).json({ ok: false, error: "Not authenticated" });
     }
@@ -182,14 +179,15 @@ export default async function handler(
         error: "Only drivers can complete rides.",
       });
     }
+
     const body = (req.body ?? {}) as CompleteRideBody;
     const rideId = typeof body.rideId === "string" ? body.rideId.trim() : "";
     if (!rideId) {
       return res.status(400).json({ ok: false, error: "rideId is required" });
     }
-    const driverId = String(user.id);
-    mark("before profile/gate/ride");
-    const [profile, gate, ride] = await Promise.all([
+
+    const driverId = user.id;
+    const [profile, gate] = await Promise.all([
       prisma.driverProfile.findUnique({
         where: { userId: driverId },
         select: { verificationStatus: true },
@@ -199,28 +197,8 @@ export default async function handler(
         role: UserRole.DRIVER,
         allowTrial: true,
       }),
-      prisma.ride.findFirst({
-        where: { id: rideId, driverId },
-        include: {
-          bookings: {
-            where: {
-              status: {
-                in: [BookingStatus.ACCEPTED, BookingStatus.COMPLETED],
-              },
-            },
-            orderBy: { createdAt: "asc" },
-            take: 1,
-            select: {
-              id: true,
-              riderId: true,
-              paymentType: true,
-              cashDiscountBps: true,
-            },
-          },
-        },
-      }),
     ]);
-    mark("after profile/gate/ride");
+
     if (!profile) {
       return res.status(403).json({
         ok: false,
@@ -239,188 +217,176 @@ export default async function handler(
         error: gate.error || "Membership required.",
       });
     }
-    if (!ride) {
-      return res.status(404).json({
-        ok: false,
-        error: "Ride not found for this driver.",
-      });
-    }
-    if (ride.status === RideStatus.COMPLETED) {
-      mark("already completed response");
-      return res.status(200).json({
-        ok: true,
-        billing: {
-          finalFareCents: ride.totalPriceCents ?? 0,
-          collectedAmountCents: 0,
-          outstandingAmountCents: 0,
-          note: "Ride was already completed.",
-        },
-      });
-    }
-    if (ride.status !== RideStatus.ACCEPTED && ride.status !== RideStatus.IN_ROUTE) {
-      return res.status(400).json({
-        ok: false,
-        error: `Ride must be in ACCEPTED or IN_ROUTE to complete (current: ${ride.status}).`,
-      });
-    }
-    const booking = ride.bookings[0] ?? null;
-    if (!booking) {
-      return res.status(400).json({
-        ok: false,
-        error: "No booking found for this ride.",
-      });
-    }
-    const riderId = typeof booking.riderId === "string" ? booking.riderId : "";
-    if (!riderId) {
-      return res.status(400).json({
-        ok: false,
-        error: "Missing riderId on booking.",
-      });
-    }
-    let finalDistanceMiles: number | null | undefined = null;
-    if (isPositiveNumber(body.distanceMiles)) {
-      finalDistanceMiles = body.distanceMiles;
-    } else if (isPositiveNumber(ride.distanceMiles)) {
-      finalDistanceMiles = ride.distanceMiles;
-    } else if (
-      ride.originLat != null &&
-      ride.originLng != null &&
-      ride.destinationLat != null &&
-      ride.destinationLng != null
-    ) {
-      finalDistanceMiles = computeDistanceMiles(
-        ride.originLat,
-        ride.originLng,
-        ride.destinationLat,
-        ride.destinationLng
-      );
-    }
-    const providedFareCents = clampInt(body.fareCents);
-    const existingRideFareCents = clampInt(ride.totalPriceCents);
-    const finalFareCents =
-      providedFareCents && providedFareCents >= 50
-        ? providedFareCents
-        : existingRideFareCents && existingRideFareCents >= 50
-          ? existingRideFareCents
-          : null;
-    if (!finalFareCents) {
-      return res.status(400).json({
-        ok: false,
-        error: "Missing final fare amount.",
-      });
-    }
-    const completionTime = new Date();
-    const paymentType = (booking.paymentType ?? PaymentType.CARD) as PaymentType;
-    if (paymentType === PaymentType.CASH) {
-      mark("before cash receipt");
-      const receipt = computeReceipt(finalFareCents, booking.cashDiscountBps ?? 0);
-      mark("after cash receipt");
-      mark("before cash transaction");
-      await prisma.$transaction([
-        prisma.ride.update({
-          where: { id: ride.id },
+
+    // The Ride row lock is shared with vehicle GPS updates. This ensures
+    // the last accepted GPS observation and final meter snapshot cannot race.
+    const result = await prisma.$transaction(
+      async (tx) => {
+        const lockedRows = await tx.$queryRaw<Array<{ id: string }>>`
+          SELECT "id"
+          FROM "Ride"
+          WHERE "id" = ${rideId}
+            AND "driverId" = ${driverId}
+          FOR UPDATE
+        `;
+
+        if (lockedRows.length === 0) {
+          return { ok: false as const, status: 404, error: "Ride not found for this driver." };
+        }
+
+        const ride = await tx.ride.findUnique({
+          where: { id: rideId },
+          include: {
+            bookings: {
+              where: {
+                status: {
+                  in: [BookingStatus.ACCEPTED, BookingStatus.COMPLETED],
+                },
+              },
+              orderBy: { createdAt: "asc" },
+              take: 1,
+              select: {
+                id: true,
+                riderId: true,
+                paymentType: true,
+                cashDiscountBps: true,
+              },
+            },
+          },
+        });
+
+        if (!ride) {
+          return { ok: false as const, status: 404, error: "Ride not found." };
+        }
+
+        if (ride.status === RideStatus.COMPLETED) {
+          return {
+            ok: true as const,
+            alreadyCompleted: true as const,
+            finalFareCents: ride.totalPriceCents ?? 0,
+          };
+        }
+
+        if (ride.status !== RideStatus.IN_ROUTE || !ride.tripStartedAt) {
+          return {
+            ok: false as const,
+            status: 409,
+            error: `Ride must have a running meter to complete (current: ${ride.status}).`,
+          };
+        }
+
+        const booking = ride.bookings[0] ?? null;
+        if (!booking || !booking.riderId) {
+          return {
+            ok: false as const,
+            status: 409,
+            error: "An accepted booking with a rider is required.",
+          };
+        }
+
+        const meter = await tx.rideMeter.findUnique({
+          where: { rideId },
+        });
+        if (!meter?.startedAt || meter.stoppedAt !== null) {
+          return {
+            ok: false as const,
+            status: 409,
+            error: "An active authoritative RideMeter is required to complete the ride.",
+          };
+        }
+
+        const completionTime = new Date();
+        const finalMeter = calculateFare({
+          startedAt: meter.startedAt,
+          asOf: completionTime,
+          distanceMiles: meter.distanceMiles,
+          rates: {
+            baseFareCents: meter.baseFareCents,
+            perMinuteCents: meter.perMinuteCents,
+            perMileCents: meter.perMileCents,
+          },
+        });
+
+        const paymentType = booking.paymentType ?? PaymentType.CARD;
+        const isCash = paymentType === PaymentType.CASH;
+        const receipt = computeReceipt(
+          finalMeter.fareCents,
+          isCash ? booking.cashDiscountBps ?? 0 : 0
+        );
+
+        // Keep meter, ride, booking, and location cleanup atomic.
+        await tx.rideMeter.update({
+          where: { rideId },
+          data: {
+            stoppedAt: completionTime,
+            elapsedSeconds: finalMeter.elapsedSeconds,
+            distanceMiles: finalMeter.distanceMiles,
+            fareCents: finalMeter.fareCents,
+          },
+        });
+
+        await tx.ride.update({
+          where: { id: rideId },
           data: {
             status: RideStatus.COMPLETED,
             tripCompletedAt: completionTime,
-            distanceMiles: finalDistanceMiles ?? undefined,
+            distanceMiles: finalMeter.distanceMiles,
             totalPriceCents: receipt.finalAmountCents,
           },
-        }),
-        prisma.booking.update({
-          where: { id: booking.id },
-          data: {
-            status: BookingStatus.COMPLETED,
-            paymentType: PaymentType.CASH,
-            currency: "USD",
-            baseAmountCents: receipt.baseAmountCents,
-            discountCents: receipt.discountCents,
-            finalAmountCents: receipt.finalAmountCents,
-            cashNotPaidNote: body.note?.trim() || null,
-          } as any,
-        }),
-        prisma.riderLiveLocation.deleteMany({
-          where: { rideId: ride.id },
-        }),
-        prisma.vehicleLiveLocation.deleteMany({
-          where: { rideId: ride.id },
-        }),
-      ]);
-      mark("after cash transaction");
-      // Do not block the API response on the secondary accounting rows.
-      void upsertCashPaymentAndTransaction({
-        rideId: ride.id,
-        riderId,
-        driverId,
-        baseAmountCents: receipt.baseAmountCents,
-        discountCents: receipt.discountCents,
-        finalAmountCents: receipt.finalAmountCents,
-      }).catch((err) => {
-        console.error("[complete-ride] cash side effect failed:", err);
-      });
-      mark("before cash response");
-      return res.status(200).json({
-        ok: true,
-        payment: {
-          method: "CASH",
-          amountCents: receipt.finalAmountCents,
-        },
-        billing: {
-          finalFareCents: receipt.finalAmountCents,
-          collectedAmountCents: receipt.finalAmountCents,
-          outstandingAmountCents: 0,
-        },
-      });
-    }
-    mark("before card receipt");
-    const cardReceipt = computeReceipt(finalFareCents, 0);
-    const tipEligibleUntil = new Date(Date.now() + TIP_WINDOW_MS);
-    mark("after card receipt");
-    mark("before authorized lookup");
-    const authorized = await prisma.ridePayment.findFirst({
-      where: {
-        rideId: ride.id,
-        paymentType: PaymentType.CARD,
-        stripePaymentIntentId: { not: null },
-        capturedAt: null,
-        status: {
-          in: [RidePaymentStatus.AUTHORIZED, RidePaymentStatus.PENDING],
-        },
-      },
-      orderBy: { createdAt: "desc" },
-      select: { id: true },
-    });
-    mark("after authorized lookup");
-    mark("before card transaction");
-    await prisma.$transaction([
-      prisma.ride.update({
-        where: { id: ride.id },
-        data: {
-          status: RideStatus.COMPLETED,
-          tripCompletedAt: completionTime,
-          distanceMiles: finalDistanceMiles ?? undefined,
-          totalPriceCents: cardReceipt.finalAmountCents,
-        },
-      }),
-      prisma.booking.update({
-        where: { id: booking.id },
-        data: {
-          status: BookingStatus.COMPLETED,
-          paymentType: PaymentType.CARD,
-          cashDiscountBps: 0,
-          currency: "USD",
-          baseAmountCents: cardReceipt.baseAmountCents,
-          discountCents: cardReceipt.discountCents,
-          finalAmountCents: cardReceipt.finalAmountCents,
-        } as any,
-      }),
-      ...(authorized?.id
-        ? [
-            prisma.ridePayment.update({
-              where: { id: authorized.id },
+        });
+
+        if (isCash) {
+          await tx.booking.update({
+            where: { id: booking.id },
+            data: {
+              status: BookingStatus.COMPLETED,
+              paymentType: PaymentType.CASH,
+              currency: "USD",
+              baseAmountCents: receipt.baseAmountCents,
+              discountCents: receipt.discountCents,
+              finalAmountCents: receipt.finalAmountCents,
+              cashNotPaidNote: body.note?.trim() || null,
+            } as any,
+          });
+        } else {
+          await tx.booking.update({
+            where: { id: booking.id },
+            data: {
+              status: BookingStatus.COMPLETED,
+              paymentType: PaymentType.CARD,
+              cashDiscountBps: 0,
+              currency: "USD",
+              baseAmountCents: receipt.baseAmountCents,
+              discountCents: receipt.discountCents,
+              finalAmountCents: receipt.finalAmountCents,
+            } as any,
+          });
+        }
+
+        let authorizedId: string | null = null;
+        if (!isCash) {
+          const authorized = await tx.ridePayment.findFirst({
+            where: {
+              rideId,
+              paymentType: PaymentType.CARD,
+              stripePaymentIntentId: { not: null },
+              capturedAt: null,
+              status: {
+                in: [RidePaymentStatus.AUTHORIZED, RidePaymentStatus.PENDING],
+              },
+            },
+            orderBy: { createdAt: "desc" },
+            select: { id: true },
+          });
+          authorizedId = authorized?.id ?? null;
+
+          if (authorizedId) {
+            await tx.ridePayment.update({
+              where: { id: authorizedId },
               data: {
-                baseAmountCents: cardReceipt.baseAmountCents,
-                discountCents: cardReceipt.discountCents,
-                finalAmountCents: cardReceipt.finalAmountCents,
+                baseAmountCents: receipt.baseAmountCents,
+                discountCents: receipt.discountCents,
+                finalAmountCents: receipt.finalAmountCents,
                 tipStatus: TipStatus.ELIGIBLE,
                 tipAmountCents: 0,
                 tipPercent: null,
@@ -428,44 +394,96 @@ export default async function handler(
                 tipChargedAt: null,
                 tipSkippedAt: null,
                 stripeTipChargeId: null,
-                tipEligibleUntil,
+                tipEligibleUntil: new Date(completionTime.getTime() + TIP_WINDOW_MS),
               } as any,
-            }),
-          ]
-        : []),
-      prisma.riderLiveLocation.deleteMany({
-        where: { rideId: ride.id },
-      }),
-      prisma.vehicleLiveLocation.deleteMany({
-        where: { rideId: ride.id },
-      }),
-    ]);
-    mark("after card transaction");
-    mark("before card response");
+            });
+          }
+        }
+
+        await tx.riderLiveLocation.deleteMany({ where: { rideId } });
+        await tx.vehicleLiveLocation.deleteMany({ where: { rideId } });
+
+        return {
+          ok: true as const,
+          alreadyCompleted: false as const,
+          paymentType,
+          receipt,
+          riderId: booking.riderId,
+          authorizedId,
+        };
+      },
+      { maxWait: 5000, timeout: 15000 }
+    );
+
+    if (!result.ok) {
+      return res.status(result.status).json({ ok: false, error: result.error });
+    }
+
+    if (result.alreadyCompleted) {
+      mark("already completed response");
+      return res.status(200).json({
+        ok: true,
+        billing: {
+          finalFareCents: result.finalFareCents,
+          collectedAmountCents: 0,
+          outstandingAmountCents: 0,
+          note: "Ride was already completed.",
+        },
+      });
+    }
+
+    if (result.paymentType === PaymentType.CASH) {
+      // Preserve the existing nonblocking cash-accounting behavior.
+      void upsertCashPaymentAndTransaction({
+        rideId,
+        riderId: result.riderId,
+        driverId,
+        baseAmountCents: result.receipt.baseAmountCents,
+        discountCents: result.receipt.discountCents,
+        finalAmountCents: result.receipt.finalAmountCents,
+      }).catch((error) => {
+        console.error("[complete-ride] cash side effect failed:", error);
+      });
+
+      mark("cash completed");
+      return res.status(200).json({
+        ok: true,
+        payment: {
+          method: "CASH",
+          amountCents: result.receipt.finalAmountCents,
+        },
+        billing: {
+          finalFareCents: result.receipt.finalAmountCents,
+          collectedAmountCents: result.receipt.finalAmountCents,
+          outstandingAmountCents: 0,
+        },
+      });
+    }
+
+    mark("card completed");
     return res.status(200).json({
       ok: true,
       payment: {
         method: "CARD",
         amountCents: 0,
-        stripeStatus: authorized?.id
+        stripeStatus: result.authorizedId
           ? "awaiting_tip_selection_or_timeout"
           : "authorization_missing",
       },
       billing: {
-        finalFareCents: cardReceipt.finalAmountCents,
+        finalFareCents: result.receipt.finalAmountCents,
         collectedAmountCents: 0,
-        outstandingAmountCents: cardReceipt.finalAmountCents,
-        note: authorized?.id
+        outstandingAmountCents: result.receipt.finalAmountCents,
+        note: result.authorizedId
           ? "Ride completed. Final capture will happen after tip selection or tip-window timeout."
           : "Ride completed, but no prior authorization was found. Final charge fallback will be required.",
       },
     });
-  } catch (err) {
-    const msg = asMessage(err);
-    console.error("Error completing ride:", err);
+  } catch (error) {
+    console.error("Error completing ride:", error);
     return res.status(500).json({
       ok: false,
-      error: msg || "Failed to complete ride.",
+      error: error instanceof Error ? error.message : "Failed to complete ride.",
     });
   }
 }

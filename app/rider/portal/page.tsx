@@ -1385,8 +1385,7 @@ function PostTripReviewList(props: {
 
             <RiderTripMeter
               status="COMPLETED"
-              tripStartedAt={b.tripStartedAt ?? null}
-              tripCompletedAt={b.tripCompletedAt ?? null}
+              rideId={b.rideId}
               paymentType={b.paymentType ?? null}
               cashDiscountBps={b.cashDiscountBps ?? null}
               driverName={b.driverName}
@@ -1760,8 +1759,7 @@ function RideList(props: {
                   <div style={{ marginTop: 12 }}>
                     <RiderTripMeter
                       status={toRiderMeterStatus(b.rideStatus)}
-                      tripStartedAt={b.tripStartedAt ?? null}
-                      tripCompletedAt={b.tripCompletedAt ?? null}
+                      rideId={b.rideId}
                       paymentType={b.paymentType ?? null}
                       cashDiscountBps={b.cashDiscountBps ?? null}
                       driverName={b.driverName}

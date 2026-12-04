@@ -1,7 +1,10 @@
 // app/driver/rides/[id]/page.tsx
 
 import Link from "next/link";
-import { notFound } from "next/navigation";
+import { notFound, redirect } from "next/navigation";
+import { getServerSession } from "next-auth";
+import { authOptions } from "@/pages/api/auth/[...nextauth]";
+import DriverRideAutoRefresh from "@/components/driver/DriverRideAutoRefresh";
 import { prisma } from "@/lib/prisma";
 import {
   BookingStatus,
@@ -10,6 +13,8 @@ import {
   RidePaymentStatus,
   RideStatus,
 } from "@prisma/client";
+
+export const dynamic = "force-dynamic";
 
 type Props = { params: Promise<{ id: string }> };
 
@@ -26,9 +31,10 @@ function normalizeCents(v: number | null | undefined): number {
     : 0;
 }
 
-function computeDriverSplit(grossAmountCents: number) {
+function computeDriverSplit(grossAmountCents: number, tipAmountCents = 0) {
   const gross = Math.max(0, Math.round(grossAmountCents));
-  const fee = Math.round(gross * (PLATFORM_FEE_BPS / 10000));
+  const tip = Math.min(gross, Math.max(0, Math.round(tipAmountCents)));
+  const fee = Math.round((gross - tip) * (PLATFORM_FEE_BPS / 10000));
   const net = Math.max(0, gross - fee);
 
   return {
@@ -39,6 +45,10 @@ function computeDriverSplit(grossAmountCents: number) {
 }
 
 export default async function RideDetailPage({ params }: Props) {
+  const session = await getServerSession(authOptions);
+  const user = session?.user as { id?: unknown; role?: unknown } | undefined;
+  if (typeof user?.id !== "string" || !user.id) redirect("/api/auth/signin");
+  if (user.role !== "DRIVER") notFound();
   const { id } = await params;
   if (!id) notFound();
 
@@ -55,7 +65,7 @@ export default async function RideDetailPage({ params }: Props) {
     },
   });
 
-  if (!ride) notFound();
+  if (!ride || ride.driverId !== user.id) notFound();
 
   const booking = await prisma.booking.findFirst({
     where: {
@@ -65,6 +75,7 @@ export default async function RideDetailPage({ params }: Props) {
     orderBy: { createdAt: "asc" },
     select: {
       id: true,
+      riderId: true,
       paymentType: true,
       originalPaymentType: true,
       cashDiscountBps: true,
@@ -79,19 +90,15 @@ export default async function RideDetailPage({ params }: Props) {
     },
   });
 
+  const paymentRiderId = booking?.riderId ?? ride.riderId;
+
   const latestRidePayment =
-    booking?.paymentType === PaymentType.CARD
+    booking?.paymentType === PaymentType.CARD && paymentRiderId
       ? await prisma.ridePayment.findFirst({
           where: {
             rideId: id,
             paymentType: PaymentType.CARD,
-            status: {
-              in: [
-                RidePaymentStatus.AUTHORIZED,
-                RidePaymentStatus.PENDING,
-                RidePaymentStatus.SUCCEEDED,
-              ],
-            },
+            riderId: paymentRiderId,
           },
           orderBy: { createdAt: "desc" },
           select: {
@@ -167,22 +174,28 @@ export default async function RideDetailPage({ params }: Props) {
   const distanceMiles = ride.distanceMiles ?? 0;
   const rideEstimateCents = normalizeCents((ride as any).totalPriceCents);
 
-  const baseCents =
-    normalizeCents(latestRidePayment?.baseAmountCents) ||
-    normalizeCents(booking?.baseAmountCents) ||
-    rideEstimateCents;
-
-  const discountCents =
-    normalizeCents(latestRidePayment?.discountCents) ||
-    normalizeCents(booking?.discountCents);
-
+  function availableCents(value: number | null | undefined): number | null {
+    return typeof value === "number" && Number.isFinite(value)
+      ? Math.max(0, Math.round(value)) : null;
+  }
+  const cardCaptured = latestRidePayment?.status === RidePaymentStatus.SUCCEEDED
+    && Boolean(latestRidePayment.capturedAt);
+  const baseCents = availableCents(latestRidePayment?.baseAmountCents)
+    ?? availableCents(booking?.baseAmountCents) ?? rideEstimateCents;
+  const discountCents = availableCents(latestRidePayment?.discountCents)
+    ?? availableCents(booking?.discountCents) ?? 0;
   const tipCents = normalizeCents(latestRidePayment?.tipAmountCents);
-
-  const totalChargedCents =
-    normalizeCents(latestRidePayment?.finalAmountCents) ||
-    normalizeCents(booking?.finalAmountCents) ||
-    Math.max(0, baseCents - discountCents + tipCents) ||
-    rideEstimateCents;
+  const fareAfterDiscount = availableCents(booking?.finalAmountCents)
+    ?? Math.max(0, baseCents - discountCents);
+  const totalChargedCents = cardCaptured
+    ? availableCents(latestRidePayment?.finalAmountCents) ?? fareAfterDiscount + tipCents
+    : fareAfterDiscount + tipCents;
+  const paymentConfirmed = booking?.paymentType === PaymentType.CARD
+    ? cardCaptured : booking?.paymentType === PaymentType.CASH && ride.status === RideStatus.COMPLETED;
+  const paymentFailed = latestRidePayment != null && !cardCaptured
+    && latestRidePayment.status !== RidePaymentStatus.AUTHORIZED
+    && latestRidePayment.status !== RidePaymentStatus.PENDING;
+  const refreshPayment = booking?.paymentType === PaymentType.CARD && !cardCaptured;
 
   const convenienceFeeCents = Math.max(
     0,
@@ -204,13 +217,13 @@ export default async function RideDetailPage({ params }: Props) {
 
   const netCardProcessorResultCents = Math.max(0, totalChargedCents - refundAmountCents);
 
-  const originalDriverSplit = computeDriverSplit(totalChargedCents);
+  const originalDriverSplit = computeDriverSplit(totalChargedCents, tipCents);
 
   const preservedCashAccounting = switchedToCardFallback && refundedAfterDispute;
 
   const effectiveDriverSplit = preservedCashAccounting
     ? originalDriverSplit
-    : computeDriverSplit(netCardProcessorResultCents);
+    : computeDriverSplit(netCardProcessorResultCents, Math.min(tipCents, netCardProcessorResultCents));
 
   const originalSelectionLabel = originallyCash
     ? "CASH"
@@ -228,12 +241,12 @@ export default async function RideDetailPage({ params }: Props) {
   } else if (switchedToCardFallback) {
     processingLabel = "Fallback card charged after unpaid cash";
   } else if (booking?.paymentType === PaymentType.CARD) {
-    processingLabel = "Card settlement";
+    processingLabel = cardCaptured ? "Card payment captured" : paymentFailed ? "Payment needs review" : "Awaiting final card capture";
   } else if (booking?.paymentType === PaymentType.CASH) {
     processingLabel = "Cash settlement";
   }
 
-  let finalOutcomeLabel = "CARD settled";
+  let finalOutcomeLabel = cardCaptured ? "CARD settled" : paymentFailed ? "Payment needs review" : "Awaiting capture";
   if (preservedCashAccounting) {
     finalOutcomeLabel = "CASH preserved";
   } else if (booking?.paymentType === PaymentType.CASH) {
@@ -246,6 +259,7 @@ export default async function RideDetailPage({ params }: Props) {
 
   return (
     <main className="min-h-[calc(100vh-4rem)] bg-slate-50">
+      <DriverRideAutoRefresh enabled={refreshPayment || ride.status === RideStatus.IN_ROUTE || ride.status === RideStatus.ACCEPTED} />
       <div className="mx-auto max-w-3xl space-y-6 px-4 py-8">
         <Link
           href="/driver/dashboard"
@@ -306,13 +320,13 @@ export default async function RideDetailPage({ params }: Props) {
 
             <div className="text-right">
               <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                Total charged
+                {paymentConfirmed ? "Total charged" : "Current total"}
               </p>
               <p className="text-lg font-semibold text-slate-900">
                 ${money(totalChargedCents)}
               </p>
               <p className="text-[11px] text-slate-500">
-                Stored as {totalChargedCents} cents
+                {paymentConfirmed ? "Payment recorded" : "Final payment has not been confirmed"}
               </p>
             </div>
           </div>
@@ -375,7 +389,7 @@ export default async function RideDetailPage({ params }: Props) {
 
             <div>
               <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                Driver earnings
+                {paymentConfirmed ? "Driver earnings" : "Estimated driver earnings"}
               </p>
               <p className="mt-1 font-semibold">
                 ${money(effectiveDriverSplit.netAmountCents)}
@@ -422,7 +436,7 @@ export default async function RideDetailPage({ params }: Props) {
                 Distance
               </p>
               <p className="mt-1 font-semibold">
-                {distanceMiles > 0 ? `${distanceMiles.toFixed(2)} miles` : "n/a"}
+                {ride.distanceMiles != null ? `${distanceMiles.toFixed(2)} miles` : "n/a"}
               </p>
             </div>
 

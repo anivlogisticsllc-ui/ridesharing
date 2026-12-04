@@ -1,3 +1,6 @@
+import { Platform } from "react-native";
+import * as SecureStore from "expo-secure-store";
+
 const TOKEN_STORAGE_KEY = "hdriven_mobile_token";
 const USER_STORAGE_KEY = "hdriven_mobile_user";
 
@@ -13,16 +16,52 @@ export type LoginResult = {
   user: MobileUser;
 };
 
-export async function saveAuth(result: LoginResult) {
-  localStorage.setItem(TOKEN_STORAGE_KEY, result.token);
-  localStorage.setItem(USER_STORAGE_KEY, JSON.stringify(result.user));
+async function setItem(key: string, value: string): Promise<void> {
+  if (Platform.OS === "web") {
+    if (typeof localStorage === "undefined") {
+      throw new Error("Browser storage is unavailable.");
+    }
+
+    localStorage.setItem(key, value);
+    return;
+  }
+
+  await SecureStore.setItemAsync(key, value);
 }
 
-export async function getAuthToken() {
-  return localStorage.getItem(TOKEN_STORAGE_KEY);
+async function getItem(key: string): Promise<string | null> {
+  if (Platform.OS === "web") {
+    return typeof localStorage === "undefined"
+      ? null
+      : localStorage.getItem(key);
+  }
+
+  return SecureStore.getItemAsync(key);
 }
 
-export async function clearAuth() {
-  localStorage.removeItem(TOKEN_STORAGE_KEY);
-  localStorage.removeItem(USER_STORAGE_KEY);
+async function removeItem(key: string): Promise<void> {
+  if (Platform.OS === "web") {
+    if (typeof localStorage !== "undefined") {
+      localStorage.removeItem(key);
+    }
+    return;
+  }
+
+  await SecureStore.deleteItemAsync(key);
+}
+
+export async function saveAuth(result: LoginResult): Promise<void> {
+  await setItem(USER_STORAGE_KEY, JSON.stringify(result.user));
+  await setItem(TOKEN_STORAGE_KEY, result.token);
+}
+
+export async function getAuthToken(): Promise<string | null> {
+  return getItem(TOKEN_STORAGE_KEY);
+}
+
+export async function clearAuth(): Promise<void> {
+  await Promise.all([
+    removeItem(TOKEN_STORAGE_KEY),
+    removeItem(USER_STORAGE_KEY),
+  ]);
 }

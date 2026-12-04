@@ -1,10 +1,13 @@
 // app/page.tsx
+import DriverRideAutoRefresh from "@/components/driver/DriverRideAutoRefresh";
 import { prisma } from "@/lib/prisma";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/pages/api/auth/[...nextauth]";
 import { RiderRequestFormHome } from "@/components/RiderRequestFormHome";
 import { MembershipSelector } from "@/components/MembershipSelector";
 import { BookRideButton } from "@/components/BookRideButton";
+
+export const dynamic = "force-dynamic";
 
 function computeDisplayedTotalCents(args: {
   rideTotalCents: number | null | undefined;
@@ -30,6 +33,7 @@ export default async function Home() {
   const rides = await prisma.ride.findMany({
     where: {
       status: "OPEN",
+      driverId: null,
       bookings: { none: { status: "ACCEPTED" } },
     },
     orderBy: { departureTime: "asc" },
@@ -45,6 +49,7 @@ export default async function Home() {
       },
       bookings: {
         where: { status: "PENDING" },
+        orderBy: { createdAt: "asc" },
         take: 1,
         select: {
           paymentType: true,
@@ -58,6 +63,7 @@ export default async function Home() {
 
   return (
     <main className="min-h-[calc(100vh-4rem)] bg-slate-50">
+      <DriverRideAutoRefresh enabled={role === "DRIVER"} intervalMs={5000} />
       <div className="mx-auto max-w-6xl space-y-10 px-4 py-10">
         <section className="grid items-center gap-8 md:grid-cols-2">
           <div>
@@ -199,13 +205,13 @@ export default async function Home() {
                         </p>
 
                         <p className="text-xs text-slate-500">
-                          {departure.toLocaleString()} • {ride.distanceMiles} miles
+                          {departure.toLocaleString()} • {ride.distanceMiles != null ? ride.distanceMiles.toFixed(2) : "Unknown"} miles
                         </p>
 
                         <p className="mt-1 text-xs text-slate-500">
                           Driver:{" "}
                           <span className="font-medium text-slate-800">
-                            {ride.driver?.name ?? "Unknown driver"}
+                            {ride.driver?.name ?? "Awaiting driver"}
                           </span>
                           {ride.driver?.isVerifiedDriver && (
                             <span className="ml-1 inline-flex items-center rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
