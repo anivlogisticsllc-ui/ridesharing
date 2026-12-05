@@ -35,6 +35,16 @@ async function runRenewalJob(req: NextRequest) {
     );
   }
 
+  // Allow automatic membership renewals to be
+  // disabled independently in each environment.
+  if (process.env.MEMBERSHIP_AUTO_RENEWAL_ENABLED === "false") {
+    return NextResponse.json({
+      ok: true,
+      skipped: true,
+      reason: "AUTO_RENEWAL_DISABLED",
+    });
+  }
+
   const url = new URL(req.url);
   const limit = Math.min(
     Math.max(Number(url.searchParams.get("limit") || 25), 1),
