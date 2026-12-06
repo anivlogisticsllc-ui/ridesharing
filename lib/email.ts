@@ -114,11 +114,15 @@ function normalizeAppUrl(inputUrl: string): string {
 }
 
 async function sendOrLog(args: { to: string; subject: string; html: string; text?: string }) {
+  // Allow email delivery to be disabled per environment.
+  if (process.env.EMAIL_DELIVERY_ENABLED === "false") {
+    console.log("[EMAIL] Delivery disabled for this environment.");
+    return { ok: true as const, dryRun: true as const };
+  }
+
   const transporter = getTransport();
   if (!transporter) {
-    console.log("[EMAIL] (dry-run) To:", args.to);
-    console.log("[EMAIL] (dry-run) Subject:", args.subject);
-    if (args.text) console.log("[EMAIL] (dry-run) Text:", args.text.slice(0, 800));
+    console.log("[EMAIL] Dry-run: SMTP transport unavailable.");
     return { ok: true as const, dryRun: true as const };
   }
 
