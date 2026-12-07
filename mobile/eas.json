@@ -1,3 +1,4 @@
+
 {
   "build": {
     "development": {
@@ -5,7 +6,11 @@
       "distribution": "internal"
     },
     "preview": {
-      "distribution": "internal"
+      "distribution": "internal",
+      "environment": "preview",
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://hdriven-test.vercel.app"
+      }
     },
     "production": {}
   }
