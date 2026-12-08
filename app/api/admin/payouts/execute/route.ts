@@ -9,6 +9,7 @@ import { authOptions } from "@/pages/api/auth/[...nextauth]";
 import { prisma } from "@/lib/prisma";
 import { stripe } from "@/lib/stripe";
 import { sendEmail } from "@/lib/email";
+import { buildDriverPayoutView } from "@/lib/payouts/buildDriverPayoutView";
 
 type SessionUser = {
   id?: string | null;
@@ -303,11 +304,120 @@ export async function POST(req: NextRequest) {
       );
     }
 
+
+    // Revalidate the payout using current accounting data.
+    if (!payout.payoutWeekKey) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: "Payout week is missing. Manual review is required.",
+        },
+        { status: 409 }
+      );
+    }
+
+    if (payout.executedAt) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            "A previous payout execution was attempted. Reconciliation is required before retrying.",
+        },
+        { status: 409 }
+      );
+    }
+
+    // Block execution when duplicate payout records exist.
+    const duplicatePayout = await prisma.payout.findFirst({
+      where: {
+        driverId: payout.driverId,
+        payoutWeekKey: payout.payoutWeekKey,
+        id: { not: payout.id },
+      },
+      select: {
+        id: true,
+        status: true,
+        providerRef: true,
+      },
+    });
+
+    if (duplicatePayout) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            "Multiple payout records exist for this driver and week. Manual review is required.",
+          duplicatePayout,
+        },
+        { status: 409 }
+      );
+    }
+
+    const billing = await buildDriverPayoutView(payout.driverId);
+
+    const selectedWeek =
+      billing.weeklyPayouts.find(
+        (week) => week.key === payout.payoutWeekKey
+      ) ?? null;
+
+    if (!selectedWeek) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: "Payout week could not be recalculated.",
+        },
+        { status: 409 }
+      );
+    }
+
+    const amountsMatch =
+      selectedWeek.finalTransferAmountCents === payout.amountCents &&
+      selectedWeek.cardPayableNetAmountCents ===
+        payout.cardPayableNetAmountCents &&
+      selectedWeek.cashRideServiceFeeOffsetCents ===
+        payout.cashRideServiceFeeOffsetCents &&
+      selectedWeek.driverDisputeFeeCents ===
+        payout.driverDisputeFeeCents;
+
+    if (
+      !amountsMatch ||
+      selectedWeek.finalTransferAmountCents <= 0
+    ) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            "Payout amounts have changed. Manual review is required before execution.",
+          saved: {
+            amountCents: payout.amountCents,
+            cardPayableNetAmountCents:
+              payout.cardPayableNetAmountCents,
+            cashRideServiceFeeOffsetCents:
+              payout.cashRideServiceFeeOffsetCents,
+            driverDisputeFeeCents:
+              payout.driverDisputeFeeCents,
+          },
+          recalculated: {
+            amountCents: selectedWeek.finalTransferAmountCents,
+            cardPayableNetAmountCents:
+              selectedWeek.cardPayableNetAmountCents,
+            cashRideServiceFeeOffsetCents:
+              selectedWeek.cashRideServiceFeeOffsetCents,
+            driverDisputeFeeCents:
+              selectedWeek.driverDisputeFeeCents,
+          },
+        },
+        { status: 409 }
+      );
+    }
+
     const claim = await prisma.payout.updateMany({
       where: {
         id: payout.id,
         status: PayoutStatus.PENDING,
         providerRef: null,
+        executedAt: null,
+        updatedAt: payout.updatedAt,
       },
       data: {
         executedAt: new Date(),
@@ -325,7 +435,7 @@ export async function POST(req: NextRequest) {
         { status: 409 }
       );
     }
-
+    let confirmedTransferId: string | null = null;
     try {
       const transfer = await stripe.transfers.create(
         {
@@ -350,7 +460,7 @@ export async function POST(req: NextRequest) {
           idempotencyKey: `payout_execute_${payout.id}`,
         }
       );
-
+      confirmedTransferId = transfer.id;
       const updated = await prisma.payout.update({
         where: { id: payout.id },
         data: {
@@ -438,39 +548,50 @@ export async function POST(req: NextRequest) {
           externalBankLast4: driver.externalBankLast4 ?? null,
         },
       });
+
     } catch (error) {
       const message = getErrorMessage(error);
 
-      const failed = await prisma.payout.update({
-        where: { id: payout.id },
-        data: {
-          status: PayoutStatus.FAILED,
-          failureReason: message.slice(0, 1000),
+      const failureReason = confirmedTransferId
+        ? `Stripe transfer ${confirmedTransferId} succeeded, but local payout confirmation failed. Reconciliation required. ${message}`
+        : `Stripe transfer outcome is unconfirmed. Reconciliation required before retrying. ${message}`;
+
+      await prisma.payout.updateMany({
+        where: {
+          id: payout.id,
+          status: PayoutStatus.PENDING,
+          providerRef: null,
         },
-        select: {
-          id: true,
-          status: true,
-          providerRef: true,
-          failureReason: true,
+        data: {
+          failureReason: failureReason.slice(0, 1000),
+          ...(confirmedTransferId
+            ? { providerRef: confirmedTransferId }
+            : {}),
         },
       });
 
-      console.error("[POST /api/admin/payouts/execute] stripe error:", error);
+      console.error(
+        "[POST /api/admin/payouts/execute] reconciliation required:",
+        {
+          payoutId: payout.id,
+          confirmedTransferId,
+          error,
+        }
+      );
 
       return NextResponse.json(
         {
           ok: false,
-          error: message,
-          payout: {
-            id: failed.id,
-            status: failed.status,
-            providerRef: failed.providerRef ?? null,
-            failureReason: failed.failureReason ?? null,
-          },
+          error:
+            "Payout execution could not be fully confirmed. Do not retry until Stripe reconciliation is completed.",
+          payoutId: payout.id,
+          providerRef: confirmedTransferId,
+          reconciliationRequired: true,
         },
         { status: 500 }
       );
     }
+
   } catch (error) {
     console.error("[POST /api/admin/payouts/execute] error:", error);
 
