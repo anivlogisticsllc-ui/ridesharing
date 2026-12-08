@@ -515,6 +515,7 @@ export async function buildDriverPayoutView(
     select: {
       id: true,
       rideId: true,
+      riderId: true,
       createdAt: true,
       updatedAt: true,
       paymentType: true,
@@ -562,6 +563,11 @@ export async function buildDriverPayoutView(
         orderBy: { createdAt: "desc" },
         select: {
           rideId: true,
+          riderId: true,
+          status: true,
+          paymentType: true,
+          capturedAt: true,
+          stripePaymentIntentId: true,
           baseAmountCents: true,
           discountCents: true,
           finalAmountCents: true,
@@ -738,14 +744,26 @@ export async function buildDriverPayoutView(
       refundIssued,
     });
 
+    const hasConfirmedCardCapture =
+      latestPayment?.riderId === booking.riderId &&
+      latestPayment?.paymentType === PaymentType.CARD &&
+      latestPayment?.status === RidePaymentStatus.SUCCEEDED &&
+      Boolean(latestPayment?.capturedAt) &&
+      Boolean(latestPayment?.stripePaymentIntentId);
+
     const payoutEligible =
       settlementType === "CARD_PAYOUT" &&
+      hasConfirmedCardCapture &&
       asNonNegativeCents(displayNetAmountCents) > 0;
 
-    const exclusionReason = deriveExclusionReason({
-      payoutEligible,
-      settlementType,
-    });
+    const exclusionReason =
+      settlementType === "CARD_PAYOUT" &&
+      !hasConfirmedCardCapture
+        ? "Card payment capture not confirmed"
+        : deriveExclusionReason({
+            payoutEligible,
+            settlementType,
+          });
 
     const driverDisputeFeeCents =
       settlementType === "CASH_PRESERVED" && refundIssued
@@ -886,9 +904,11 @@ export async function buildDriverPayoutView(
 
     switch (tx.settlementType) {
       case "CARD_PAYOUT":
-        week.cardPayableGrossAmountCents += tx.grossAmountCents;
-        week.cardPayableServiceFeeCents += tx.serviceFeeCents;
-        week.cardPayableNetAmountCents += tx.netAmountCents;
+        if (tx.payoutEligible) {
+          week.cardPayableGrossAmountCents += tx.grossAmountCents;
+          week.cardPayableServiceFeeCents += tx.serviceFeeCents;
+          week.cardPayableNetAmountCents += tx.netAmountCents;
+        }
         break;
 
       case "CASH_COLLECTED":
