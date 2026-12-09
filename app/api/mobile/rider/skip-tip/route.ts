@@ -5,6 +5,7 @@ import { jwtVerify } from "jose";
 import {
   PaymentType,
   RidePaymentStatus,
+  RideStatus,
   TipStatus,
 } from "@prisma/client";
 
@@ -115,19 +116,39 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (
-      payment.tipStatus !== TipStatus.ELIGIBLE &&
-      payment.tipStatus !== TipStatus.PENDING
-    ) {
+    // A selected tip must not be overwritten by
+    // another device or a concurrent skip request.
+    if (payment.tipStatus !== TipStatus.ELIGIBLE) {
       return NextResponse.json(
-        { ok: false, error: "Tip cannot be skipped" },
-        { status: 400, headers: corsHeaders }
+        {
+          ok: false,
+          error: "Tip decision has already been made.",
+        },
+        {
+          status: 409,
+          headers: corsHeaders,
+        }
       );
     }
 
-    await prisma.ridePayment.update({
+    const claim = await prisma.ridePayment.updateMany({
       where: {
         id: payment.id,
+        rideId,
+        riderId,
+        paymentType: PaymentType.CARD,
+        capturedAt: null,
+        stripePaymentIntentId: { not: null },
+        status: {
+          in: [
+            RidePaymentStatus.AUTHORIZED,
+            RidePaymentStatus.PENDING,
+          ],
+        },
+        tipStatus: TipStatus.ELIGIBLE,
+        ride: {
+          status: RideStatus.COMPLETED,
+        },
       },
       data: {
         tipStatus: TipStatus.SKIPPED,
@@ -135,12 +156,27 @@ export async function POST(req: NextRequest) {
         tipAmountCents: 0,
         tipPercent: null,
         tipSelectedAt: null,
-      } as any,
+      },
     });
+
+    if (claim.count !== 1) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            "Tip decision has already been made. Refresh the ride details.",
+        },
+        {
+          status: 409,
+          headers: corsHeaders,
+        }
+      );
+    }
 
     const capture = await captureFinalCardPayment({
       riderId,
       rideId,
+      paymentId: payment.id,
     });
 
     if (!capture.ok) {

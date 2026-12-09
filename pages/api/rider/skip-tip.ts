@@ -4,7 +4,12 @@ import type { NextApiRequest, NextApiResponse } from "next";
 import { getServerSession } from "next-auth";
 import { authOptions } from "../auth/[...nextauth]";
 import { prisma } from "@/lib/prisma";
-import { PaymentType, RidePaymentStatus, TipStatus } from "@prisma/client";
+import {
+  PaymentType,
+  RidePaymentStatus,
+  RideStatus,
+  TipStatus,
+} from "@prisma/client";
 
 type ApiResponse =
   | { ok: true }
@@ -69,25 +74,50 @@ export default async function handler(
       return res.status(404).json({ ok: false, error: "Payment not found" });
     }
 
-    // Allow skip for ELIGIBLE and also for already-expired-but-still-open states.
-    // Only block if tip flow is already finalized one way or another.
-    if (
-      payment.tipStatus !== TipStatus.ELIGIBLE &&
-      payment.tipStatus !== TipStatus.PENDING
-    ) {
-      return res.status(400).json({ ok: false, error: "Tip cannot be skipped" });
+    // A selected tip must not be overwritten by
+    // another device or a concurrent skip request.
+    if (payment.tipStatus !== TipStatus.ELIGIBLE) {
+      return res.status(409).json({
+        ok: false,
+        error: "Tip decision has already been made.",
+      });
     }
 
-    await prisma.ridePayment.update({
-      where: { id: payment.id },
+    const claim = await prisma.ridePayment.updateMany({
+      where: {
+        id: payment.id,
+        rideId,
+        riderId,
+        paymentType: PaymentType.CARD,
+        capturedAt: null,
+        stripePaymentIntentId: { not: null },
+        status: {
+          in: [
+            RidePaymentStatus.AUTHORIZED,
+            RidePaymentStatus.PENDING,
+          ],
+        },
+        tipStatus: TipStatus.ELIGIBLE,
+        ride: {
+          status: RideStatus.COMPLETED,
+        },
+      },
       data: {
         tipStatus: TipStatus.SKIPPED,
         tipSkippedAt: new Date(),
         tipAmountCents: 0,
         tipPercent: null,
         tipSelectedAt: null,
-      } as any,
+      },
     });
+
+    if (claim.count !== 1) {
+      return res.status(409).json({
+        ok: false,
+        error:
+          "Tip decision has already been made. Refresh the ride details.",
+      });
+    }
 
     const baseUrl = getBaseUrl(req);
 
@@ -97,7 +127,10 @@ export default async function handler(
         "Content-Type": "application/json",
         cookie: req.headers.cookie ?? "",
       },
-      body: JSON.stringify({ rideId }),
+      body: JSON.stringify({
+        rideId,
+        paymentId: payment.id,
+      }),
     });
 
     const captureJson = (await captureRes.json().catch(() => null)) as

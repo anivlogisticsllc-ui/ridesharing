@@ -5,6 +5,7 @@ import { jwtVerify } from "jose";
 import {
   PaymentType,
   RidePaymentStatus,
+  RideStatus,
   TipStatus,
 } from "@prisma/client";
 
@@ -106,7 +107,6 @@ export async function POST(req: NextRequest) {
   }
 
   if (
-    tipPercent != null &&
     tipPercent !== 10 &&
     tipPercent !== 15 &&
     tipPercent !== 20
@@ -137,6 +137,7 @@ export async function POST(req: NextRequest) {
         id: true,
         tipStatus: true,
         tipEligibleUntil: true,
+        finalAmountCents: true,
       },
     });
 
@@ -164,24 +165,100 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    await prisma.ridePayment.update({
+    const finalFareCents = payment.finalAmountCents;
+
+    if (
+      typeof finalFareCents !== "number" ||
+      !Number.isSafeInteger(finalFareCents) ||
+      finalFareCents <= 0
+    ) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: "Final ride fare is not available.",
+        },
+        {
+          status: 409,
+          headers: corsHeaders,
+        }
+      );
+    }
+
+    const expectedTipAmountCents = Math.round(
+      (finalFareCents * tipPercent) / 100
+    );
+
+    if (
+      expectedTipAmountCents <= 0 ||
+      tipAmountCents !== expectedTipAmountCents
+    ) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: "Tip amount does not match the final ride fare. Refresh the ride details.",
+        },
+        {
+          status: 400,
+          headers: corsHeaders,
+        }
+      );
+    }
+
+    const decisionTime = new Date();
+
+    const claim = await prisma.ridePayment.updateMany({
       where: {
         id: payment.id,
+        rideId,
+        riderId,
+        paymentType: PaymentType.CARD,
+        capturedAt: null,
+        stripePaymentIntentId: { not: null },
+        status: {
+          in: [
+            RidePaymentStatus.AUTHORIZED,
+            RidePaymentStatus.PENDING,
+          ],
+        },
+        tipStatus: TipStatus.ELIGIBLE,
+        finalAmountCents: finalFareCents,
+        ride: {
+          status: RideStatus.COMPLETED,
+        },
+        OR: [
+          { tipEligibleUntil: null },
+          { tipEligibleUntil: { gt: decisionTime } },
+        ],
       },
       data: {
         tipStatus: TipStatus.PENDING,
-        tipAmountCents,
-        tipPercent: tipPercent ?? null,
-        tipSelectedAt: new Date(),
+        tipAmountCents: expectedTipAmountCents,
+        tipPercent,
+        tipSelectedAt: decisionTime,
         tipSkippedAt: null,
         tipChargedAt: null,
         stripeTipChargeId: null,
       },
     });
 
+    if (claim.count !== 1) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            "Tip selection is no longer available. Refresh the ride details.",
+        },
+        {
+          status: 409,
+          headers: corsHeaders,
+        }
+      );
+    }
+
     const capture = await captureFinalCardPayment({
       riderId,
       rideId,
+      paymentId: payment.id,
     });
 
     if (!capture.ok) {

@@ -4,7 +4,12 @@ import type { NextApiRequest, NextApiResponse } from "next";
 import { getServerSession } from "next-auth";
 import { authOptions } from "../auth/[...nextauth]";
 import { prisma } from "@/lib/prisma";
-import { PaymentType, RidePaymentStatus, TipStatus } from "@prisma/client";
+import {
+  PaymentType,
+  RidePaymentStatus,
+  RideStatus,
+  TipStatus,
+} from "@prisma/client";
 
 type ApiResponse =
   | { ok: true }
@@ -69,8 +74,15 @@ export default async function handler(
     return res.status(400).json({ ok: false, error: "Invalid tip amount" });
   }
 
-  if (tipPercent != null && tipPercent !== 10 && tipPercent !== 15 && tipPercent !== 20) {
-    return res.status(400).json({ ok: false, error: "Invalid tip percent" });
+  if (
+    tipPercent !== 10 &&
+    tipPercent !== 15 &&
+    tipPercent !== 20
+  ) {
+    return res.status(400).json({
+      ok: false,
+      error: "Invalid tip percent",
+    });
   }
 
   try {
@@ -90,6 +102,7 @@ export default async function handler(
         id: true,
         tipStatus: true,
         tipEligibleUntil: true,
+        finalAmountCents: true,
       },
     });
 
@@ -108,18 +121,77 @@ export default async function handler(
       return res.status(400).json({ ok: false, error: "Tip window expired" });
     }
 
-    await prisma.ridePayment.update({
-      where: { id: payment.id },
+    const finalFareCents = payment.finalAmountCents;
+
+    if (
+      typeof finalFareCents !== "number" ||
+      !Number.isSafeInteger(finalFareCents) ||
+      finalFareCents <= 0
+    ) {
+      return res.status(409).json({
+        ok: false,
+        error: "Final ride fare is not available.",
+      });
+    }
+
+    const expectedTipAmountCents = Math.round(
+      (finalFareCents * tipPercent) / 100
+    );
+
+    if (
+      expectedTipAmountCents <= 0 ||
+      tipAmountCents !== expectedTipAmountCents
+    ) {
+      return res.status(400).json({
+        ok: false,
+        error: "Tip amount does not match the final ride fare. Refresh the ride details.",
+      });
+    }
+
+    const decisionTime = new Date();
+
+    const claim = await prisma.ridePayment.updateMany({
+      where: {
+        id: payment.id,
+        rideId,
+        riderId,
+        paymentType: PaymentType.CARD,
+        capturedAt: null,
+        stripePaymentIntentId: { not: null },
+        status: {
+          in: [
+            RidePaymentStatus.AUTHORIZED,
+            RidePaymentStatus.PENDING,
+          ],
+        },
+        tipStatus: TipStatus.ELIGIBLE,
+        finalAmountCents: finalFareCents,
+        ride: {
+          status: RideStatus.COMPLETED,
+        },
+        OR: [
+          { tipEligibleUntil: null },
+          { tipEligibleUntil: { gt: decisionTime } },
+        ],
+      },
       data: {
         tipStatus: TipStatus.PENDING,
-        tipAmountCents,
-        tipPercent: tipPercent ?? null,
-        tipSelectedAt: new Date(),
+        tipAmountCents: expectedTipAmountCents,
+        tipPercent,
+        tipSelectedAt: decisionTime,
         tipSkippedAt: null,
         tipChargedAt: null,
         stripeTipChargeId: null,
       },
     });
+
+    if (claim.count !== 1) {
+      return res.status(409).json({
+        ok: false,
+        error:
+          "Tip selection is no longer available. Refresh the ride details.",
+      });
+    }
 
     const baseUrl = getBaseUrl(req);
 
@@ -129,7 +201,10 @@ export default async function handler(
         "Content-Type": "application/json",
         cookie: req.headers.cookie ?? "",
       },
-      body: JSON.stringify({ rideId }),
+      body: JSON.stringify({
+        rideId,
+        paymentId: payment.id,
+      }),
     });
 
     const captureJson = (await captureRes.json().catch(() => null)) as

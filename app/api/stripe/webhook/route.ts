@@ -6,6 +6,7 @@ import Stripe from "stripe";
 
 import { stripe } from "@/lib/stripe";
 import { prisma } from "@/lib/prisma";
+import { reconcileSucceededCardPayment } from "@/lib/payments/captureFinalCardPayment";
 import {
   MembershipPlan,
   MembershipStatus,
@@ -550,6 +551,39 @@ export async function POST(req: Request) {
         if (!userId || !isMembershipType(membershipType)) break;
 
         await expireLatestMembership(userId, membershipType);
+        break;
+      }
+
+      case "payment_intent.succeeded": {
+        // Ride charges currently belong to the platform account.
+        if (event.account) break;
+
+        const intent = event.data.object as Stripe.PaymentIntent;
+        if (intent.capture_method !== "manual") break;
+
+        const matchedPayment = await prisma.ridePayment.findUnique({
+          where: { stripePaymentIntentId: intent.id },
+          select: { id: true },
+        });
+        if (!matchedPayment) break;
+
+        // Retrieve current Stripe state instead of trusting the event snapshot.
+        const currentIntent = await stripe.paymentIntents.retrieve(intent.id, {
+          expand: ["latest_charge"],
+        });
+
+        const result = await reconcileSucceededCardPayment(currentIntent);
+
+        if (result && !result.ok) {
+          // Deterministic mismatches are not repaired automatically.
+          // Database/API failures throw and are retried by Stripe.
+          console.error("[stripe webhook] Card ride reconciliation requires review:", {
+            eventId: event.id,
+            paymentId: matchedPayment.id,
+            stripePaymentIntentId: intent.id,
+            error: result.error,
+          });
+        }
         break;
       }
 

@@ -368,6 +368,7 @@ export default async function handler(
           const authorized = await tx.ridePayment.findFirst({
             where: {
               rideId,
+              riderId: booking.riderId,
               paymentType: PaymentType.CARD,
               stripePaymentIntentId: { not: null },
               capturedAt: null,
