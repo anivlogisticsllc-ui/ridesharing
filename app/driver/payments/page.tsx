@@ -53,6 +53,7 @@ type DriverTransaction = {
   ride: {
     id: string;
     departureTime: string | null;
+    tripCompletedAt: string | null;
     originCity: string | null;
     destinationCity: string | null;
     status: string | null;
@@ -336,7 +337,11 @@ export default function DriverPaymentsPage() {
     if (!data || !data.ok) return [];
 
     return data.transactions.filter((t) => {
-      const rideDate = safeDate(t.ride?.departureTime || t.createdAt);
+      const rideDate = safeDate(
+        t.ride?.tripCompletedAt ||
+        t.ride?.departureTime ||
+        t.createdAt
+      );
       if (!rideDate) return false;
 
       if (!matchesDateRange(rideDate, dateRange)) return false;
@@ -576,7 +581,9 @@ export default function DriverPaymentsPage() {
                     {transactions.map((t) => (
                       <tr key={t.id} className="border-t border-slate-100">
                         <td className="px-4 py-2 text-slate-700">
-                          {safeDate(t.ride?.departureTime || t.createdAt)?.toLocaleDateString() || "—"}
+                          {t.ride?.tripCompletedAt
+                            ? safeDate(t.ride.tripCompletedAt)?.toLocaleString() || "—"
+                            : `${safeDate(t.ride?.departureTime || t.createdAt)?.toLocaleDateString() || "—"} (legacy date)`}
                         </td>
                         <td className="px-4 py-2 text-slate-700">{routeLabel(t)}</td>
                         <td className="px-4 py-2">{statusPill(t.status)}</td>

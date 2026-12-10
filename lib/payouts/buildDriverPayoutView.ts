@@ -54,6 +54,7 @@ export type DriverBillingRow = {
   ride: {
     id: string;
     departureTime: string | null;
+    tripCompletedAt: string | null;
     originCity: string | null;
     destinationCity: string | null;
     status: string | null;
@@ -528,6 +529,7 @@ export async function buildDriverPayoutView(
         select: {
           id: true,
           departureTime: true,
+          tripCompletedAt: true,
           originCity: true,
           destinationCity: true,
           status: true,
@@ -813,6 +815,7 @@ export async function buildDriverPayoutView(
       ride: {
         id: ride.id,
         departureTime: toIso(ride.departureTime),
+        tripCompletedAt: toIso(ride.tripCompletedAt),
         originCity: ride.originCity ?? null,
         destinationCity: ride.destinationCity ?? null,
         status: ride.status ? String(ride.status) : null,
@@ -821,8 +824,17 @@ export async function buildDriverPayoutView(
   }
 
   allTransactions.sort((a, b) => {
-    const aTime = new Date(a.ride?.departureTime ?? a.createdAt).getTime();
-    const bTime = new Date(b.ride?.departureTime ?? b.createdAt).getTime();
+    const aTime = new Date(
+      a.ride?.tripCompletedAt ??
+      a.ride?.departureTime ??
+      a.createdAt
+    ).getTime();
+
+    const bTime = new Date(
+      b.ride?.tripCompletedAt ??
+      b.ride?.departureTime ??
+      b.createdAt
+    ).getTime();
 
     return bTime - aTime;
   });
