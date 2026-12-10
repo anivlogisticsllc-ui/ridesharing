@@ -406,6 +406,106 @@ function getWeekMeta(date: Date) {
   };
 }
 
+const PAYOUT_TIME_ZONE = "America/Los_Angeles";
+
+const PAYOUT_COMPLETION_CUTOVER = Date.parse(
+  "2026-12-07T08:00:00.000Z"
+);
+
+function usesCompletionPayoutWeek(
+  value: Date | string | null | undefined
+): boolean {
+  if (!value) return false;
+
+  const timestamp =
+    value instanceof Date
+      ? value.getTime()
+      : Date.parse(value);
+
+  return (
+    Number.isFinite(timestamp) &&
+    timestamp >= PAYOUT_COMPLETION_CUTOVER
+  );
+}
+
+function pacificMondayMidnight(calendarDate: Date): Date {
+  const noonUtc = new Date(calendarDate.getTime());
+
+  noonUtc.setUTCHours(12, 0, 0, 0);
+
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: PAYOUT_TIME_ZONE,
+    hour: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(noonUtc);
+
+  const localHour = Number(
+    parts.find((part) => part.type === "hour")?.value
+  );
+
+  return new Date(
+    noonUtc.getTime() - localHour * 60 * 60 * 1000
+  );
+}
+
+function formatPacificWeekLabel(
+  start: Date,
+  end: Date
+): string {
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    timeZone: PAYOUT_TIME_ZONE,
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  });
+
+  return `${formatter.format(start)} – ${formatter.format(end)}`;
+}
+
+function getPacificWeekMeta(date: Date) {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: PAYOUT_TIME_ZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(date);
+
+  const get = (type: string) =>
+    Number(parts.find((part) => part.type === type)?.value);
+
+  const monday = new Date(
+    Date.UTC(
+      get("year"),
+      get("month") - 1,
+      get("day")
+    )
+  );
+
+  monday.setUTCDate(
+    monday.getUTCDate() -
+      ((monday.getUTCDay() + 6) % 7)
+  );
+
+  const nextMonday = new Date(monday.getTime());
+
+  nextMonday.setUTCDate(
+    nextMonday.getUTCDate() + 7
+  );
+
+  const weekStart = pacificMondayMidnight(monday);
+
+  const weekEnd = new Date(
+    pacificMondayMidnight(nextMonday).getTime() - 1
+  );
+
+  return {
+    weekStart,
+    weekEnd,
+    weekKey: monday.toISOString().slice(0, 10),
+    label: formatPacificWeekLabel(weekStart, weekEnd),
+  };
+}
+
 function emptyWeekTotals(args: {
   key: string;
   weekStart: string;
@@ -777,7 +877,11 @@ export async function buildDriverPayoutView(
       displayNetAmountCents - driverDisputeFeeCents
     );
 
-    const weekMeta = getWeekMeta(ride.departureTime);
+    const weekMeta =
+      ride.tripCompletedAt &&
+      usesCompletionPayoutWeek(ride.tripCompletedAt)
+        ? getPacificWeekMeta(ride.tripCompletedAt)
+        : getWeekMeta(ride.departureTime);
 
     allTransactions.push({
       id: booking.id,
@@ -891,10 +995,17 @@ export async function buildDriverPayoutView(
           key: tx.payoutWeekKey,
           weekStart: tx.payoutWeekStart,
           weekEnd: tx.payoutWeekEnd,
-          label: formatWeekLabel(
-            new Date(tx.payoutWeekStart),
-            new Date(tx.payoutWeekEnd)
-          ),
+          label: usesCompletionPayoutWeek(
+            tx.ride?.tripCompletedAt
+          )
+            ? formatPacificWeekLabel(
+                new Date(tx.payoutWeekStart),
+                new Date(tx.payoutWeekEnd)
+              )
+            : formatWeekLabel(
+                new Date(tx.payoutWeekStart),
+                new Date(tx.payoutWeekEnd)
+              ),
         })
       );
     }

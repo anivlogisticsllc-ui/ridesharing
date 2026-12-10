@@ -52,6 +52,7 @@ type DriverBillingRow = {
   ride: {
     id: string;
     departureTime: string | null;
+    tripCompletedAt: string | null;
     originCity: string | null;
     destinationCity: string | null;
     status: string | null;
@@ -512,7 +513,17 @@ export default function DriverPayoutsPage() {
                             {includedRides.map((tx) => (
                               <tr key={tx.id} className="border-t border-slate-100">
                                 <td className="px-4 py-2 text-slate-700">
-                                  {formatDate(tx.ride?.departureTime || tx.createdAt)}
+                                  {tx.ride?.tripCompletedAt
+                                    ? new Date(tx.ride.tripCompletedAt).toLocaleString(
+                                        undefined,
+                                        {
+                                          timeZone: "America/Los_Angeles",
+                                          timeZoneName: "short",
+                                        }
+                                      )
+                                    : `${formatDate(
+                                        tx.ride?.departureTime || tx.createdAt
+                                      )} (legacy date)`}
                                 </td>
                                 <td className="px-4 py-2 text-slate-700">
                                   {routeLabel(tx)}
@@ -585,7 +596,17 @@ export default function DriverPayoutsPage() {
                             {excludedRides.map((tx) => (
                               <tr key={tx.id} className="border-t border-slate-100">
                                 <td className="px-4 py-2 text-slate-700">
-                                  {formatDate(tx.ride?.departureTime || tx.createdAt)}
+                                  {tx.ride?.tripCompletedAt
+                                    ? new Date(tx.ride.tripCompletedAt).toLocaleString(
+                                        undefined,
+                                        {
+                                          timeZone: "America/Los_Angeles",
+                                          timeZoneName: "short",
+                                        }
+                                      )
+                                    : `${formatDate(
+                                        tx.ride?.departureTime || tx.createdAt
+                                      )} (legacy date)`}
                                 </td>
                                 <td className="px-4 py-2 text-slate-700">
                                   {routeLabel(tx)}
