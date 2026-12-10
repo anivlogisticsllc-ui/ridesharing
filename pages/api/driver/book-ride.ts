@@ -224,6 +224,34 @@ export default async function handler(
       });
     }
 
+    // Prevent drivers from accepting another ride
+    // while they already have an active ride.
+    const activeRide = await prisma.ride.findFirst({
+      where: {
+        driverId,
+        status: {
+          in: [
+            RideStatus.ACCEPTED,
+            RideStatus.IN_ROUTE,
+          ],
+        },
+        NOT: {
+          id: rideId,
+        },
+      },
+      select: {
+        id: true,
+      },
+    });
+
+    if (activeRide) {
+      return res.status(409).json({
+        ok: false,
+        error:
+          "You already have an active ride. Complete it before accepting a new one.",
+      });
+    }
+
     const ride =
       await prisma.ride.findUnique({
         where: {
@@ -232,8 +260,21 @@ export default async function handler(
         include: {
           bookings: {
             where: {
-              status:
-                BookingStatus.PENDING,
+              OR: [
+                {
+                  status: BookingStatus.PENDING,
+                  ride: {
+                    status: RideStatus.OPEN,
+                  },
+                },
+                {
+                  status: BookingStatus.ACCEPTED,
+                  ride: {
+                    status: RideStatus.ACCEPTED,
+                    driverId,
+                  },
+                },
+              ],
             },
             orderBy: {
               createdAt: "asc",
@@ -332,127 +373,144 @@ export default async function handler(
         }
       | undefined;
 
-    if (
-      paymentType === PaymentType.CARD
-    ) {
-      const existingAuthorized =
-        await prisma.ridePayment.findFirst({
+    if (paymentType === PaymentType.CARD) {
+      const authorizationIdempotencyKey =
+        `ride_auth:${ride.id}:${riderId}`;
+
+      // Include potentially conflicting legacy Stripe
+      // records instead of silently selecting the newest.
+      const existingPayments =
+        await prisma.ridePayment.findMany({
           where: {
             rideId: ride.id,
-            riderId,
-            stripePaymentIntentId: {
-              not: null,
-            },
-            capturedAt: null,
-            status: {
-              in: [
-                RidePaymentStatus.AUTHORIZED,
-                RidePaymentStatus.PENDING,
-              ],
-            },
+            OR: [
+              { paymentType: PaymentType.CARD },
+              { provider: "STRIPE" },
+              { stripePaymentIntentId: { not: null } },
+            ],
           },
           orderBy: {
             createdAt: "desc",
           },
+          take: 2,
           select: {
             id: true,
+            riderId: true,
+            provider: true,
+            paymentType: true,
+            status: true,
+            capturedAt: true,
             amountCents: true,
             stripePaymentIntentId: true,
-            createdAt: true,
           },
         });
 
-      let canReuseExisting =
-        Boolean(
-          existingAuthorized?.stripePaymentIntentId
-        );
-
-      let reusableStripeStatus =
-        "already_authorized";
-
-      if (
-        existingAuthorized?.stripePaymentIntentId
-      ) {
-        const authorizationAgeMs =
-          Date.now() -
-          existingAuthorized.createdAt.getTime();
-
-        /*
-         * Normal rides should complete well before this threshold.
-         * Avoid an external Stripe lookup for fresh authorizations.
-         * Only verify unusually old authorizations.
-         */
-        if (
-          authorizationAgeMs >=
-          AUTH_RECHECK_AFTER_MS
-        ) {
-          try {
-            const existingPi =
-              await stripe.paymentIntents.retrieve(
-                existingAuthorized.stripePaymentIntentId
-              );
-
-            if (
-              existingPi.status ===
-              "requires_capture"
-            ) {
-              canReuseExisting = true;
-              reusableStripeStatus =
-                existingPi.status;
-            } else {
-              canReuseExisting = false;
-
-              console.warn(
-                `[book-ride] Existing PaymentIntent ${existingPi.id} is no longer capturable. Stripe status: ${existingPi.status}. Creating a fresh authorization.`
-              );
-            }
-          } catch (err) {
-            const stripeCode =
-              getStripeErrorCode(err);
-
-            if (
-              stripeCode ===
-              "resource_missing"
-            ) {
-              canReuseExisting = false;
-
-              console.warn(
-                "[book-ride] Existing Stripe PaymentIntent no longer exists. Creating a fresh authorization."
-              );
-            } else {
-              console.error(
-                "[book-ride] Failed to verify old PaymentIntent:",
-                err
-              );
-
-              return res
-                .status(502)
-                .json({
-                  ok: false,
-                  error:
-                    "Unable to verify the rider's existing card authorization.",
-                });
-            }
-          }
-        }
+      if (existingPayments.length > 1) {
+        return res.status(409).json({
+          ok: false,
+          error:
+            "Multiple card payment records exist for this ride. Manual reconciliation is required.",
+        });
       }
 
-      if (
-        existingAuthorized &&
-        canReuseExisting
-      ) {
-        paymentResponse = {
-          method: "CARD",
-          authorizedAmountCents:
-            existingAuthorized.amountCents,
-          stripeStatus:
-            reusableStripeStatus,
-        };
+      const existingAuthorized =
+        existingPayments[0] ?? null;
+
+      if (existingAuthorized) {
+        // Never replace a captured, successful, or
+        // otherwise ambiguous payment automatically.
+        if (
+          existingAuthorized.riderId !== riderId ||
+          existingAuthorized.provider !== "STRIPE" ||
+          existingAuthorized.paymentType !==
+            PaymentType.CARD ||
+          existingAuthorized.capturedAt !== null ||
+          !existingAuthorized.stripePaymentIntentId ||
+          (
+            existingAuthorized.status !==
+              RidePaymentStatus.AUTHORIZED &&
+            existingAuthorized.status !==
+              RidePaymentStatus.PENDING
+          )
+        ) {
+          return res.status(409).json({
+            ok: false,
+            error:
+              "Existing ride payment requires reconciliation before another authorization.",
+          });
+        }
+
+        try {
+          const existingPi =
+            await stripe.paymentIntents.retrieve(
+              existingAuthorized.stripePaymentIntentId
+            );
+
+          // Verify that the existing authorization
+          // belongs to this specific ride and booking.
+          if (
+            existingPi.metadata.rideId !== ride.id ||
+            existingPi.metadata.bookingId !== booking.id ||
+            existingPi.metadata.riderId !== riderId ||
+            existingPi.capture_method !== "manual" ||
+            existingPi.currency.toLowerCase() !== "usd"
+          ) {
+            return res.status(409).json({
+              ok: false,
+              error:
+                "Existing Stripe authorization identity does not match this booking. Manual review is required.",
+            });
+          }
+
+          if (existingPi.status !== "requires_capture") {
+            console.warn(
+              "[book-ride] Existing authorization is not capturable:",
+              {
+                rideId: ride.id,
+                paymentIntentId: existingPi.id,
+                stripeStatus: existingPi.status,
+              }
+            );
+
+            return res.status(409).json({
+              ok: false,
+              error:
+                `Existing card authorization requires review (Stripe status: ${existingPi.status}).`,
+            });
+          }
+
+          if (
+            existingPi.amount_capturable !==
+            existingAuthorized.amountCents
+          ) {
+            return res.status(409).json({
+              ok: false,
+              error:
+                "Stripe authorization amount differs from the recorded amount. Manual reconciliation is required.",
+            });
+          }
+
+          paymentResponse = {
+            method: "CARD",
+            authorizedAmountCents:
+              existingAuthorized.amountCents,
+            stripeStatus: existingPi.status,
+          };
+        } catch (err) {
+          console.error(
+            "[book-ride] Unable to verify existing authorization:",
+            err
+          );
+
+          return res.status(502).json({
+            ok: false,
+            error:
+              "Unable to verify the rider's existing card authorization.",
+          });
+        }
       } else {
         const pm =
-          await getDefaultPaymentMethodForUser(
-            riderId
-          );
+          await getDefaultPaymentMethodForUser(riderId);
 
         if (
           !pm?.customerId ||
@@ -465,99 +523,80 @@ export default async function handler(
           });
         }
 
+        // Preserve the existing 20% authorization buffer.
         const bufferCents =
-          Math.round(
-            estimatedFareCents * 0.2
-          );
+          Math.round(estimatedFareCents * 0.2);
 
         const authorizedAmountCents =
-          estimatedFareCents +
-          bufferCents;
+          estimatedFareCents + bufferCents;
 
-        const pi =
-          await stripe.paymentIntents.create({
-            amount:
-              authorizedAmountCents,
-            currency: "usd",
-            customer: pm.customerId,
-            payment_method:
-              pm.stripePaymentMethodId,
-            confirm: true,
-            off_session: true,
-            capture_method: "manual",
-            metadata: {
-              kind:
-                "ride_authorization",
-              rideId: ride.id,
-              bookingId: booking.id,
-              riderId,
-              driverId,
+        const createdPi =
+          await stripe.paymentIntents.create(
+            {
+              amount: authorizedAmountCents,
+              currency: "usd",
+              customer: pm.customerId,
+              payment_method: pm.stripePaymentMethodId,
+              confirm: true,
+              off_session: true,
+              capture_method: "manual",
+              metadata: {
+                kind: "ride_authorization",
+                rideId: ride.id,
+                bookingId: booking.id,
+                riderId,
+                driverId,
+              },
             },
-          });
+            {
+              idempotencyKey:
+                authorizationIdempotencyKey,
+            }
+          );
+
+        // Retrieve the current Stripe state rather
+        // than relying on a potentially replayed
+        // idempotent creation response.
+        const pi =
+          await stripe.paymentIntents.retrieve(
+            createdPi.id
+          );
 
         if (
-          pi.status !==
-          "requires_capture"
+          pi.status !== "requires_capture" ||
+          pi.capture_method !== "manual" ||
+          pi.amount_capturable !== authorizedAmountCents ||
+          pi.currency.toLowerCase() !== "usd" ||
+          pi.metadata.rideId !== ride.id ||
+          pi.metadata.bookingId !== booking.id ||
+          pi.metadata.riderId !== riderId
         ) {
           return res.status(402).json({
             ok: false,
-            error: `Card authorization failed (status: ${pi.status}).`,
+            error:
+              `Card authorization could not be verified (status: ${pi.status}).`,
           });
         }
 
-        if (existingAuthorized) {
-          await prisma.ridePayment.update({
-            where: {
-              id: existingAuthorized.id,
-            },
-            data: {
-              amountCents:
-                authorizedAmountCents,
-              currency: "usd",
-              status:
-                RidePaymentStatus.AUTHORIZED,
-              provider: "STRIPE",
-              paymentType:
-                PaymentType.CARD,
-              paymentMethodId:
-                pm.paymentMethodId,
-              stripePaymentIntentId:
-                pi.id,
-              capturedAt: null,
-              baseAmountCents:
-                estimatedFareCents,
-              discountCents: 0,
-              finalAmountCents:
-                estimatedFareCents,
-              stripeChargeId: null,
-            } as any,
-          });
-        } else {
-          await prisma.ridePayment.create({
-            data: {
-              rideId: ride.id,
-              riderId,
-              amountCents:
-                authorizedAmountCents,
-              currency: "usd",
-              status:
-                RidePaymentStatus.AUTHORIZED,
-              provider: "STRIPE",
-              paymentType:
-                PaymentType.CARD,
-              paymentMethodId:
-                pm.paymentMethodId,
-              stripePaymentIntentId:
-                pi.id,
-              baseAmountCents:
-                estimatedFareCents,
-              discountCents: 0,
-              finalAmountCents:
-                estimatedFareCents,
-              idempotencyKey: `ride_auth:${ride.id}:${riderId}`,
-            } as any,
-          });
-        }
+        await prisma.ridePayment.create({
+          data: {
+            rideId: ride.id,
+            riderId,
+            amountCents: authorizedAmountCents,
+            currency: "usd",
+            status: RidePaymentStatus.AUTHORIZED,
+            provider: "STRIPE",
+            paymentType: PaymentType.CARD,
+            paymentMethodId: pm.paymentMethodId,
+            stripePaymentIntentId: pi.id,
+            baseAmountCents: estimatedFareCents,
+            discountCents: 0,
+            finalAmountCents: estimatedFareCents,
+            authorizedAt: new Date(),
+            idempotencyKey:
+              authorizationIdempotencyKey,
+          } as any,
+        });
 
         paymentResponse = {
           method: "CARD",
@@ -571,41 +610,105 @@ export default async function handler(
       };
     }
 
+
     /*
      * Only mark the ride ACCEPTED after CARD payment
      * preparation succeeds. CASH can proceed immediately.
      */
+
     const conversation = await prisma.$transaction(
       async (tx) => {
-        await tx.ride.update({
+        // Atomically verify that this ride is still
+        // available to the requesting driver.
+        const rideClaim = await tx.ride.updateMany({
           where: {
             id: ride.id,
+            OR: [
+              {
+                status: RideStatus.OPEN,
+                OR: [
+                  { driverId: null },
+                  { driverId },
+                ],
+              },
+              {
+                status: RideStatus.ACCEPTED,
+                driverId,
+              },
+            ],
           },
           data: {
             driverId,
-            status:
-              RideStatus.ACCEPTED,
+            status: RideStatus.ACCEPTED,
           },
         });
 
-        await tx.booking.update({
-          where: {
-            id: booking.id,
-          },
-          data: {
-            status:
-              BookingStatus.ACCEPTED,
-          },
-        });
+        if (rideClaim.count !== 1) {
+          throw new Error("RIDE_ACCEPTANCE_CONFLICT");
+        }
+
+        // Verify that the booking still belongs to
+        // the same ride and rider.
+        const bookingClaim =
+          await tx.booking.updateMany({
+            where: {
+              id: booking.id,
+              rideId: ride.id,
+              riderId,
+              status: {
+                in: [
+                  BookingStatus.PENDING,
+                  BookingStatus.ACCEPTED,
+                ],
+              },
+            },
+            data: {
+              status: BookingStatus.ACCEPTED,
+            },
+          });
+
+        if (bookingClaim.count !== 1) {
+          throw new Error("BOOKING_ACCEPTANCE_CONFLICT");
+        }
 
         return tx.conversation.upsert({
-          where: { bookingId: booking.id },
+          where: {
+            bookingId: booking.id,
+          },
           update: {},
-          create: { rideId: ride.id, driverId, riderId, bookingId: booking.id },
-          select: { id: true },
+          create: {
+            rideId: ride.id,
+            driverId,
+            riderId,
+            bookingId: booking.id,
+          },
+          select: {
+            id: true,
+          },
         });
       }
-    );
+    ).catch((err: unknown) => {
+      if (
+        err instanceof Error &&
+        (
+          err.message === "RIDE_ACCEPTANCE_CONFLICT" ||
+          err.message === "BOOKING_ACCEPTANCE_CONFLICT"
+        )
+      ) {
+        return null;
+      }
+
+      throw err;
+    });
+
+    if (!conversation) {
+      return res.status(409).json({
+        ok: false,
+        error:
+          "This ride or booking is no longer available to accept. Please refresh your available rides.",
+      });
+    }
+
 
     return res.status(200).json({
       ok: true,

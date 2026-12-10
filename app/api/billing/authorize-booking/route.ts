@@ -120,44 +120,127 @@ export async function POST(req: Request) {
     return jsonError(400, "No default payment method found for rider.");
   }
 
-  const idempotencyKey = `ride_auth_${booking.rideId}`;
 
-  const existing = await prisma.ridePayment.findFirst({
-    where: {
-      rideId: booking.rideId,
-      paymentType: PaymentType.CARD,
-      stripePaymentIntentId: { not: null },
-      capturedAt: null,
-      status: {
-        in: [RidePaymentStatus.AUTHORIZED, RidePaymentStatus.PENDING],
-      },
-      idempotencyKey,
-    },
-    orderBy: { createdAt: "desc" },
-    select: {
-      stripePaymentIntentId: true,
-      status: true,
-      amountCents: true,
-      finalAmountCents: true,
-    },
-  });
-
-  if (existing?.stripePaymentIntentId) {
-    return NextResponse.json({
-      ok: true,
-      reused: true,
-      paymentIntentId: existing.stripePaymentIntentId,
-      status: existing.status,
-      authorizedAmountCents: existing.amountCents,
-      estimatedAmountCents: existing.finalAmountCents,
-      bufferCents:
-        typeof existing.amountCents === "number" && typeof existing.finalAmountCents === "number"
-          ? Math.max(0, existing.amountCents - existing.finalAmountCents)
-          : 0,
-    });
+  if (!booking.riderId) {
+    return jsonError(409, "Booking is missing rider identity.");
   }
 
-  const stripeCurrency = (process.env.STRIPE_CURRENCY || "usd").toLowerCase();
+  const idempotencyKey =
+    `ride_auth:${booking.rideId}:${booking.riderId}`;
+
+  const stripeCurrency =
+    (process.env.STRIPE_CURRENCY || "usd").toLowerCase();
+
+  // Search across all authorization paths,
+  // including historical authorization keys.
+  const existingPayments =
+    await prisma.ridePayment.findMany({
+      where: {
+        rideId: booking.rideId,
+        OR: [
+          { paymentType: PaymentType.CARD },
+          { provider: "STRIPE" },
+          { stripePaymentIntentId: { not: null } },
+        ],
+      },
+      orderBy: {
+        createdAt: "desc",
+      },
+      take: 2,
+      select: {
+        id: true,
+        riderId: true,
+        provider: true,
+        paymentType: true,
+        capturedAt: true,
+        stripePaymentIntentId: true,
+        status: true,
+        currency: true,
+        amountCents: true,
+        finalAmountCents: true,
+      },
+    });
+
+  if (existingPayments.length > 1) {
+    return jsonError(
+      409,
+      "Multiple card payment records exist. Manual reconciliation is required."
+    );
+  }
+
+  const existing = existingPayments[0] ?? null;
+
+  if (existing) {
+    if (
+      existing.riderId !== booking.riderId ||
+      existing.provider !== "STRIPE" ||
+      existing.paymentType !== PaymentType.CARD ||
+      existing.capturedAt !== null ||
+      !existing.stripePaymentIntentId ||
+      (
+        existing.status !== RidePaymentStatus.AUTHORIZED &&
+        existing.status !== RidePaymentStatus.PENDING
+      )
+    ) {
+      return jsonError(
+        409,
+        "Existing payment requires reconciliation before another authorization."
+      );
+    }
+
+    try {
+      const existingPi =
+        await stripe.paymentIntents.retrieve(
+          existing.stripePaymentIntentId
+        );
+
+      if (
+        existingPi.status !== "requires_capture" ||
+        existingPi.capture_method !== "manual" ||
+        existingPi.metadata.rideId !== booking.rideId ||
+        existingPi.metadata.bookingId !== booking.id ||
+        existingPi.metadata.riderId !== booking.riderId ||
+        existingPi.currency.toLowerCase() !== stripeCurrency ||
+        existing.currency.toLowerCase() !== stripeCurrency ||
+        existingPi.amount_capturable !== existing.amountCents
+      ) {
+        return jsonError(
+          409,
+          "Existing Stripe authorization could not be verified. Manual reconciliation is required."
+        );
+      }
+
+      return NextResponse.json({
+        ok: true,
+        reused: true,
+        paymentIntentId: existingPi.id,
+        status: existing.status,
+        stripeStatus: existingPi.status,
+        capturable: true,
+        authorizedAmountCents: existing.amountCents,
+        estimatedAmountCents: existing.finalAmountCents,
+        bufferCents:
+          typeof existing.finalAmountCents === "number"
+            ? Math.max(
+                0,
+                existing.amountCents -
+                  existing.finalAmountCents
+              )
+            : 0,
+      });
+    } catch (error) {
+      console.error(
+        "[authorize-booking] Existing authorization verification failed:",
+        error
+      );
+
+      return jsonError(
+        502,
+        "Unable to verify the existing Stripe authorization."
+      );
+    }
+  }
+
 
   let pi;
   try {
@@ -183,10 +266,41 @@ export async function POST(req: Request) {
       },
       { idempotencyKey }
     );
+    // Verify the current state, including when Stripe
+    // returns a previously processed idempotent request.
+    pi = await stripe.paymentIntents.retrieve(pi.id);
   } catch (e: any) {
     return jsonError(400, "Stripe authorization failed", {
       message: e?.message || String(e),
     });
+  }
+
+  // Only record an authorization after Stripe
+  // confirms that the expected funds are capturable.
+  if (
+    pi.status !== "requires_capture" ||
+    pi.capture_method !== "manual" ||
+    pi.amount_capturable !== authorizedCents ||
+    pi.currency.toLowerCase() !== stripeCurrency ||
+    pi.metadata.rideId !== booking.rideId ||
+    pi.metadata.bookingId !== booking.id ||
+    pi.metadata.riderId !== booking.riderId
+  ) {
+    console.error(
+      "[authorize-booking] Stripe authorization requires review:",
+      {
+        rideId: booking.rideId,
+        paymentIntentId: pi.id,
+        stripeStatus: pi.status,
+        expectedAmountCents: authorizedCents,
+        capturableAmountCents: pi.amount_capturable,
+      }
+    );
+
+    return jsonError(
+      402,
+      "Card authorization could not be confirmed."
+    );
   }
 
   const mappedStatus = mapStripeStatusToRidePaymentStatus(pi.status);

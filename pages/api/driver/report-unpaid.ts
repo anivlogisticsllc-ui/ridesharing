@@ -317,6 +317,49 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
       return res.status(400).json({ ok: false, error: "Missing rider on ride." });
     }
 
+    // The ride and booking must belong to the same rider.
+    if (rider.id !== booking.riderId) {
+      return res.status(409).json({
+        ok: false,
+        error:
+          "Ride and booking rider identities do not match. Manual review is required.",
+      });
+    }
+
+    // Do not create a fallback charge when another
+    // potentially collectible card payment already exists.
+    const conflictingCardPayment =
+      await prisma.ridePayment.findFirst({
+        where: {
+          rideId: ride.id,
+          paymentType: PaymentType.CARD,
+          OR: [
+            { capturedAt: { not: null } },
+            { stripePaymentIntentId: { not: null } },
+            {
+              status: {
+                in: [
+                  RidePaymentStatus.AUTHORIZED,
+                  RidePaymentStatus.PENDING,
+                  RidePaymentStatus.SUCCEEDED,
+                ],
+              },
+            },
+          ],
+        },
+        select: {
+          id: true,
+        },
+      });
+
+    if (conflictingCardPayment) {
+      return res.status(409).json({
+        ok: false,
+        error:
+          "A card payment already exists for this ride. Manual reconciliation is required before another charge.",
+      });
+    }
+
     const customerId = rider.stripeCustomerId ?? null;
     if (!customerId) {
       return res.status(409).json({
@@ -347,27 +390,35 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
 
     const now = new Date();
 
+    const fallbackIdempotencyKey =
+      `fallback_card:${ride.id}:${rider.id}`;
+
     let piId = "";
     let piStatus = "";
     let latestChargeId: string | null = null;
 
     try {
-      const pi = await stripe.paymentIntents.create({
-        amount: chargeCents,
-        currency: "usd",
-        customer: customerId,
-        payment_method: defaultPm,
-        off_session: true,
-        confirm: true,
-        description: "Unpaid cash ride (backup card charge)",
-        metadata: {
-          rideId: ride.id,
-          bookingId: booking.id,
-          driverId,
-          reason,
-          note: note ?? "",
+      const pi = await stripe.paymentIntents.create(
+        {
+          amount: chargeCents,
+          currency: "usd",
+          customer: customerId,
+          payment_method: defaultPm,
+          off_session: true,
+          confirm: true,
+          description: "Unpaid cash ride (backup card charge)",
+          metadata: {
+            rideId: ride.id,
+            bookingId: booking.id,
+            driverId,
+            reason,
+            note: note ?? "",
+          },
         },
-      });
+        {
+          idempotencyKey: fallbackIdempotencyKey,
+        }
+      );
 
       piId = pi.id;
       piStatus = String(pi.status ?? "");
@@ -375,6 +426,31 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
         typeof pi.latest_charge === "string"
           ? pi.latest_charge
           : (pi.latest_charge as { id?: string } | null)?.id ?? null;
+          // Never record a successful payment until Stripe
+          // confirms the exact amount was collected.
+          if (
+            pi.status !== "succeeded" ||
+            pi.amount_received !== chargeCents ||
+            pi.currency.toLowerCase() !== "usd" ||
+            !latestChargeId
+          ) {
+            console.error(
+              "[report-unpaid] Stripe payment requires reconciliation:",
+              {
+                rideId: ride.id,
+                paymentIntentId: pi.id,
+                stripeStatus: pi.status,
+                expectedAmountCents: chargeCents,
+                receivedAmountCents: pi.amount_received,
+              }
+            );
+
+            return res.status(409).json({
+              ok: false,
+              error:
+                "Card payment could not be confirmed. Manual reconciliation is required before another charge.",
+            });
+          }
     } catch (e: unknown) {
       const msg =
         typeof e === "object" &&
@@ -461,7 +537,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
             stripePaymentIntentId: piId,
             stripeChargeId: latestChargeId,
             stripeCustomerId: customerId,
-            idempotencyKey: `fallback_card:${ride.id}:${rider.id}`,
+            idempotencyKey: fallbackIdempotencyKey,
           },
         });
       }

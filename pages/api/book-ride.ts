@@ -50,7 +50,11 @@ async function authorizeBookingAfterAccept(
 
   const json = await r.json().catch(() => null);
 
-  if (!r.ok) {
+  if (
+    !r.ok ||
+    json?.ok !== true ||
+    json?.capturable !== true
+) {
     console.error("authorize-booking failed:", r.status, json);
     return {
       ok: false as const,
