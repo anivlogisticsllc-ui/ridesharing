@@ -3,12 +3,15 @@
 
 import {
   BookingStatus,
+  PaymentType,
   Prisma,
+  RidePaymentStatus,
   RideStatus,
   UserRole,
 } from "@prisma/client";
 
 import { prisma } from "@/lib/prisma";
+import { stripe } from "@/lib/stripe";
 import { guardMembership } from "@/lib/guardMembership";
 import { DEFAULT_METER_RATES } from "@/lib/meter/calculateFare";
 
@@ -45,6 +48,7 @@ function failure(
  * The service:
  * - Validates driver verification and membership.
  * - Confirms the assigned driver and accepted booking.
+ * - Verifies card authorization before starting the meter.
  * - Prevents concurrent ride starts for the same driver.
  * - Transitions ACCEPTED -> IN_ROUTE.
  * - Creates one RideMeter record for the ride.
@@ -140,11 +144,12 @@ export async function startRideMeter(
       const rideRows = await tx.$queryRaw<
         Array<{
           id: string;
+          riderId: string | null;
           status: RideStatus;
           tripStartedAt: Date | null;
         }>
       >(Prisma.sql`
-        SELECT "id", "status", "tripStartedAt"
+        SELECT "id", "riderId", "status", "tripStartedAt"
         FROM "Ride"
         WHERE "id" = ${rideId}
           AND "driverId" = ${driverId}
@@ -225,20 +230,182 @@ export async function startRideMeter(
         );
       }
 
-      const acceptedBooking = await tx.booking.findFirst({
-        where: {
-          rideId,
-          status: BookingStatus.ACCEPTED,
-        },
-        select: { id: true },
-      });
 
-      if (!acceptedBooking) {
+const acceptedBookings = await tx.booking.findMany({
+  where: {
+    rideId,
+    status: BookingStatus.ACCEPTED,
+  },
+  take: 2,
+  select: {
+    id: true,
+    riderId: true,
+    paymentType: true,
+  },
+});
+
+if (acceptedBookings.length === 0) {
+  return failure(
+    400,
+    "Cannot start route: no accepted booking found for this ride."
+  );
+}
+
+if (acceptedBookings.length > 1) {
+  return failure(
+    409,
+    "Multiple accepted bookings exist for this ride. Manual review is required."
+  );
+}
+
+      const acceptedBooking = acceptedBookings[0];
+
+      if (
+        !ride.riderId ||
+        !acceptedBooking.riderId ||
+        ride.riderId !== acceptedBooking.riderId
+      ) {
         return failure(
-          400,
-          "Cannot start route: no accepted booking found for this ride."
+          409,
+          "Ride and booking rider identities do not match."
         );
       }
+
+      /*
+      * Preserve the existing default payment policy:
+      * missing payment type is treated as CARD.
+      *
+      * Normal CASH rides do not require Stripe authorization.
+      */
+      const paymentType =
+        acceptedBooking.paymentType ?? PaymentType.CARD;
+
+      if (paymentType === PaymentType.CARD) {
+        const cardPayments = await tx.ridePayment.findMany({
+          where: {
+            rideId,
+            OR: [
+              { paymentType: PaymentType.CARD },
+              { stripePaymentIntentId: { not: null } },
+              {
+                paymentType: null,
+                provider: "STRIPE",
+              },
+            ],
+          },
+          take: 2,
+          select: {
+            id: true,
+            riderId: true,
+            provider: true,
+            paymentType: true,
+            status: true,
+            currency: true,
+            capturedAt: true,
+            amountCents: true,
+            stripePaymentIntentId: true,
+          },
+        });
+
+        if (cardPayments.length === 0) {
+          return failure(
+            402,
+            "Card authorization is required before starting the meter."
+          );
+        }
+
+        if (cardPayments.length > 1) {
+          return failure(
+            409,
+            "Multiple card payment records exist. Manual reconciliation is required."
+          );
+        }
+
+        const payment = cardPayments[0];
+
+        if (
+          payment.riderId !== acceptedBooking.riderId ||
+          payment.provider !== "STRIPE" ||
+          payment.paymentType !== PaymentType.CARD ||
+          payment.capturedAt !== null ||
+          !payment.stripePaymentIntentId ||
+          !Number.isSafeInteger(payment.amountCents) ||
+          payment.amountCents <= 0 ||
+          (
+            payment.status !== RidePaymentStatus.AUTHORIZED &&
+            payment.status !== RidePaymentStatus.PENDING
+          )
+        ) {
+          return failure(
+            409,
+            "The existing card payment is not valid for starting this ride."
+          );
+        }
+
+        /*
+        * Verify the actual Stripe authorization.
+        *
+        * Never create, capture, cancel or replace a payment
+        * from the meter-start service.
+        */
+        try {
+          const pi = await stripe.paymentIntents.retrieve(
+            payment.stripePaymentIntentId,
+            {},
+            {
+              timeout: 5000,
+              maxNetworkRetries: 0,
+            }
+          );
+
+          if (
+            pi.metadata.rideId !== rideId ||
+            pi.metadata.bookingId !== acceptedBooking.id ||
+            pi.metadata.riderId !== acceptedBooking.riderId ||
+            pi.capture_method !== "manual" ||
+            pi.currency.toLowerCase() !==
+              payment.currency.toLowerCase()
+          ) {
+            return failure(
+              409,
+              "Stripe authorization identity does not match this ride."
+            );
+          }
+
+          if (
+            pi.status !== "requires_capture" ||
+            pi.amount_received !== 0 ||
+            pi.amount_capturable !== payment.amountCents
+          ) {
+            console.warn(
+              "[startRideMeter] Invalid Stripe authorization:",
+              {
+                rideId,
+                paymentIntentId: pi.id,
+                stripeStatus: pi.status,
+                expectedAmountCents: payment.amountCents,
+                capturableAmountCents: pi.amount_capturable,
+              }
+            );
+
+            return failure(
+              402,
+              "Card authorization is no longer valid. Resolve payment before starting the meter."
+            );
+          }
+        } catch (error) {
+          console.error(
+            "[startRideMeter] Stripe authorization verification failed:",
+            error
+          );
+
+          return failure(
+            502,
+            "Unable to verify card authorization. Please try again."
+          );
+        }
+      }
+
 
       /*
        * Detect inconsistent meter state before changing
