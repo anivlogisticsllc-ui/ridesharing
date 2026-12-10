@@ -496,10 +496,18 @@ export default function AdminPayoutsPage() {
     !creating &&
     !executing;
 
+  const hasPayoutAmountMismatch =
+    !!selectedWeek &&
+    !!selectedWeek.payoutId &&
+    selectedWeek.payoutAmountCents !==
+      selectedWeek.finalTransferAmountCents;
+
   const canExecute =
     !!selectedWeek &&
     selectedWeek.payoutStatus === "PENDING" &&
     !!selectedWeek.payoutId &&
+    !hasPayoutAmountMismatch &&
+    selectedWeek.finalTransferAmountCents > 0 &&
     isPayoutReady &&
     !creating &&
     !executing;
@@ -511,7 +519,9 @@ export default function AdminPayoutsPage() {
     : selectedWeek?.payoutStatus === "PAID"
     ? "Paid"
     : selectedWeek?.payoutStatus === "PENDING"
-    ? "Send payout"
+    ? hasPayoutAmountMismatch
+      ? "Reconciliation required"
+      : "Send payout"
     : "Create payout record";
 
   const actionDisabled =
@@ -526,7 +536,12 @@ export default function AdminPayoutsPage() {
 
   async function handlePrimaryAction() {
     if (!selectedWeek) return;
-
+    if (
+      selectedWeek.payoutStatus === "PENDING" &&
+      !canExecute
+    ) {
+      return;
+    }
     if (
       selectedWeek.payoutStatus === "NONE" ||
       selectedWeek.payoutStatus === "FAILED"
@@ -752,7 +767,13 @@ export default function AdminPayoutsPage() {
                 >
                   {weeklyPayouts.map((week) => (
                     <option key={week.key} value={week.key}>
-                      {week.label} | {week.payoutStatus} | transfer {money(week.finalTransferAmountCents)}
+                    {week.label} | {week.payoutStatus} |{" "}
+                    {week.payoutId ? "recorded payout" : "estimated transfer"}{" "}
+                    {money(
+                      week.payoutId
+                        ? week.payoutAmountCents
+                        : week.finalTransferAmountCents
+                    )}
                     </option>
                   ))}
                 </select>
@@ -775,7 +796,7 @@ export default function AdminPayoutsPage() {
                 <div className="mt-5 grid gap-3 md:grid-cols-4">
                   <div className="rounded-xl border border-slate-200 p-4">
                     <div className="text-xs uppercase tracking-wide text-slate-500">
-                      Card payable net
+                      Current card payable net
                     </div>
                     <div className="mt-2 text-xl font-semibold text-slate-900">
                       {money(selectedWeek.cardPayableNetAmountCents)}
@@ -799,37 +820,75 @@ export default function AdminPayoutsPage() {
                       {money(selectedWeek.driverDisputeFeeCents)}
                     </div>
                   </div>
-
-                  <div className="rounded-xl border border-slate-200 p-4">
-                    <div className="text-xs uppercase tracking-wide text-slate-500">
-                      Final transfer amount
+                    <div className="rounded-xl border border-slate-200 p-4">
+                      <div className="text-xs uppercase tracking-wide text-slate-500">
+                        {selectedWeek.payoutId
+                          ? "Recorded payout amount"
+                          : "Estimated transfer amount"}
+                      </div>
+                      <div className="mt-2 text-xl font-semibold text-slate-900">
+                        {money(
+                          selectedWeek.payoutId
+                            ? selectedWeek.payoutAmountCents
+                            : selectedWeek.finalTransferAmountCents
+                        )}
+                      </div>
                     </div>
-                    <div className="mt-2 text-xl font-semibold text-slate-900">
-                      {money(selectedWeek.finalTransferAmountCents)}
-                    </div>
-                  </div>
                 </div>
 
                 <div className="mt-5 rounded-xl border border-slate-200 p-4 text-sm text-slate-700">
                   <div>Payout status: {selectedWeek.payoutStatus}</div>
+                  {selectedWeek.payoutId &&
+                    selectedWeek.payoutAmountCents !==
+                      selectedWeek.finalTransferAmountCents && (
+                      <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+                        <div className="font-semibold">
+                          Payout reconciliation required
+                        </div>
+
+                        <div className="mt-2">
+                          Recorded payout:{" "}
+                          {money(selectedWeek.payoutAmountCents)}
+                        </div>
+
+                        <div>
+                          Recalculated transfer:{" "}
+                          {money(selectedWeek.finalTransferAmountCents)}
+                        </div>
+
+                        <div className="mt-2">
+                          Current accounting differs from the original payout
+                          record. The recorded amount has not been changed.
+                          Manual reconciliation is required before any
+                          additional payment action.
+                        </div>
+                      </div>
+                    )}
                   <div>Payout ID: {selectedWeek.payoutId || "—"}</div>
                   <div>Created: {formatDateTime(selectedWeek.payoutCreatedAt)}</div>
                   <div>Included rides: {selectedWeek.includedRideCount}</div>
                   <div>Excluded rides: {selectedWeek.excludedRideCount}</div>
                 </div>
 
-                {selectedWeek.payoutStatus === "PENDING" ? (
-                  <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">
-                    A payout record exists for this week and is ready for the next step.
-                    <div className="mt-1">Payout ID: {selectedWeek.payoutId || "—"}</div>
-                    <div>Created: {formatDateTime(selectedWeek.payoutCreatedAt)}</div>
-                    {!isPayoutReady ? (
-                      <div className="mt-2">
-                        Sending is blocked until the driver Stripe account is payout-ready.
+                  {selectedWeek.payoutStatus === "PENDING" ? (
+                    <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800">
+                      {hasPayoutAmountMismatch
+                        ? "This payout is blocked because the recorded amount differs from the current accounting calculation."
+                        : !isPayoutReady
+                        ? "A payout record exists, but the driver Stripe account is not payout-ready."
+                        : selectedWeek.finalTransferAmountCents <= 0
+                        ? "This payout is blocked because there is no positive transfer amount."
+                        : "A payout record exists and is eligible for execution, subject to final server-side validation."}
+
+                      <div className="mt-1">
+                        Payout ID: {selectedWeek.payoutId || "—"}
                       </div>
-                    ) : null}
-                  </div>
-                ) : null}
+
+                      <div>
+                        Created: {formatDateTime(selectedWeek.payoutCreatedAt)}
+                      </div>
+                    </div>
+                  ) : null}
 
                 {selectedWeek.payoutStatus === "FAILED" ? (
                   <div className="mt-4 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">

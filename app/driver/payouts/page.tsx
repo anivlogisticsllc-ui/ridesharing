@@ -416,7 +416,12 @@ export default function DriverPayoutsPage() {
                   >
                     {data.payoutView.weekOptions.map((w) => (
                       <option key={w.key} value={w.key}>
-                        {w.label} • {w.payoutStatus} • bank payout {money(w.includedNetAmountCents)} • included {w.includedRideCount}
+                        {w.label} • {w.payoutStatus} •{" "}
+                        {w.payoutStatus === "NONE"
+                          ? "estimated payout"
+                          : "recorded payout"}{" "}
+                        {money(w.payoutAmountCents)} • eligible rides{" "}
+                        {w.includedRideCount}
                       </option>
                     ))}
                   </select>
@@ -439,16 +444,20 @@ export default function DriverPayoutsPage() {
                     "Bank payout amount",
                     money(selectedWeek.payoutAmountCents),
                     selectedWeek.payoutStatus === "PAID"
-                      ? `Paid at ${formatDateTime(selectedWeek.payoutCreatedAt)}`
+                      ? `Paid payout record created ${formatDateTime(
+                          selectedWeek.payoutCreatedAt
+                        )}`
                       : selectedWeek.payoutStatus === "PENDING"
                       ? "Pending payout record"
                       : "No payout record for this week"
                   )}
 
                   {summaryCard(
-                    "Included rides",
+                    "Eligible rides",
                     String(selectedWeek.includedRideCount),
-                    `Net bank payout ${money(selectedWeek.includedNetAmountCents)}`
+                    `Current eligible card net ${money(
+                      selectedWeek.includedNetAmountCents
+                    )}`
                   )}
 
                   {summaryCard(
