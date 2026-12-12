@@ -356,6 +356,20 @@ function finalPaymentLabel(
   );
 }
 
+// These are presentation rows, not new accounting transactions.
+function splitCashPreservedRefund(t: DriverTransaction) {
+  return (
+    t.settlementType === "CASH_PRESERVED" &&
+    t.refundIssued === true &&
+    safeCents(t.refundAmountCents) > 0 &&
+    !t.payoutEligible &&
+    typeof t.netAfterDisputeFeeCents === "number" &&
+    Number.isFinite(t.netAfterDisputeFeeCents) &&
+    t.netAfterDisputeFeeCents ===
+      t.netAmountCents - safeCents(t.driverDisputeFeeCents)
+  );
+}
+
 function driverMethodLabel(t: DriverTransaction) {
   if (
     t.settlementType === "CASH_PRESERVED" ||
@@ -986,8 +1000,18 @@ export default function AccountBillingPage() {
       if (Number.isNaN(rowDate.getTime())) return false;
 
       if (!matchesRange(rowDate, driverRange, driverFrom, driverTo)) return false;
-      if (!matchesDriverStatus(t.status, driverStatusFilter)) return false;
-      if (!matchesDriverMethod(t.paymentType, driverMethodFilter)) return false;
+      // Keep the two display rows together so summaries remain ride-based.
+      const matchesStatusAndMethod = splitCashPreservedRefund(t)
+        ? (
+            matchesDriverStatus("COMPLETED", driverStatusFilter) &&
+            matchesDriverMethod("CASH", driverMethodFilter)
+          ) || (
+            matchesDriverStatus("REFUNDED", driverStatusFilter) &&
+            matchesDriverMethod("CARD", driverMethodFilter)
+          )
+        : matchesDriverStatus(t.status, driverStatusFilter) &&
+          matchesDriverMethod(t.paymentType, driverMethodFilter);
+      if (!matchesStatusAndMethod) return false;
       if (!matchesDriverQuery(t, driverQ)) return false;
 
       return true;
@@ -1471,6 +1495,8 @@ export default function AccountBillingPage() {
                     <h2 className="text-sm font-semibold text-slate-900">Ride earnings</h2>
                     <p className="text-xs text-slate-500">
                       Gross fare, platform fee, your net earnings, and settlement method.
+                      Cash-preserved refunds show two linked entries. Filters apply to
+                      the ride group using the ride date, and both entries remain together.
                     </p>
                   </div>
 
@@ -1610,7 +1636,7 @@ export default function AccountBillingPage() {
                               <th className="px-4 py-2 text-left">Settlement</th>
                               <th className="px-4 py-2 text-right">Gross</th>
                               <th className="px-4 py-2 text-right">Fee</th>
-                              <th className="px-4 py-2 text-right">Your earnings</th>
+                              <th className="px-4 py-2 text-right">Earnings / adjustment</th>
                               <th className="px-4 py-2 text-right">Details</th>
                             </tr>
                           </thead>
@@ -1621,8 +1647,64 @@ export default function AccountBillingPage() {
                                 t.refundIssued && safeCents(t.refundAmountCents) > 0
                               );
 
+                              const splitCashRefund = splitCashPreservedRefund(t);
+                              const disputeFeeCents = safeCents(t.driverDisputeFeeCents);
+                              const recordedFallbackCents =
+                                typeof t.recordedFallbackCardAmountCents === "number" &&
+                                Number.isFinite(t.recordedFallbackCardAmountCents) &&
+                                t.recordedFallbackCardAmountCents > 0
+                                  ? t.recordedFallbackCardAmountCents
+                                  : null;
+
                               return (
                                 <React.Fragment key={t.id}>
+                                  {splitCashRefund ? (
+                                    <tr className="border-t border-slate-100 bg-rose-50/40">
+                                      <td className="px-4 py-2 text-slate-700">
+                                        {t.refundIssuedAt
+                                          ? new Date(t.refundIssuedAt).toLocaleString()
+                                          : "Refund date not recorded"}
+                                      </td>
+                                      <td className="px-4 py-2 text-slate-700">
+                                        <div>{driverRouteLabel(t)}</div>
+                                        <div className="mt-1 text-xs text-slate-500">
+                                          Fallback card charge: {recordedFallbackCents !== null
+                                            ? money(recordedFallbackCents, "USD")
+                                            : "Not recorded"}
+                                        </div>
+                                        <div className="mt-1 text-xs text-emerald-700">
+                                          Refunded: {money(-safeCents(t.refundAmountCents), "USD")}
+                                        </div>
+                                      </td>
+                                      <td className="px-4 py-2">{statusPill("REFUNDED")}</td>
+                                      <td className="px-4 py-2 text-slate-700">CARD refund</td>
+                                      <td className="px-4 py-2">
+                                        {smallPill("muted", "Fallback charge reversed")}
+                                      </td>
+                                      <td className="px-4 py-2 text-right text-slate-400">—</td>
+                                      <td className="px-4 py-2 text-right text-slate-400">—</td>
+                                      <td className="px-4 py-2 text-right font-medium text-rose-700">
+                                        {money(-disputeFeeCents, "USD")}
+                                        <div className="mt-1 text-xs font-normal text-slate-500">
+                                          Dispute fee
+                                        </div>
+                                      </td>
+                                      <td className="px-4 py-2 text-right">
+                                        <button
+                                          type="button"
+                                          aria-expanded={isExpanded}
+                                          onClick={() =>
+                                            setExpandedDriverRowId((curr) =>
+                                              curr === t.id ? null : t.id
+                                            )
+                                          }
+                                          className="rounded-full border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                                        >
+                                          {isExpanded ? "Hide" : "View"}
+                                        </button>
+                                      </td>
+                                    </tr>
+                                  ) : null}
                                   <tr className="border-t border-slate-100">
                                     <td className="px-4 py-2 text-slate-700">
                                       {t.ride?.tripCompletedAt
@@ -1634,9 +1716,11 @@ export default function AccountBillingPage() {
                                     <td className="px-4 py-2 text-slate-700">
                                       {driverRouteLabel(t)}
                                     </td>
-                                    <td className="px-4 py-2">{statusPill(t.status)}</td>
+                                    <td className="px-4 py-2">
+                                      {statusPill(splitCashRefund ? "COMPLETED" : t.status)}
+                                    </td>
                                     <td className="px-4 py-2 text-slate-700">
-                                      {driverMethodLabel(t)}
+                                      {splitCashRefund ? "CASH" : driverMethodLabel(t)}
                                     </td>
                                     <td className="px-4 py-2">
                                       {t.payoutEligible
@@ -1652,7 +1736,7 @@ export default function AccountBillingPage() {
                                     <td className="px-4 py-2 text-right font-medium text-slate-900">
                                       {money(t.netAmountCents, "USD")}
 
-                                      {safeCents(t.driverDisputeFeeCents) > 0 ? (
+                                      {!splitCashRefund && disputeFeeCents > 0 ? (
                                         <div className="mt-1 space-y-1 text-xs font-normal">
                                           <div className="text-rose-700">
                                             Dispute fee: -
@@ -1669,7 +1753,7 @@ export default function AccountBillingPage() {
                                       ) : null}
                                     </td>
                                     <td className="px-4 py-2 text-right">
-                                      {hasRefundDetails ? (
+                                      {hasRefundDetails && !splitCashRefund ? (
                                         <button
                                           type="button"
                                           onClick={() =>
@@ -1713,7 +1797,7 @@ export default function AccountBillingPage() {
                                 {money(filteredDriverSummary.serviceFeeCents, "USD")}
                               </td>
                               <td className="px-4 py-3 text-right font-semibold text-slate-900">
-                                {money(filteredDriverSummary.netAmountCents, "USD")}
+                                {money(filteredDriverSummary.netAfterDisputeFeeCents, "USD")}
                               </td>
                               <td className="px-4 py-3" />
                             </tr>

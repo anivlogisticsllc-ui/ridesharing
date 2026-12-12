@@ -2,7 +2,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { useSession } from "next-auth/react";
 import { useRouter } from "next/navigation";
 
@@ -636,72 +636,168 @@ export default function DriverPaymentsPage() {
                       <th className="px-4 py-2 text-right">Gross</th>
                       <th className="px-4 py-2 text-right">Fee</th>
                       <th className="px-4 py-2 text-right">
-                        Net before dispute fees
+                        Driver earnings / adjustment
                       </th>
                     </tr>
                   </thead>
                   <tbody>
-                    {transactions.map((t) => (
-                      <tr key={t.id} className="border-t border-slate-100">
-                        <td className="px-4 py-2 text-slate-700">
-                          {t.ride?.tripCompletedAt
-                            ? safeDate(t.ride.tripCompletedAt)?.toLocaleString() || "—"
-                            : `${safeDate(t.ride?.departureTime || t.createdAt)?.toLocaleDateString() || "—"} (legacy date)`}
-                        </td>
-                        <td className="px-4 py-2 text-slate-700">{routeLabel(t)}</td>
-                        <td className="px-4 py-2">{statusPill(t.status)}</td>
-                        <td className="px-4 py-2">
-                          {settlementPill(t.settlementType)}
+                    {transactions.map((t) => {
+                      const splitCashRefund =
+                        t.settlementType === "CASH_PRESERVED" &&
+                        t.refundIssued &&
+                        t.refundAmountCents > 0 &&
+                        t.recordedFallbackCardAmountCents ===
+                          t.refundAmountCents;
 
-                          {t.fallbackCardChargedAt ? (
-                            <div className="mt-1 text-xs text-slate-600">
-                              Recorded fallback charge:{" "}
-                              {t.recordedFallbackCardAmountCents != null
-                                ? money(t.recordedFallbackCardAmountCents)
-                                : "Requires review"}
-                            </div>
+                      return (
+                        <Fragment key={t.id}>
+                          {splitCashRefund ? (
+                            <tr className="border-t border-slate-100 bg-rose-50/50">
+                              <td className="px-4 py-2 text-slate-700">
+                                {safeDate(t.refundIssuedAt)?.toLocaleString() ||
+                                  "Not recorded"}
+                              </td>
+
+                              <td className="px-4 py-2 text-slate-700">
+                                {routeLabel(t)}
+
+                                <div className="mt-1 text-xs text-slate-500">
+                                  Fallback card charge:{" "}
+                                  {money(t.recordedFallbackCardAmountCents!)}
+                                </div>
+
+                                <div className="mt-1 text-xs text-emerald-700">
+                                  Refunded: -{money(t.refundAmountCents)}
+                                </div>
+                              </td>
+
+                              <td className="px-4 py-2">
+                                {statusPill("REFUNDED")}
+                              </td>
+
+                              <td className="px-4 py-2 text-slate-700">
+                                Card refund
+                              </td>
+
+                              <td className="px-4 py-2">
+                                {payoutEligiblePill(false)}
+                              </td>
+
+                              <td className="px-4 py-2 text-slate-600">
+                                Fallback charge reversed
+                              </td>
+
+                              <td className="px-4 py-2 text-right text-slate-500">
+                                —
+                              </td>
+
+                              <td className="px-4 py-2 text-right text-slate-500">
+                                —
+                              </td>
+
+                              <td className="px-4 py-2 text-right">
+                                <div className="font-medium text-rose-700">
+                                  {money(-t.driverDisputeFeeCents)}
+                                </div>
+
+                                <div className="mt-1 text-xs text-slate-500">
+                                  Dispute fee
+                                </div>
+                              </td>
+                            </tr>
                           ) : null}
 
-                          {t.refundIssued && t.refundAmountCents > 0 ? (
-                            <div className="mt-1 text-xs text-rose-700">
-                              Card refund: {money(t.refundAmountCents)}
-                            </div>
-                          ) : null}
+                          <tr className="border-t border-slate-100">
+                            <td className="px-4 py-2 text-slate-700">
+                              {t.ride?.tripCompletedAt
+                                ? safeDate(
+                                    t.ride.tripCompletedAt
+                                  )?.toLocaleString() || "—"
+                                : `${
+                                    safeDate(
+                                      t.ride?.departureTime || t.createdAt
+                                    )?.toLocaleDateString() || "—"
+                                  } (legacy date)`}
+                            </td>
 
-                          {t.refundIssuedAt ? (
-                            <div className="mt-1 text-[11px] text-slate-500">
-                              Refunded:{" "}
-                              {safeDate(t.refundIssuedAt)?.toLocaleString() || "—"}
-                            </div>
-                          ) : null}
-                        </td>
-                        <td className="px-4 py-2">{payoutEligiblePill(t.payoutEligible)}</td>
-                        <td className="px-4 py-2 text-slate-600">
-                          {t.exclusionReason || "—"}
-                        </td>
-                        <td className="px-4 py-2 text-right font-medium text-slate-900">
-                          {money(t.grossAmountCents)}
-                        </td>
-                        <td className="px-4 py-2 text-right text-slate-700">
-                          {money(t.serviceFeeCents)}
-                        </td>
-                        <td className="px-4 py-2 text-right font-medium text-slate-900">
-                          {money(t.netAmountCents)}
+                            <td className="px-4 py-2 text-slate-700">
+                              {routeLabel(t)}
+                            </td>
 
-                          {t.driverDisputeFeeCents > 0 ? (
-                            <div className="mt-1 space-y-1 text-xs font-normal">
-                              <div className="text-rose-700">
-                                Dispute fee: -{money(t.driverDisputeFeeCents)}
-                              </div>
+                            <td className="px-4 py-2">
+                              {statusPill(
+                                splitCashRefund ? "COMPLETED" : t.status
+                              )}
+                            </td>
 
-                              <div className="font-medium text-slate-900">
-                                After fee: {money(t.netAfterDisputeFeeCents)}
-                              </div>
-                            </div>
-                          ) : null}
-                        </td>
-                      </tr>
-                    ))}
+                            <td className="px-4 py-2">
+                              {settlementPill(t.settlementType)}
+
+                              {!splitCashRefund && t.fallbackCardChargedAt ? (
+                                <div className="mt-1 text-xs text-slate-600">
+                                  Recorded fallback charge:{" "}
+                                  {t.recordedFallbackCardAmountCents != null
+                                    ? money(t.recordedFallbackCardAmountCents)
+                                    : "Requires review"}
+                                </div>
+                              ) : null}
+
+                              {!splitCashRefund &&
+                              t.refundIssued &&
+                              t.refundAmountCents > 0 ? (
+                                <div className="mt-1 text-xs text-rose-700">
+                                  Card refund: {money(t.refundAmountCents)}
+                                </div>
+                              ) : null}
+
+                              {!splitCashRefund && t.refundIssuedAt ? (
+                                <div className="mt-1 text-[11px] text-slate-500">
+                                  Refunded:{" "}
+                                  {safeDate(
+                                    t.refundIssuedAt
+                                  )?.toLocaleString() || "—"}
+                                </div>
+                              ) : null}
+                            </td>
+
+                            <td className="px-4 py-2">
+                              {payoutEligiblePill(t.payoutEligible)}
+                            </td>
+
+                            <td className="px-4 py-2 text-slate-600">
+                              {t.exclusionReason || "—"}
+                            </td>
+
+                            <td className="px-4 py-2 text-right font-medium text-slate-900">
+                              {money(t.grossAmountCents)}
+                            </td>
+
+                            <td className="px-4 py-2 text-right text-slate-700">
+                              {money(t.serviceFeeCents)}
+                            </td>
+
+                            <td className="px-4 py-2 text-right font-medium text-slate-900">
+                              {money(t.netAmountCents)}
+
+                              {!splitCashRefund &&
+                              t.driverDisputeFeeCents > 0 ? (
+                                <div className="mt-1 space-y-1 text-xs font-normal">
+                                  <div className="text-rose-700">
+                                    Dispute fee: -
+                                    {money(t.driverDisputeFeeCents)}
+                                  </div>
+
+                                  <div className="font-medium text-slate-900">
+                                    After fee:{" "}
+                                    {money(t.netAfterDisputeFeeCents)}
+                                  </div>
+                                </div>
+                              ) : null}
+                            </td>
+                          </tr>
+                        </Fragment>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
