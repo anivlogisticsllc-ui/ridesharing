@@ -40,6 +40,11 @@ type DriverBillingRow = {
   refundIssued: boolean;
   refundAmountCents: number;
   refundIssuedAt: string | null;
+  fallbackCardChargedAt: string | null;
+  recordedFallbackCardAmountCents: number | null;
+
+  driverDisputeFeeCents: number;
+  netAfterDisputeFeeCents: number;
 
   originalGrossAmountCents: number;
   originalServiceFeeCents: number;
@@ -80,6 +85,11 @@ type DriverPayoutWeek = {
 
   includedRideCount: number;
   excludedRideCount: number;
+
+  cardPayableNetAmountCents: number;
+  cashRideServiceFeeOffsetCents: number;
+  driverDisputeFeeCents: number;
+  finalTransferAmountCents: number;
 
   rides: DriverBillingRow[];
 };
@@ -320,6 +330,21 @@ export default function DriverPayoutsPage() {
     return selectedWeek?.rides.filter((r) => !r.payoutEligible) ?? [];
   }, [selectedWeek]);
 
+  const fallbackAndRefundRides = useMemo(() => {
+    return (
+      selectedWeek?.rides.filter(
+        (r) =>
+          Boolean(r.fallbackCardChargedAt) ||
+          (
+            r.originalPaymentType === "CASH" &&
+            r.paymentType === "CARD"
+          ) ||
+          r.refundIssued ||
+          r.driverDisputeFeeCents > 0
+      ) ?? []
+    );
+  }, [selectedWeek]);
+
   if (status === "loading" || loading) {
     return <p className="py-10 text-center text-slate-600">Loading…</p>;
   }
@@ -400,8 +425,8 @@ export default function DriverPayoutsPage() {
                     Weekly payout view
                   </h2>
                   <p className="mt-1 text-xs text-slate-500">
-                    Default week is the last paid week, or the current unpaid week if
-                    no paid batch exists yet.
+                    The current payout week is selected by default.
+                    Select another week to review historical earnings and payouts.
                   </p>
                 </div>
 
@@ -489,6 +514,174 @@ export default function DriverPayoutsPage() {
                       Payout ID: {selectedWeek.payoutId || "—"}
                     </p>
                   </div>
+                </section>
+
+                <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    Weekly payout breakdown
+                  </h2>
+
+                  <p className="mt-1 text-xs text-slate-500">
+                    Current accounting calculation for the selected week.
+                  </p>
+
+                  <div className="mt-4 space-y-3 text-sm">
+                    <div className="flex justify-between gap-4">
+                      <span>Card payable net</span>
+                      <span className="font-medium">
+                        {money(selectedWeek.cardPayableNetAmountCents)}
+                      </span>
+                    </div>
+
+                    <div className="flex justify-between gap-4">
+                      <span>Cash ride platform fee offsets</span>
+                      <span className="text-rose-700">
+                        {money(-selectedWeek.cashRideServiceFeeOffsetCents)}
+                      </span>
+                    </div>
+
+                    <div className="flex justify-between gap-4">
+                      <span>Dispute processing fees</span>
+                      <span className="text-rose-700">
+                        {money(-selectedWeek.driverDisputeFeeCents)}
+                      </span>
+                    </div>
+
+                    <div className="flex justify-between gap-4 border-t border-slate-200 pt-3 font-semibold">
+                      <span>Calculated transfer amount</span>
+                      <span>
+                        {money(selectedWeek.finalTransferAmountCents)}
+                      </span>
+                    </div>
+
+                    {selectedWeek.payoutStatus !== "NONE" ? (
+                      <div className="flex justify-between gap-4">
+                        <span>Recorded payout amount</span>
+                        <span className="font-semibold">
+                          {money(selectedWeek.payoutAmountCents)}
+                        </span>
+                      </div>
+                    ) : null}
+
+                    {selectedWeek.payoutStatus !== "NONE" &&
+                    selectedWeek.payoutAmountCents !==
+                      selectedWeek.finalTransferAmountCents ? (
+                      <p className="rounded-lg bg-amber-50 p-3 text-xs text-amber-800">
+                        Current accounting differs from the recorded
+                        payout. Reconciliation is required. The recorded
+                        payout amount has not been changed.
+                      </p>
+                    ) : null}
+                  </div>
+                </section>
+
+                <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    Fallback and refund activity
+                  </h2>
+
+                  <p className="mt-1 text-xs text-slate-500">
+                    Fallback card charges, refunds, and dispute fees associated
+                    with rides in the selected payout week. These amounts are
+                    informational and are already reflected in the applicable
+                    payout calculations.
+                  </p>
+
+                  {fallbackAndRefundRides.length === 0 ? (
+                    <p className="mt-4 text-sm text-slate-500">
+                      No fallback charges, refunds, or dispute fees for this week.
+                    </p>
+                  ) : (
+                    <div className="mt-4 overflow-hidden rounded-xl border border-slate-200">
+                      <div className="overflow-auto">
+                        <table className="min-w-full text-sm">
+                          <thead className="bg-slate-50 text-xs uppercase text-slate-500">
+                            <tr>
+                              <th className="px-4 py-3 text-left">Route</th>
+
+                              <th className="px-4 py-3 text-right">
+                                Fallback charge
+                              </th>
+
+                              <th className="px-4 py-3 text-right">
+                                Card refund
+                              </th>
+
+                              <th className="px-4 py-3 text-right">
+                                Dispute fee
+                              </th>
+
+                              <th className="px-4 py-3 text-left">
+                                Settlement
+                              </th>
+
+                              <th className="px-4 py-3 text-left">
+                                Bank payout eligible
+                              </th>
+                            </tr>
+                          </thead>
+
+                          <tbody>
+                            {fallbackAndRefundRides.map((r) => (
+                              <tr
+                                key={r.id}
+                                className="border-t border-slate-100"
+                              >
+                                <td className="px-4 py-3 text-slate-700">
+                                  {r.ride?.originCity || "Unknown"}
+                                  {" → "}
+                                  {r.ride?.destinationCity || "Unknown"}
+                                </td>
+
+                                <td className="px-4 py-3 text-right text-slate-900">
+                                  {r.recordedFallbackCardAmountCents != null
+                                    ? money(r.recordedFallbackCardAmountCents)
+                                    : r.fallbackCardChargedAt ||
+                                        (
+                                          r.originalPaymentType === "CASH" &&
+                                          r.paymentType === "CARD"
+                                        ) ||
+                                        r.settlementType === "CASH_PRESERVED"
+                                      ? "Requires review"
+                                      : "N/A"}
+                                </td>
+
+                                <td className="px-4 py-3 text-right text-rose-700">
+                                  {r.refundIssued
+                                    ? r.refundAmountCents > 0
+                                      ? `-${money(r.refundAmountCents)}`
+                                      : "Requires review"
+                                    : "—"}
+                                </td>
+
+                                <td className="px-4 py-3 text-right text-rose-700">
+                                  {r.driverDisputeFeeCents > 0
+                                    ? `-${money(r.driverDisputeFeeCents)}`
+                                    : "—"}
+                                </td>
+
+                                <td className="px-4 py-3 text-slate-700">
+                                  {r.settlementType === "CASH_PRESERVED"
+                                    ? "Cash preserved"
+                                    : r.settlementType === "CARD_PAYOUT"
+                                      ? "Card payout"
+                                      : r.settlementType === "REFUND_ADJUSTED"
+                                        ? "Refund adjusted"
+                                        : r.settlementType === "CASH_COLLECTED"
+                                          ? "Cash collected"
+                                          : "Requires review"}
+                                </td>
+
+                                <td className="px-4 py-3 text-slate-700">
+                                  {r.payoutEligible ? "Yes" : "No"}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
                 </section>
 
                 <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">

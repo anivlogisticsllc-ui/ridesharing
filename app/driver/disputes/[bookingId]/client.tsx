@@ -37,6 +37,12 @@ type DriverDisputeView =
         reason: string | null;
         riderStatement: string | null;
         createdAt: string;
+
+        resolvedAt: string | null;
+        refundIssued: boolean;
+        refundAmountCents: number | null;
+        refundIssuedAt: string | null;
+        driverDisputeFeeCents: number | null;
       } | null;
     }
   | {
@@ -297,6 +303,89 @@ export default function DriverDisputeDetailPageClient() {
                         {new Date(data.dispute.createdAt).toLocaleString()}
                       </p>
                     </div>
+                    <div>
+                      <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
+                        Resolved at
+                      </p>
+                      <p className="mt-1 text-sm text-slate-700">
+                        {data.dispute.resolvedAt
+                          ? new Date(data.dispute.resolvedAt).toLocaleString()
+                          : "Not resolved"}
+                      </p>
+                    </div>
+
+                    <div>
+                      <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
+                        Refund status
+                      </p>
+                      <p
+                        className={`mt-1 text-sm font-medium ${
+                          data.dispute.refundIssued
+                            ? "text-emerald-700"
+                            : "text-slate-700"
+                        }`}
+                      >
+                        {data.dispute.refundIssued
+                          ? "Refund recorded"
+                          : "No refund recorded"}
+                      </p>
+                    </div>
+
+                    {data.dispute.refundIssued ? (
+                      <>
+                        <div>
+                          <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
+                            Refund amount
+                          </p>
+                          <p className="mt-1 text-sm font-semibold text-emerald-700">
+                            {data.dispute.refundAmountCents != null &&
+                            data.dispute.refundAmountCents > 0
+                              ? money(
+                                  data.dispute.refundAmountCents,
+                                  data.booking.currency
+                                )
+                              : "Requires reconciliation"}
+                          </p>
+                        </div>
+
+                        <div>
+                          <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
+                            Refund issued at
+                          </p>
+                          <p className="mt-1 text-sm text-slate-700">
+                            {data.dispute.refundIssuedAt
+                              ? new Date(
+                                  data.dispute.refundIssuedAt
+                                ).toLocaleString()
+                              : "Not recorded"}
+                          </p>
+                        </div>
+
+                        <div>
+                          <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
+                            Dispute processing fee
+                          </p>
+
+                          <p className="mt-1 text-sm font-semibold text-rose-700">
+                            {typeof data.dispute.driverDisputeFeeCents === "number"
+                              ? data.dispute.driverDisputeFeeCents > 0
+                                ? `-${money(
+                                    data.dispute.driverDisputeFeeCents,
+                                    data.booking.currency
+                                  )}`
+                                : "No fee recorded"
+                              : "Requires reconciliation"}
+                          </p>
+
+                          {typeof data.dispute.driverDisputeFeeCents === "number" &&
+                          data.dispute.driverDisputeFeeCents > 0 ? (
+                            <p className="mt-1 text-xs text-slate-500">
+                              Deducted from driver earnings through payout accounting.
+                            </p>
+                          ) : null}
+                        </div>
+                      </>
+                    ) : null}
                   </div>
                 </div>
               )}

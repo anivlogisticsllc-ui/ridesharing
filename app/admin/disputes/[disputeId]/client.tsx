@@ -89,6 +89,7 @@ type SendEmailResponse =
       ok: true;
       sentTo: string;
       subject: string;
+      dryRun: boolean;
     }
   | {
       ok: false;
@@ -229,6 +230,32 @@ export default function AdminDisputeDetailPageClient() {
     return `${data.ride.originCity} → ${data.ride.destinationCity}`;
   }, [data]);
 
+  const hasUnsavedChanges =
+    data?.ok === true &&
+    (
+      status !== data.dispute.status ||
+      adminNotes.trim() !==
+        (data.dispute.adminNotes || "").trim() ||
+      (
+        status === "RESOLVED_RIDER" &&
+        (
+          markRefundIssued !==
+            Boolean(data.dispute.refundIssued) ||
+          (
+            (
+              parseRefundCents(refundAmountInput) ??
+              data.booking.finalAmountCents ??
+              null
+            ) !==
+            (
+              data.dispute.refundAmountCents ??
+              data.booking.finalAmountCents ??
+              null
+            )
+          )
+        )
+      )
+    );
   function getRecipientName(kind: EmailRecipientKind) {
     if (!data || !data.ok) return null;
     if (kind === "RIDER") return data.ride.riderName;
@@ -257,8 +284,8 @@ export default function AdminDisputeDetailPageClient() {
       buildDefaultMessage({
         recipientName: getRecipientName(kind),
         routeLabel,
-        status,
-        adminNotes,
+        status: data.dispute.status,
+        adminNotes: data.dispute.adminNotes || "",
       })
     );
     setEmailError(null);
@@ -378,11 +405,11 @@ export default function AdminDisputeDetailPageClient() {
       buildDefaultMessage({
         recipientName: getRecipientName(emailRecipientKind),
         routeLabel,
-        status,
-        adminNotes,
+        status: data.dispute.status,
+        adminNotes: data.dispute.adminNotes || "",
       })
     );
-  }, [data, emailRecipientKind, routeLabel, status, adminNotes]);
+  }, [data, emailRecipientKind, routeLabel]);
 
   useEffect(() => {
     if (status !== "RESOLVED_RIDER") {
@@ -419,18 +446,31 @@ export default function AdminDisputeDetailPageClient() {
             status,
             adminNotes: adminNotes.trim(),
             refundAmountCents,
+            markRefundIssued:
+              status === "RESOLVED_RIDER" &&
+              markRefundIssued,
           }),
         }
       );
 
       const json = (await res.json().catch(() => null)) as UpdateResponse | null;
 
-      if (!res.ok || !json) {
-        throw new Error("Failed to update dispute.");
+      if (!json) {
+        throw new Error(
+          `Failed to update dispute (HTTP ${res.status}).`
+        );
       }
 
       if (json.ok === false) {
-        throw new Error(json.error || "Failed to update dispute.");
+        throw new Error(
+          json.error || "Failed to update dispute."
+        );
+      }
+
+      if (!res.ok) {
+        throw new Error(
+          `Failed to update dispute (HTTP ${res.status}).`
+        );
       }
 
       setSaveSuccess("Dispute updated successfully.");
@@ -452,8 +492,31 @@ export default function AdminDisputeDetailPageClient() {
         };
       });
 
-      setRefundAmountInput(centsToInput(json.dispute.refundAmountCents));
-      setMarkRefundIssued(Boolean(json.dispute.refundIssued));
+      setStatus(json.dispute.status);
+      setAdminNotes(json.dispute.adminNotes || "");
+
+      setRefundAmountInput(
+        centsToInput(json.dispute.refundAmountCents)
+      );
+
+      setMarkRefundIssued(
+        Boolean(json.dispute.refundIssued)
+      );
+
+      // Regenerate the email using the confirmed saved decision.
+      setEmailSubject(buildDefaultSubject(routeLabel));
+
+      setEmailBody(
+        buildDefaultMessage({
+          recipientName: getRecipientName(emailRecipientKind),
+          routeLabel,
+          status: json.dispute.status,
+          adminNotes: json.dispute.adminNotes || "",
+        })
+      );
+
+      setEmailSuccess(null);
+      setEmailError(null);
 
       router.refresh();
     } catch (err: unknown) {
@@ -472,7 +535,15 @@ export default function AdminDisputeDetailPageClient() {
   }
 
   async function handleSendEmail() {
-    if (!disputeId) return;
+    if (!disputeId || !data || !data.ok) return;
+
+    if (saving || hasUnsavedChanges) {
+      setEmailSuccess(null);
+      setEmailError(
+        "Save your dispute changes before sending an email."
+      );
+      return;
+    }
 
     try {
       setEmailSending(true);
@@ -504,7 +575,22 @@ export default function AdminDisputeDetailPageClient() {
         throw new Error(json.error || "Failed to send email.");
       }
 
-      setEmailSuccess(`Email sent to ${json.sentTo}.`);
+      if (json.dryRun === true) {
+        setEmailSuccess(null);
+        setEmailError(
+          `Email was not sent to ${json.sentTo}. ` +
+          "Delivery is disabled or SMTP is unavailable in this environment."
+        );
+      } else if (json.dryRun === false) {
+        setEmailSuccess(
+          `Email submitted to SMTP for ${json.sentTo}.`
+        );
+      } else {
+        setEmailSuccess(null);
+        setEmailError(
+          "Email delivery status could not be confirmed."
+        );
+      }
       router.refresh();
     } catch (err: unknown) {
       setEmailError(err instanceof Error ? err.message : "Failed to send email.");
@@ -788,11 +874,12 @@ export default function AdminDisputeDetailPageClient() {
                       />
                       <div>
                         <p className="text-sm font-medium text-slate-900">
-                          Mark refund as issued
+                          Issue refund through Stripe
                         </p>
                         <p className="mt-1 text-xs text-slate-500">
-                          This records the refund inside the dispute case and audit
-                          log. It does not send money through Stripe by itself.
+                          Saving this resolution with the checkbox selected
+                          requests an actual Stripe refund. Leave it unchecked
+                          if no refund should be issued.
                         </p>
                       </div>
                     </label>
@@ -846,7 +933,12 @@ export default function AdminDisputeDetailPageClient() {
 
             <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
               <h2 className="text-sm font-semibold text-slate-900">Send email</h2>
-
+              {hasUnsavedChanges && (
+                <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
+                  You have unsaved dispute changes. Save your
+                  decision before sending an email.
+                </div>
+              )}
               <div className="mt-4 space-y-4">
                 <div className="flex flex-wrap gap-2">
                   <button
@@ -924,7 +1016,11 @@ export default function AdminDisputeDetailPageClient() {
                   <button
                     type="button"
                     onClick={handleSendEmail}
-                    disabled={emailSending}
+                    disabled={
+                      emailSending ||
+                      saving ||
+                      hasUnsavedChanges
+                    }
                     className="rounded-full bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     {emailSending ? "Sending…" : "Send email"}

@@ -39,6 +39,8 @@ export type DriverBillingRow = {
   refundIssued: boolean;
   refundAmountCents: number;
   refundIssuedAt: string | null;
+  fallbackCardChargedAt: string | null;
+  recordedFallbackCardAmountCents: number | null;
 
   originalGrossAmountCents: number;
   originalServiceFeeCents: number;
@@ -249,9 +251,9 @@ function deriveSettlementType(args: {
 }): LedgerSettlementType {
   if (args.cashPreservedRefund) return "CASH_PRESERVED";
 
-  if (args.paymentType === "CASH" || args.originalPaymentType === "CASH") {
-    return "CASH_COLLECTED";
-  }
+if (args.paymentType === "CASH") {
+  return "CASH_COLLECTED";
+}
 
   if (args.refundIssued) return "REFUND_ADJUSTED";
   if (args.paymentType === "CARD") return "CARD_PAYOUT";
@@ -623,8 +625,11 @@ export async function buildDriverPayoutView(
       originalPaymentType: true,
       cashNotPaidAt: true,
       fallbackCardChargedAt: true,
+      stripePaymentIntentId: true,
+      stripePaymentIntentStatus: true,
       baseAmountCents: true,
       finalAmountCents: true,
+      currency: true,
       ride: {
         select: {
           id: true,
@@ -654,28 +659,44 @@ export async function buildDriverPayoutView(
     ? await prisma.ridePayment.findMany({
         where: {
           rideId: { in: rideIds },
-          status: {
-            in: [
+          OR: [
+            { status: { in: [
               RidePaymentStatus.AUTHORIZED,
               RidePaymentStatus.PENDING,
               RidePaymentStatus.SUCCEEDED,
-            ],
-          },
+            ] } },
+            { paymentType: PaymentType.CARD },
+          ],
         },
         orderBy: { createdAt: "desc" },
         select: {
+          id: true,
           rideId: true,
           riderId: true,
           status: true,
           paymentType: true,
+          provider: true,
+          currency: true,
+          amountCents: true,
           capturedAt: true,
           stripePaymentIntentId: true,
+          stripeChargeId: true,
           baseAmountCents: true,
           discountCents: true,
           finalAmountCents: true,
           tipAmountCents: true,
           tipPercent: true,
           tipStatus: true,
+          refunds: {
+            select: {
+              status: true,
+              provider: true,
+              providerRef: true,
+              currency: true,
+              amountCents: true,
+              processorFeeLostCents: true,
+            },
+          },
         },
       })
     : [];
@@ -683,6 +704,9 @@ export async function buildDriverPayoutView(
   const latestPaymentByRideId = new Map<string, any>();
 
   for (const payment of ridePayments) {
+    if (payment.status !== RidePaymentStatus.AUTHORIZED &&
+        payment.status !== RidePaymentStatus.PENDING &&
+        payment.status !== RidePaymentStatus.SUCCEEDED) continue;
     if (!latestPaymentByRideId.has(payment.rideId)) {
       latestPaymentByRideId.set(payment.rideId, payment);
     }
@@ -700,12 +724,40 @@ export async function buildDriverPayoutView(
         select: {
           id: true,
           rideId: true,
+          bookingId: true,
+          riderId: true,
           ridePaymentId: true,
           refundAmountCents: true,
           refundIssuedAt: true,
         },
       })
     : [];
+
+  const blockingFallbackDisputes = rideIds.length
+    ? await prisma.dispute.findMany({
+        where: {
+          driverId: userId,
+          rideId: { in: rideIds },
+          OR: [
+            {
+              status: {
+                not: DisputeStatus.RESOLVED_DRIVER,
+              },
+            },
+            {
+              refundIssued: true,
+            },
+          ],
+        },
+        select: {
+          rideId: true,
+        },
+      })
+    : [];
+
+  const blockedFallbackRideIds = new Set(
+    blockingFallbackDisputes.map((d) => d.rideId)
+  );
 
   const ridePaymentIds = disputes
     .map((d) => d.ridePaymentId)
@@ -742,6 +794,8 @@ export async function buildDriverPayoutView(
   const disputeByRideId = new Map<
     string,
     {
+      bookingId: string;
+      riderId: string;
       refundAmountCents: number;
       refundIssuedAt: Date | null;
       ridePaymentId: string | null;
@@ -757,6 +811,8 @@ export async function buildDriverPayoutView(
           : null;
 
       disputeByRideId.set(dispute.rideId, {
+        bookingId: dispute.bookingId,
+        riderId: dispute.riderId,
         refundAmountCents: asNonNegativeCents(dispute.refundAmountCents),
         refundIssuedAt: dispute.refundIssuedAt ?? null,
         ridePaymentId,
@@ -775,36 +831,124 @@ export async function buildDriverPayoutView(
     const ride = booking.ride;
     if (!ride?.departureTime) continue;
 
-    const latestPayment = latestPaymentByRideId.get(booking.rideId);
-    const rideEstimateCents = asNonNegativeCents(ride.totalPriceCents);
+    const isFallbackSettlement =
+      Boolean(booking.cashNotPaidAt) ||
+      Boolean(booking.fallbackCardChargedAt) ||
+      (
+        booking.originalPaymentType === PaymentType.CASH &&
+        booking.paymentType === PaymentType.CARD
+      );
 
-    const tipAmountCents = deriveTipAmountCents(latestPayment);
+    const fallbackPayments = isFallbackSettlement
+      ? ridePayments.filter(
+          (payment) =>
+            payment.rideId === booking.rideId &&
+            Boolean(booking.riderId) &&
+            payment.riderId === booking.riderId &&
+            payment.paymentType === PaymentType.CARD &&
+            Boolean(booking.stripePaymentIntentId) &&
+            payment.stripePaymentIntentId ===
+              booking.stripePaymentIntentId
+        )
+      : [];
 
-    const fareAmountCents = deriveFareAmountCents({
-      latestPayment,
-      booking,
-      rideEstimateCents,
-      tipAmountCents,
-    });
-
-    const bookingFinalAmountCents = fareAmountCents + tipAmountCents;
+    const fallbackPayment =
+      fallbackPayments.length === 1
+        ? fallbackPayments[0]
+        : undefined;
 
     const dispute = disputeByRideId.get(booking.rideId);
+    const recordedRefundAmountCents = asNonNegativeCents(dispute?.refundAmountCents);
 
-    const refundAmountCents = Math.min(
-      asNonNegativeCents(dispute?.refundAmountCents),
-      bookingFinalAmountCents
+    const hasCompetingFallbackCardPayment =
+      isFallbackSettlement && ridePayments.some((payment) =>
+        payment.rideId === booking.rideId &&
+        payment.paymentType === PaymentType.CARD &&
+        payment.id !== fallbackPayment?.id &&
+        (Boolean(payment.stripePaymentIntentId) ||
+          Boolean(payment.capturedAt) ||
+          payment.status === RidePaymentStatus.SUCCEEDED ||
+          payment.status === RidePaymentStatus.AUTHORIZED ||
+          payment.status === RidePaymentStatus.PENDING)
+      );
+
+    const hasRecordedFallbackCapture =
+      booking.originalPaymentType === PaymentType.CASH &&
+      booking.paymentType === PaymentType.CARD &&
+      Boolean(booking.cashNotPaidAt) &&
+      Boolean(booking.fallbackCardChargedAt) &&
+      booking.stripePaymentIntentStatus === "succeeded" &&
+      fallbackPayment?.provider === "STRIPE" &&
+      (fallbackPayment.status === RidePaymentStatus.SUCCEEDED ||
+        fallbackPayment.status === RidePaymentStatus.REFUNDED) &&
+      Boolean(fallbackPayment.capturedAt) &&
+      Boolean(fallbackPayment.stripeChargeId) &&
+      asNonNegativeCents(booking.finalAmountCents) > 0 &&
+      fallbackPayment.amountCents === booking.finalAmountCents &&
+      fallbackPayment.finalAmountCents === booking.finalAmountCents &&
+      fallbackPayment.currency.toUpperCase() === (booking.currency ?? "USD").toUpperCase() &&
+      !hasCompetingFallbackCardPayment;
+
+    const recordedFallbackCardAmountCents = hasRecordedFallbackCapture
+      ? asNonNegativeCents(fallbackPayment?.finalAmountCents)
+      : null;
+
+    const originalCashPayments = isFallbackSettlement
+      ? ridePayments.filter((payment) =>
+          payment.rideId === booking.rideId &&
+          payment.riderId === booking.riderId &&
+          payment.paymentType === PaymentType.CASH &&
+          payment.provider === "CASH" &&
+          payment.status === RidePaymentStatus.SUCCEEDED &&
+          asNonNegativeCents(payment.amountCents) > 0 &&
+          payment.finalAmountCents === payment.amountCents &&
+          payment.baseAmountCents === booking.baseAmountCents &&
+          payment.currency.toUpperCase() === (booking.currency ?? "USD").toUpperCase() &&
+          !payment.stripePaymentIntentId && !payment.stripeChargeId &&
+          payment.refunds.length === 0
+        )
+      : [];
+
+    const fallbackRefund = fallbackPayment?.refunds[0];
+    const cashPreservedRefund = Boolean(
+      isCashPreservedRefund({
+        originalPaymentType: booking.originalPaymentType,
+        paymentType: booking.paymentType,
+        cashNotPaidAt: booking.cashNotPaidAt,
+        fallbackCardChargedAt: booking.fallbackCardChargedAt,
+        refundAmountCents: recordedRefundAmountCents,
+      }) &&
+      recordedFallbackCardAmountCents !== null &&
+      recordedRefundAmountCents === recordedFallbackCardAmountCents &&
+      originalCashPayments.length === 1 &&
+      ridePayments.filter((payment) => payment.rideId === booking.rideId &&
+        payment.paymentType === PaymentType.CASH).length === 1 &&
+      dispute?.bookingId === booking.id &&
+      dispute?.riderId === booking.riderId &&
+      dispute?.ridePaymentId === fallbackPayment?.id &&
+      disputes.filter((d) => d.rideId === booking.rideId).length === 1 &&
+      blockingFallbackDisputes.filter((d) => d.rideId === booking.rideId).length === 1 &&
+      fallbackPayment?.refunds.length === 1 &&
+      fallbackRefund?.status === RefundStatus.SUCCEEDED &&
+      fallbackRefund.provider === "STRIPE" &&
+      Boolean(fallbackRefund.providerRef?.startsWith("re_")) &&
+      fallbackRefund.currency.toUpperCase() === (booking.currency ?? "USD").toUpperCase() &&
+      fallbackRefund.amountCents === recordedRefundAmountCents
     );
 
-    const refundIssued = refundAmountCents > 0;
-
-    const cashPreservedRefund = isCashPreservedRefund({
-      originalPaymentType: booking.originalPaymentType,
-      paymentType: booking.paymentType,
-      cashNotPaidAt: booking.cashNotPaidAt,
-      fallbackCardChargedAt: booking.fallbackCardChargedAt,
-      refundAmountCents,
+    const latestPayment = cashPreservedRefund
+      ? originalCashPayments[0]
+      : isFallbackSettlement
+        ? fallbackPayment ?? latestPaymentByRideId.get(booking.rideId)
+        : latestPaymentByRideId.get(booking.rideId);
+    const rideEstimateCents = asNonNegativeCents(ride.totalPriceCents);
+    const tipAmountCents = deriveTipAmountCents(latestPayment);
+    const fareAmountCents = deriveFareAmountCents({
+      latestPayment, booking, rideEstimateCents, tipAmountCents,
     });
+    const bookingFinalAmountCents = fareAmountCents + tipAmountCents;
+    const refundAmountCents = Math.min(recordedRefundAmountCents, bookingFinalAmountCents);
+    const refundIssued = recordedRefundAmountCents > 0;
 
     const originalSplit = computeDriverSplit({
       fareAmountCents,
@@ -819,7 +963,7 @@ export async function buildDriverPayoutView(
       displayGrossAmountCents = originalSplit.grossAmountCents;
       displayServiceFeeCents = originalSplit.serviceFeeCents;
       displayNetAmountCents = originalSplit.netAmountCents;
-    } else if (refundIssued) {
+    } else if (refundIssued && !isFallbackSettlement) {
       const adjustedSplit = computeRefundAdjustedSplit({
         bookingFinalAmountCents,
         refundAmountCents,
@@ -839,12 +983,11 @@ export async function buildDriverPayoutView(
       paymentType: booking.originalPaymentType,
     });
 
-    const settlementType = deriveSettlementType({
-      paymentType,
-      originalPaymentType,
-      cashPreservedRefund,
-      refundIssued,
-    });
+    const settlementType: LedgerSettlementType =
+      isFallbackSettlement && !cashPreservedRefund &&
+      (paymentType !== "CARD" || refundIssued)
+        ? "UNKNOWN"
+        : deriveSettlementType({ paymentType, originalPaymentType, cashPreservedRefund, refundIssued });
 
     const hasConfirmedCardCapture =
       latestPayment?.riderId === booking.riderId &&
@@ -853,23 +996,48 @@ export async function buildDriverPayoutView(
       Boolean(latestPayment?.capturedAt) &&
       Boolean(latestPayment?.stripePaymentIntentId);
 
+    const hasVerifiedFallbackCapture =
+      hasRecordedFallbackCapture &&
+      fallbackPayment?.status === RidePaymentStatus.SUCCEEDED;
+
+    let fallbackReviewReason: string | null = null;
+
+    if (isFallbackSettlement && !cashPreservedRefund) {
+      if (refundIssued) {
+        fallbackReviewReason = "Fallback refund or cash settlement requires reconciliation";
+      } else if (!hasVerifiedFallbackCapture) {
+        fallbackReviewReason =
+          "Fallback card payment requires reconciliation";
+      } else if (blockedFallbackRideIds.has(booking.rideId)) {
+        fallbackReviewReason =
+          "Fallback dispute requires resolution or reconciliation";
+      } else if ((fallbackPayment?.refunds.length ?? 0) > 0) {
+        fallbackReviewReason =
+          "Fallback refund requires reconciliation";
+      }
+    }
+
     const payoutEligible =
       settlementType === "CARD_PAYOUT" &&
       hasConfirmedCardCapture &&
+      !fallbackReviewReason &&
       asNonNegativeCents(displayNetAmountCents) > 0;
 
     const exclusionReason =
-      settlementType === "CARD_PAYOUT" &&
-      !hasConfirmedCardCapture
-        ? "Card payment capture not confirmed"
-        : deriveExclusionReason({
-            payoutEligible,
-            settlementType,
-          });
+      fallbackReviewReason ??
+      (
+        settlementType === "CARD_PAYOUT" &&
+        !hasConfirmedCardCapture
+          ? "Card payment capture not confirmed"
+          : deriveExclusionReason({
+              payoutEligible,
+              settlementType,
+            })
+      );
 
     const driverDisputeFeeCents =
       settlementType === "CASH_PRESERVED" && refundIssued
-        ? asNonNegativeCents(dispute?.processorFeeLostCents)
+        ? asNonNegativeCents(fallbackRefund?.processorFeeLostCents)
         : 0;
 
     const netAfterDisputeFeeCents = Math.max(
@@ -902,8 +1070,13 @@ export async function buildDriverPayoutView(
       netAfterDisputeFeeCents,
 
       refundIssued,
-      refundAmountCents,
+      refundAmountCents: recordedRefundAmountCents,
       refundIssuedAt: toIso(dispute?.refundIssuedAt),
+      fallbackCardChargedAt: toIso(
+        booking.fallbackCardChargedAt
+      ),
+
+      recordedFallbackCardAmountCents,
 
       paymentType,
       originalPaymentType,
@@ -1093,6 +1266,22 @@ export async function buildDriverPayoutView(
     });
   }
 
+    // Always include the current Pacific Time payout week,
+    // even when the driver has no completed rides this week.
+    const currentWeekMeta = getPacificWeekMeta(new Date());
+
+    if (!weeklyMap.has(currentWeekMeta.weekKey)) {
+      weeklyMap.set(
+        currentWeekMeta.weekKey,
+        emptyWeekTotals({
+          key: currentWeekMeta.weekKey,
+          weekStart: currentWeekMeta.weekStart.toISOString(),
+          weekEnd: currentWeekMeta.weekEnd.toISOString(),
+          label: currentWeekMeta.label,
+        })
+      );
+    }
+
   const weeklyPayouts = Array.from(weeklyMap.values())
     .map((week) => {
       week.cashRideServiceFeeOffsetCents =
@@ -1133,8 +1322,7 @@ export async function buildDriverPayoutView(
         !week.payoutId
     ) ?? null;
 
-  const defaultWeekKey =
-    lastPaidWeek?.key ?? currentPendingWeek?.key ?? weeklyPayouts[0]?.key ?? null;
+  const defaultWeekKey = currentWeekMeta.weekKey;
 
   const membershipCharges = await prisma.membershipCharge.findMany({
     where: { userId },

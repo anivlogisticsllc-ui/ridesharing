@@ -180,7 +180,7 @@ export async function POST(req: NextRequest, context: RouteContext) {
       text: messageBody,
       html,
     });
-
+    const wasDryRun = sendResult.dryRun === true;
     await prisma.adminAuditLog.create({
       data: {
         adminUserId: adminId,
@@ -188,7 +188,9 @@ export async function POST(req: NextRequest, context: RouteContext) {
         actionType: AdminActionType.DISPUTE_MARKED_UNDER_REVIEW,
         targetType: AdminTargetType.DISPUTE,
         targetId: dispute.id,
-        notes: `Email sent to ${to}\nSubject: ${subject}`,
+        notes: wasDryRun
+          ? `Email NOT sent (dry run) to ${to}\nSubject: ${subject}`
+          : `Email submitted to SMTP for ${to}\nSubject: ${subject}`,
         metadata: {
           disputeId: dispute.id,
           bookingId: dispute.bookingId,
@@ -196,8 +198,10 @@ export async function POST(req: NextRequest, context: RouteContext) {
           emailTo: to,
           emailSubject: subject,
           emailBody: messageBody,
-          eventType: "DISPUTE_EMAIL_SENT",
-          dryRun: sendResult.dryRun ?? false,
+          eventType: wasDryRun
+            ? "DISPUTE_EMAIL_DRY_RUN"
+            : "DISPUTE_EMAIL_SENT",
+          dryRun: wasDryRun,
         },
       },
     });

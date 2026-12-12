@@ -41,6 +41,11 @@ type DriverTransaction = {
   refundIssued: boolean;
   refundAmountCents: number;
   refundIssuedAt: string | null;
+  fallbackCardChargedAt: string | null;
+  recordedFallbackCardAmountCents: number | null;
+
+  driverDisputeFeeCents: number;
+  netAfterDisputeFeeCents: number;
 
   originalGrossAmountCents: number;
   originalServiceFeeCents: number;
@@ -248,28 +253,39 @@ function startOfYear() {
 }
 
 function matchesDateRange(date: Date, range: DateRangeFilter) {
+  const row = new Date(date);
+  row.setHours(0, 0, 0, 0);
+
   const now = new Date();
+
+  const startToday = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate()
+  );
 
   if (range === "ALL") return true;
 
   if (range === "LAST_7") {
-    const cutoff = new Date();
-    cutoff.setDate(now.getDate() - 7);
-    return date >= cutoff;
+    const cutoff = new Date(startToday);
+    cutoff.setDate(cutoff.getDate() - 6);
+
+    return row >= cutoff;
   }
 
   if (range === "LAST_30") {
-    const cutoff = new Date();
-    cutoff.setDate(now.getDate() - 30);
-    return date >= cutoff;
+    const cutoff = new Date(startToday);
+    cutoff.setDate(cutoff.getDate() - 29);
+
+    return row >= cutoff;
   }
 
   if (range === "THIS_MONTH") {
-    return date >= startOfMonth();
+    return row >= startOfMonth();
   }
 
   if (range === "THIS_YEAR") {
-    return date >= startOfYear();
+    return row >= startOfYear();
   }
 
   return true;
@@ -371,12 +387,35 @@ export default function DriverPaymentsPage() {
   }, [data, dateRange, settlementFilter, payoutFilter, search]);
 
   const summary = useMemo(() => {
-    const grossAmountCents = transactions.reduce((sum, t) => sum + t.grossAmountCents, 0);
-    const serviceFeeCents = transactions.reduce((sum, t) => sum + t.serviceFeeCents, 0);
-    const netAmountCents = transactions.reduce((sum, t) => sum + t.netAmountCents, 0);
+    const grossAmountCents = transactions.reduce(
+      (sum, t) => sum + t.grossAmountCents,
+      0
+    );
+
+    const serviceFeeCents = transactions.reduce(
+      (sum, t) => sum + t.serviceFeeCents,
+      0
+    );
+
+    const netAmountCents = transactions.reduce(
+      (sum, t) => sum + t.netAmountCents,
+      0
+    );
+
+    const driverDisputeFeeCents = transactions.reduce(
+      (sum, t) => sum + t.driverDisputeFeeCents,
+      0
+    );
+
+    const netAfterDisputeFeeCents = transactions.reduce(
+      (sum, t) => sum + t.netAfterDisputeFeeCents,
+      0
+    );
+
     const bankPayoutAmountCents = transactions
       .filter((t) => t.payoutEligible)
       .reduce((sum, t) => sum + t.netAmountCents, 0);
+
     const excludedFromBankPayoutCents = transactions
       .filter((t) => !t.payoutEligible)
       .reduce((sum, t) => sum + t.netAmountCents, 0);
@@ -386,6 +425,8 @@ export default function DriverPaymentsPage() {
       grossAmountCents,
       serviceFeeCents,
       netAmountCents,
+      driverDisputeFeeCents,
+      netAfterDisputeFeeCents,
       bankPayoutAmountCents,
       excludedFromBankPayoutCents,
     };
@@ -539,13 +580,33 @@ export default function DriverPaymentsPage() {
           </div>
 
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-            <div className="text-xs font-medium uppercase tracking-wide text-slate-500">Driver net</div>
-            <div className="mt-2 text-2xl font-semibold text-slate-900">{money(summary.netAmountCents)}</div>
+            <div className="text-xs font-medium uppercase tracking-wide text-slate-500">
+              Driver net
+            </div>
+
+            <div className="mt-2 text-2xl font-semibold text-slate-900">
+              {money(summary.netAfterDisputeFeeCents)}
+            </div>
+
+            <p className="mt-1 text-[11px] text-slate-500">
+              Before dispute fees: {money(summary.netAmountCents)}
+            </p>
+
+            {summary.driverDisputeFeeCents > 0 ? (
+              <p className="mt-1 text-[11px] text-rose-700">
+                Dispute fees: -{money(summary.driverDisputeFeeCents)}
+              </p>
+            ) : null}
           </div>
 
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-            <div className="text-xs font-medium uppercase tracking-wide text-slate-500">Bank payout portion</div>
+            <div className="text-xs font-medium uppercase tracking-wide text-slate-500">
+              Eligible card net
+            </div>
             <div className="mt-2 text-2xl font-semibold text-slate-900">{money(summary.bankPayoutAmountCents)}</div>
+            <p className="mt-1 text-[11px] text-slate-500">
+              Before cash fee offsets and dispute fees
+            </p>
             <p className="mt-1 text-[11px] text-slate-500">
               Excluded: {money(summary.excludedFromBankPayoutCents)}
             </p>
@@ -574,7 +635,9 @@ export default function DriverPaymentsPage() {
                       <th className="px-4 py-2 text-left">Reason</th>
                       <th className="px-4 py-2 text-right">Gross</th>
                       <th className="px-4 py-2 text-right">Fee</th>
-                      <th className="px-4 py-2 text-right">Net</th>
+                      <th className="px-4 py-2 text-right">
+                        Net before dispute fees
+                      </th>
                     </tr>
                   </thead>
                   <tbody>
@@ -587,7 +650,31 @@ export default function DriverPaymentsPage() {
                         </td>
                         <td className="px-4 py-2 text-slate-700">{routeLabel(t)}</td>
                         <td className="px-4 py-2">{statusPill(t.status)}</td>
-                        <td className="px-4 py-2">{settlementPill(t.settlementType)}</td>
+                        <td className="px-4 py-2">
+                          {settlementPill(t.settlementType)}
+
+                          {t.fallbackCardChargedAt ? (
+                            <div className="mt-1 text-xs text-slate-600">
+                              Recorded fallback charge:{" "}
+                              {t.recordedFallbackCardAmountCents != null
+                                ? money(t.recordedFallbackCardAmountCents)
+                                : "Requires review"}
+                            </div>
+                          ) : null}
+
+                          {t.refundIssued && t.refundAmountCents > 0 ? (
+                            <div className="mt-1 text-xs text-rose-700">
+                              Card refund: {money(t.refundAmountCents)}
+                            </div>
+                          ) : null}
+
+                          {t.refundIssuedAt ? (
+                            <div className="mt-1 text-[11px] text-slate-500">
+                              Refunded:{" "}
+                              {safeDate(t.refundIssuedAt)?.toLocaleString() || "—"}
+                            </div>
+                          ) : null}
+                        </td>
                         <td className="px-4 py-2">{payoutEligiblePill(t.payoutEligible)}</td>
                         <td className="px-4 py-2 text-slate-600">
                           {t.exclusionReason || "—"}
@@ -600,6 +687,18 @@ export default function DriverPaymentsPage() {
                         </td>
                         <td className="px-4 py-2 text-right font-medium text-slate-900">
                           {money(t.netAmountCents)}
+
+                          {t.driverDisputeFeeCents > 0 ? (
+                            <div className="mt-1 space-y-1 text-xs font-normal">
+                              <div className="text-rose-700">
+                                Dispute fee: -{money(t.driverDisputeFeeCents)}
+                              </div>
+
+                              <div className="font-medium text-slate-900">
+                                After fee: {money(t.netAfterDisputeFeeCents)}
+                              </div>
+                            </div>
+                          ) : null}
                         </td>
                       </tr>
                     ))}

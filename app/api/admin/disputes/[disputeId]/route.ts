@@ -9,6 +9,7 @@ import {
   DisputeDecision,
   DisputeStatus,
   NotificationType,
+  Prisma,
   RefundStatus,
   RidePaymentStatus,
   UserRole,
@@ -35,6 +36,35 @@ type PatchBody = {
   refundAmountCents?: number | string | null;
   markRefundIssued?: boolean | null;
 };
+
+class DisputeConflictError extends Error {}
+
+// The conditional update locks the existing dispute row for this transaction.
+// Both refund claims and final saves use it, so one cannot bypass the other.
+async function lockDisputeForUpdate(
+  tx: Prisma.TransactionClient,
+  existing: {
+    id: string;
+    status: DisputeStatus;
+    refundIssued: boolean;
+    refundAmountCents: number | null;
+    resolvedAt: Date | null;
+  }
+) {
+  const claimed = await tx.dispute.updateMany({
+    where: {
+      id: existing.id,
+      status: existing.status,
+      refundIssued: existing.refundIssued,
+      refundAmountCents: existing.refundAmountCents,
+      resolvedAt: existing.resolvedAt,
+    },
+    data: { status: existing.status },
+  });
+  if (claimed.count !== 1) {
+    throw new DisputeConflictError("Dispute changed. Refresh and try again.");
+  }
+}
 
 type StripeRefundResult = {
   id: string;
@@ -218,10 +248,10 @@ async function findRefundableRidePayment(args: {
       },
     });
 
-    if (direct) return direct;
+    return direct;
   }
 
-  return prisma.ridePayment.findFirst({
+  const candidates = await prisma.ridePayment.findMany({
     where: {
       rideId: args.rideId,
       riderId: args.riderId,
@@ -232,12 +262,14 @@ async function findRefundableRidePayment(args: {
       },
     },
     orderBy: { createdAt: "desc" },
+    take: 2,
     include: {
       refunds: {
         orderBy: { createdAt: "desc" },
       },
     },
   });
+  return candidates.length === 1 ? candidates[0] : null;
 }
 
 export async function GET(_req: NextRequest, context: RouteContext) {
@@ -472,6 +504,7 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
           select: {
             finalAmountCents: true,
             currency: true,
+            stripePaymentIntentId: true,
           },
         },
       },
@@ -500,11 +533,30 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
     const bookingFinalAmount =
       asNonNegativeCents(existing.booking?.finalAmountCents) ?? null;
 
-    const wantsRefund =
-      nextStatus === DisputeStatus.RESOLVED_RIDER &&
-      (typeof body.markRefundIssued === "boolean"
-        ? body.markRefundIssued
-        : true);
+      if (
+        nextStatus === DisputeStatus.RESOLVED_RIDER &&
+        typeof body.markRefundIssued !== "boolean"
+      ) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error:
+              "An explicit refund instruction is required.",
+          },
+          { status: 400 }
+        );
+      }
+
+      const wantsRefund =
+        nextStatus === DisputeStatus.RESOLVED_RIDER &&
+        body.markRefundIssued === true;
+
+    if (existing.refundIssued && nextStatus !== existing.status) {
+      return NextResponse.json(
+        { ok: false, error: "A dispute with an issued refund cannot change status without reconciliation." },
+        { status: 409 }
+      );
+    }
 
     let nextRefundIssued = existing.refundIssued;
     let nextRefundAmountCents = existing.refundAmountCents;
@@ -573,6 +625,47 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
         );
       }
 
+      if (
+        refundablePayment.rideId !== existing.rideId ||
+        refundablePayment.riderId !== existing.riderId ||
+        refundablePayment.paymentType !== "CARD" ||
+        refundablePayment.provider !== "STRIPE" ||
+        !refundablePayment.capturedAt ||
+        !existing.booking?.stripePaymentIntentId ||
+        refundablePayment.stripePaymentIntentId !== existing.booking.stripePaymentIntentId ||
+        (
+          refundablePayment.status !== RidePaymentStatus.SUCCEEDED &&
+          refundablePayment.status !== RidePaymentStatus.REFUNDED
+        )
+      ) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error:
+              "Refund payment identity or status could not be verified.",
+          },
+          { status: 409 }
+        );
+      }
+
+      const unresolvedRefund = refundablePayment.refunds.find(
+        (r) =>
+          r.status === RefundStatus.PENDING ||
+          r.status === RefundStatus.FAILED
+      );
+
+      if (unresolvedRefund) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error:
+              "A previous refund attempt requires reconciliation. " +
+              "Another refund cannot be requested automatically.",
+          },
+          { status: 409 }
+        );
+      }
+
       const existingSucceededRefundSameAmount = refundablePayment.refunds.find(
         (r) => {
           const cents = asNonNegativeCents(r.amountCents) ?? 0;
@@ -591,6 +684,55 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
               error: "Refund row is missing Stripe provider reference.",
             },
             { status: 500 }
+          );
+        }
+
+        const confirmedRefund = await stripe.refunds.retrieve(
+          existingSucceededRefundSameAmount.providerRef
+        );
+
+        const confirmedPaymentIntentId =
+          typeof confirmedRefund.payment_intent === "string"
+            ? confirmedRefund.payment_intent
+            : confirmedRefund.payment_intent?.id ?? null;
+
+        const confirmedChargeId =
+          typeof confirmedRefund.charge === "string"
+            ? confirmedRefund.charge
+            : confirmedRefund.charge?.id ?? null;
+
+        const refundTargetMatches =
+          Boolean(
+            refundablePayment.stripePaymentIntentId ||
+            refundablePayment.stripeChargeId
+          ) &&
+          (
+            !refundablePayment.stripePaymentIntentId ||
+            confirmedPaymentIntentId ===
+              refundablePayment.stripePaymentIntentId
+          ) &&
+          (
+            !refundablePayment.stripeChargeId ||
+            confirmedChargeId === refundablePayment.stripeChargeId
+          );
+
+        if (
+          confirmedRefund.status !== "succeeded" ||
+          existingSucceededRefundSameAmount.provider !== "STRIPE" ||
+          confirmedRefund.metadata?.disputeId !== existing.id ||
+          confirmedRefund.metadata?.ridePaymentId !== refundablePayment.id ||
+          confirmedRefund.amount !== resolvedRefundAmount ||
+          confirmedRefund.currency.toLowerCase() !==
+            refundablePayment.currency.toLowerCase() ||
+          !refundTargetMatches
+        ) {
+          return NextResponse.json(
+            {
+              ok: false,
+              error:
+                "The existing refund could not be confirmed in Stripe.",
+            },
+            { status: 409 }
           );
         }
 
@@ -699,28 +841,31 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
 
         const pendingProviderRef = buildPendingProviderRef(idempotencyKey);
 
-        const existingPendingRefund = await prisma.refund.findFirst({
-          where: {
-            ridePaymentId: refundablePayment.id,
-            provider: "STRIPE",
-            providerRef: pendingProviderRef,
-          },
-          orderBy: { createdAt: "desc" },
-        });
-
-        if (!existingPendingRefund) {
-          await prisma.refund.create({
+        // Claim before calling Stripe. A concurrent save or refund attempt
+        // for this dispute must see the pending record or a changed status.
+        await prisma.$transaction(async (tx) => {
+          await lockDisputeForUpdate(tx, existing);
+          const priorRefund = await tx.refund.findFirst({
+            where: { ridePaymentId: refundablePayment.id },
+            select: { id: true },
+          });
+          if (priorRefund) {
+            throw new DisputeConflictError(
+              "A refund already exists. Reconciliation is required."
+            );
+          }
+          await tx.refund.create({
             data: {
               ridePaymentId: refundablePayment.id,
               amountCents: resolvedRefundAmount,
-              currency: (existing.booking?.currency ?? "USD").toUpperCase(),
+              currency: refundablePayment.currency.toUpperCase(),
               status: RefundStatus.PENDING,
               provider: "STRIPE",
               providerRef: pendingProviderRef,
               processorFeeLostCents: null,
             },
           });
-        }
+        });
 
         try {
           const stripeRefund = await stripe.refunds.create(
@@ -741,6 +886,62 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
             }
           );
 
+          const returnedIntentId = typeof stripeRefund.payment_intent === "string"
+            ? stripeRefund.payment_intent : stripeRefund.payment_intent?.id ?? null;
+          const returnedChargeId = typeof stripeRefund.charge === "string"
+            ? stripeRefund.charge : stripeRefund.charge?.id ?? null;
+
+          if (
+            returnedIntentId !== refundablePayment.stripePaymentIntentId ||
+            (refundablePayment.stripeChargeId &&
+              returnedChargeId !== refundablePayment.stripeChargeId) ||
+            stripeRefund.amount !== resolvedRefundAmount ||
+            stripeRefund.currency.toLowerCase() !==
+              refundablePayment.currency.toLowerCase()
+          ) {
+            return NextResponse.json(
+              {
+                ok: false,
+                error:
+                  "Stripe refund details do not match the requested refund. " +
+                  "Manual reconciliation is required.",
+              },
+              { status: 409 }
+            );
+          }
+
+          if (stripeRefund.status !== "succeeded") {
+            const recordedRefund = await prisma.refund.updateMany({
+              where: {
+                ridePaymentId: refundablePayment.id,
+                provider: "STRIPE",
+                providerRef: pendingProviderRef,
+                status: RefundStatus.PENDING,
+              },
+              data: {
+                providerRef: stripeRefund.id,
+                status: normalizeRefundStatus(stripeRefund.status),
+              },
+            });
+
+            if (recordedRefund.count !== 1) {
+              throw new Error(
+                "Stripe refund response requires manual reconciliation."
+              );
+            }
+
+            return NextResponse.json(
+              {
+                ok: false,
+                error:
+                  `Stripe refund status: ${stripeRefund.status ?? "unknown"}. ` +
+                  "Refund success has not been confirmed. " +
+                  "The dispute resolution has not been finalized.",
+              },
+              { status: 409 }
+            );
+          }
+
           const processorFeeLostCents =
             await resolveProcessorFeeLostCentsFromChargeRefund({
               refund: stripeRefund,
@@ -759,19 +960,25 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
           nextRefundAmountCents = resolvedRefundAmount;
           nextRefundIssuedAt = existing.refundIssuedAt ?? new Date();
         } catch (error) {
-          await prisma.refund.updateMany({
-            where: {
-              ridePaymentId: refundablePayment.id,
-              provider: "STRIPE",
-              providerRef: pendingProviderRef,
-              status: RefundStatus.PENDING,
-            },
-            data: {
-              status: RefundStatus.FAILED,
-            },
-          });
+          console.error(
+            "[admin dispute refund] Refund requires reconciliation:",
+            error
+          );
 
-          throw error;
+          // Preserve the pending refund record.
+          // Stripe may have processed the refund even if
+          // the request or subsequent accounting operation failed.
+
+          return NextResponse.json(
+            {
+              ok: false,
+              error:
+                "The Stripe refund outcome could not be safely confirmed. " +
+                "The dispute has not been finalized. " +
+                "Refund reconciliation is required before another attempt.",
+            },
+            { status: 502 }
+          );
         }
       }
     } else if (nextStatus !== DisputeStatus.RESOLVED_RIDER) {
@@ -780,6 +987,19 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
       nextRefundIssuedAt = existing.refundIssuedAt;
     }
 
+      if (
+        stripeRefundResult &&
+        stripeRefundResult.status !== "succeeded"
+      ) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error: "Stripe refund success has not been confirmed.",
+          },
+          { status: 409 }
+        );
+      }
+
     const refundWasJustRecorded =
       existing.refundIssued !== true && nextRefundIssued === true;
 
@@ -787,6 +1007,32 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
       existing.refundAmountCents !== nextRefundAmountCents;
 
     const updated = await prisma.$transaction(async (tx) => {
+      await lockDisputeForUpdate(tx, existing);
+
+      // Check even when the refund checkbox is unchecked. A successful
+      // refund not yet recorded on this dispute also needs reconciliation.
+      if (!stripeRefundResult) {
+        const blockingRefund = await tx.refund.findFirst({
+          where: {
+            ridePayment: {
+              rideId: existing.rideId,
+              riderId: existing.riderId,
+            },
+            status: {
+              in: existing.refundIssued
+                ? [RefundStatus.PENDING, RefundStatus.FAILED]
+                : [RefundStatus.PENDING, RefundStatus.FAILED, RefundStatus.SUCCEEDED],
+            },
+          },
+          select: { id: true },
+        });
+        if (blockingRefund) {
+          throw new DisputeConflictError(
+            "A previous refund requires reconciliation before the dispute can be saved."
+          );
+        }
+      }
+
       const dispute = await tx.dispute.update({
         where: {
           id: cleanDisputeId,
@@ -800,6 +1046,9 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
           refundIssued: nextRefundIssued,
           refundAmountCents: nextRefundAmountCents,
           refundIssuedAt: nextRefundIssuedAt,
+          ...(stripeRefundResult
+            ? { ridePaymentId: stripeRefundResult.ridePaymentId }
+            : {}),
         },
         select: {
           id: true,
@@ -1062,6 +1311,9 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
       },
     });
   } catch (error) {
+    if (error instanceof DisputeConflictError) {
+      return NextResponse.json({ ok: false, error: error.message }, { status: 409 });
+    }
     console.error("[PATCH /api/admin/disputes/[disputeId]] error:", error);
 
     return NextResponse.json(

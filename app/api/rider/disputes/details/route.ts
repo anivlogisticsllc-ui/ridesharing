@@ -69,6 +69,10 @@ export async function GET(req: NextRequest) {
         reason: true,
         riderStatement: true,
         createdAt: true,
+        resolvedAt: true,
+        refundIssued: true,
+        refundAmountCents: true,
+        refundIssuedAt: true,
       },
     });
 
@@ -109,6 +113,17 @@ export async function GET(req: NextRequest) {
             reason: dispute.reason,
             riderStatement: dispute.riderStatement,
             createdAt: dispute.createdAt.toISOString(),
+
+            resolvedAt:
+              dispute.resolvedAt?.toISOString() ?? null,
+
+            refundIssued: dispute.refundIssued,
+
+            refundAmountCents:
+              dispute.refundAmountCents ?? null,
+
+            refundIssuedAt:
+              dispute.refundIssuedAt?.toISOString() ?? null,
           }
         : null,
     });

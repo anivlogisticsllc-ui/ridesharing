@@ -32,8 +32,13 @@ type RiderPayment = {
 
   refundIssued?: boolean;
   refundAmountCents?: number;
+  fallbackCardChargedAt?: string | null;
+  recordedFallbackCardAmountCents?: number | null;
   refundIssuedAt?: string | null;
   originalAmountCents?: number;
+  netAmountCents?: number | null;
+  cashPreserved?: boolean;
+  accountingReviewReason?: string | null;
   ride?: {
     id: string;
     departureTime: string | null;
@@ -69,8 +74,18 @@ type DriverTransaction = {
   netAmountCents: number;
   paymentType: "CARD" | "CASH" | "UNKNOWN";
   payoutEligible: boolean;
+  settlementType?:
+    | "CARD_PAYOUT"
+    | "CASH_COLLECTED"
+    | "CASH_PRESERVED"
+    | "REFUND_ADJUSTED"
+    | "UNKNOWN";
+
+  exclusionReason?: string | null;
   refundIssued?: boolean;
   refundAmountCents?: number;
+  fallbackCardChargedAt?: string | null;
+  recordedFallbackCardAmountCents?: number | null;
   originalGrossAmountCents?: number;
   originalServiceFeeCents?: number;
   originalNetAmountCents?: number;
@@ -81,6 +96,7 @@ type DriverTransaction = {
     id: string;
     departureTime: string | null;
     originCity: string | null;
+    tripCompletedAt?: string | null;
     destinationCity: string | null;
     status: string | null;
   } | null;
@@ -217,14 +233,21 @@ function safeCents(v: unknown) {
 }
 
 function isRefundRow(p: RiderPayment) {
-  return String(p.status || "").toUpperCase() === "REFUNDED" || (p.amountCents || 0) < 0;
+  const status = String(
+    p.status || ""
+  ).toUpperCase();
+
+  return (
+    status === "REFUNDED" ||
+    status === "PARTIALLY_REFUNDED" ||
+    safeCents(p.refundAmountCents) > 0
+  );
 }
 
 function riderTotalCharged(p: RiderPayment) {
-  return safeCents(
-    p.totalChargedCents ??
-      p.amountCents
-  );
+  return typeof p.netAmountCents === "number"
+    ? safeCents(p.netAmountCents)
+    : 0;
 }
 
 function methodLabel(p: RiderPayment) {
@@ -245,50 +268,132 @@ function methodLabel(p: RiderPayment) {
   return [brand, last4, exp].filter(Boolean).join(" ");
 }
 
-function finalPaymentLabel(p: RiderPayment, group: RiderPaymentGroup) {
-  if (isRefundRow(p)) {
+function finalPaymentLabel(
+  p: RiderPayment,
+  _group: RiderPaymentGroup
+) {
+  if (p.accountingReviewReason) {
     return (
       <div>
-        <div className="font-medium text-slate-900">CASH preserved</div>
-        <div className="text-xs text-slate-500">Fallback card charge reversed after dispute.</div>
+        <div className="font-medium text-amber-700">
+          Reconciliation required
+        </div>
+        <div className="text-xs text-slate-500">
+          {p.accountingReviewReason}
+        </div>
       </div>
     );
   }
 
-  const hasRefundInGroup = group.rows.some((row) => isRefundRow(row));
-  if (hasRefundInGroup) {
+  if (p.cashPreserved) {
     return (
       <div>
-        <div className="font-medium text-slate-900">CASH</div>
-        <div className="text-xs text-slate-500">Original ride remained cash-paid after refund.</div>
+        <div className="font-medium text-slate-900">
+          CASH preserved
+        </div>
+        <div className="text-xs text-slate-500">
+          Fallback card charge refunded after dispute.
+        </div>
       </div>
+    );
+  }
+
+  if (p.status === "REFUNDED") {
+    return (
+      <span className="font-medium text-slate-900">
+        CARD refunded
+      </span>
+    );
+  }
+
+  if (p.status === "PARTIALLY_REFUNDED") {
+    return (
+      <span className="font-medium text-slate-900">
+        CARD partially refunded
+      </span>
+    );
+  }
+
+  if (
+    p.status === "PENDING" ||
+    p.status === "AUTHORIZED"
+  ) {
+    return (
+      <span className="text-slate-500">
+        Not yet settled
+      </span>
+    );
+  }
+
+  if (p.status === "FAILED") {
+    return (
+      <span className="text-rose-700">
+        Payment failed
+      </span>
     );
   }
 
   if (p.paymentType === "CASH") {
-    return <span className="font-medium text-slate-900">CASH</span>;
+    return (
+      <span className="font-medium text-slate-900">
+        CASH
+      </span>
+    );
   }
 
   if (p.paymentType === "CARD") {
-    return <span className="font-medium text-slate-900">CARD</span>;
+    return (
+      <span className="font-medium text-slate-900">
+        CARD
+      </span>
+    );
   }
 
-  return <span className="text-slate-500">—</span>;
+  return (
+    <span className="text-slate-500">
+      Unknown
+    </span>
+  );
 }
 
 function driverMethodLabel(t: DriverTransaction) {
-  const refunded = Boolean(t.refundIssued && safeCents(t.refundAmountCents) > 0);
+  if (
+    t.settlementType === "CASH_PRESERVED" ||
+    t.settlementType === "CASH_COLLECTED"
+  ) {
+    return "CASH";
+  }
 
-  if (refunded) return "CASH";
   if (t.paymentType === "CARD") return "CARD";
   if (t.paymentType === "CASH") return "CASH";
+
   return "UNKNOWN";
 }
 
 function payoutEligibilityLabel(t: DriverTransaction) {
-  const refunded = Boolean(t.refundIssued && safeCents(t.refundAmountCents) > 0);
-  if (refunded) return "Cash preserved";
-  return t.payoutEligible ? "Payout eligible" : "Driver paid directly";
+  if (t.settlementType === "CASH_PRESERVED") {
+    return "Cash preserved";
+  }
+
+  if (t.settlementType === "CASH_COLLECTED") {
+    return "Driver paid directly";
+  }
+
+  if (t.settlementType === "REFUND_ADJUSTED") {
+    return t.payoutEligible
+      ? "Refund adjusted / payout eligible"
+      : "Refund adjusted / excluded";
+  }
+
+  if (t.payoutEligible) {
+    return "Payout eligible";
+  }
+
+  if (t.paymentType === "CARD") {
+    return t.exclusionReason || "Card not payout eligible";
+  }
+
+  return t.exclusionReason || "Requires review";
 }
 
 function riderRouteLabel(p: RiderPayment) {
@@ -455,7 +560,12 @@ function matchesRiderStatus(status: string, filter: RiderStatusFilter) {
   if (filter === "succeeded") return s === "SUCCEEDED";
   if (filter === "completed") return s === "COMPLETED";
   if (filter === "failed") return s === "FAILED";
-  if (filter === "refunded") return s === "REFUNDED";
+  if (filter === "refunded") {
+  return (
+    s === "REFUNDED" ||
+    s === "PARTIALLY_REFUNDED"
+  );
+}
   if (filter === "pending") return s === "PENDING" || s === "AUTHORIZED";
   return true;
 }
@@ -557,16 +667,62 @@ function buildRiderPaymentGroups(payments: RiderPayment[]): RiderPaymentGroup[] 
 
 function RefundedDriverDetails({ t }: { t: DriverTransaction }) {
   const refundAmountCents = safeCents(t.refundAmountCents);
-  const originalGrossAmountCents = safeCents(t.originalGrossAmountCents ?? t.grossAmountCents);
+
+  if (t.settlementType !== "CASH_PRESERVED") {
+    return (
+      <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm text-slate-700">
+        <p className="font-semibold">Refund recorded</p>
+        <p className="mt-2">Refund amount: {money(refundAmountCents, "USD")}</p>
+        {t.refundIssuedAt ? (
+          <p>Recorded: {new Date(t.refundIssuedAt).toLocaleString()}</p>
+        ) : null}
+        <p className="mt-2">Settlement: {payoutEligibilityLabel(t)}</p>
+        <p>Recorded ride net before dispute fees: {money(t.netAmountCents, "USD")}</p>
+        <p className="mt-2 text-xs text-slate-600">
+          Cash preservation has not been confirmed for this refund.
+          Refer to the settlement and bank payout eligibility above.
+        </p>
+      </div>
+    );
+  }
+
+  const originalGrossAmountCents = safeCents(
+    t.originalGrossAmountCents ?? t.grossAmountCents
+  );
+
   const originalServiceFeeCents = safeCents(
     t.originalServiceFeeCents ?? t.serviceFeeCents
   );
-  const originalNetAmountCents = safeCents(t.originalNetAmountCents ?? t.netAmountCents);
-  const driverDisputeFeeCents = safeCents(t.driverDisputeFeeCents);
-  const netAfterDisputeFeeCents = safeCents(
-    t.netAfterDisputeFeeCents ?? Math.max(0, originalNetAmountCents - driverDisputeFeeCents)
+
+  const originalNetAmountCents = safeCents(
+    t.originalNetAmountCents ?? t.netAmountCents
   );
-  const netCardResultCents = Math.max(0, originalGrossAmountCents - refundAmountCents);
+
+  const driverDisputeFeeCents = safeCents(
+    t.driverDisputeFeeCents
+  );
+
+  const netAfterDisputeFeeCents = safeCents(
+    t.netAfterDisputeFeeCents ??
+      Math.max(
+        0,
+        originalNetAmountCents - driverDisputeFeeCents
+      )
+  );
+
+  const recordedFallbackChargeCents =
+    typeof t.recordedFallbackCardAmountCents === "number" &&
+    Number.isFinite(t.recordedFallbackCardAmountCents) &&
+    t.recordedFallbackCardAmountCents > 0
+      ? safeCents(t.recordedFallbackCardAmountCents)
+      : null;
+
+  const netCardResultCents =
+    recordedFallbackChargeCents !== null &&
+    refundAmountCents >= 0 &&
+    refundAmountCents <= recordedFallbackChargeCents
+      ? recordedFallbackChargeCents - refundAmountCents
+      : null;
 
   return (
     <div className="mt-3 rounded-xl border border-emerald-200 bg-emerald-50 p-3">
@@ -586,17 +742,29 @@ function RefundedDriverDetails({ t }: { t: DriverTransaction }) {
           </p>
 
           <div className="mt-2 space-y-1 text-sm text-slate-700">
-            <div className="flex items-center justify-between">
-              <span>Original fallback charge</span>
-              <span className="font-medium">{money(originalGrossAmountCents, "USD")}</span>
+          <div className="flex items-center justify-between">
+            <span>Recorded fallback charge</span>
+
+            <span className="font-medium">
+              {recordedFallbackChargeCents !== null
+                ? money(recordedFallbackChargeCents, "USD")
+                : "Not available"}
+            </span>
             </div>
             <div className="flex items-center justify-between">
               <span>Refund after dispute</span>
               <span className="font-medium">-{money(refundAmountCents, "USD")}</span>
             </div>
             <div className="flex items-center justify-between border-t border-emerald-200 pt-2">
-              <span className="font-semibold">Net card result</span>
-              <span className="font-semibold">{money(netCardResultCents, "USD")}</span>
+              <span className="font-semibold">
+                Net card charge after refund
+              </span>
+
+              <span className="font-semibold">
+                {netCardResultCents !== null
+                  ? money(netCardResultCents, "USD")
+                  : "Requires review"}
+              </span>
             </div>
           </div>
         </div>
@@ -767,13 +935,26 @@ export default function AccountBillingPage() {
 
   const riderSummary = useMemo(() => {
     const totalAmountCents = visibleRiderPayments.reduce(
-      (sum, p) => sum + (p.amountCents || 0),
+      (sum, p) => sum + riderTotalCharged(p),
       0
     );
 
+    const uniqueRideIds = new Set(
+      visibleRiderPayments.map(
+        (p) => p.ride?.id || `ungrouped_${p.id}`
+      )
+    );
+
+    const reviewCount = visibleRiderPayments.filter(
+      (p) =>
+        Boolean(p.accountingReviewReason) ||
+        p.netAmountCents == null
+    ).length;
+
     return {
-      count: visibleRiderPayments.length,
+      count: uniqueRideIds.size,
       totalAmountCents,
+      reviewCount,
     };
   }, [visibleRiderPayments]);
 
@@ -797,7 +978,11 @@ export default function AccountBillingPage() {
     if (!driverUi) return [];
 
     return driverUi.transactions.filter((t) => {
-      const rowDate = new Date(t.createdAt);
+      const rowDate = new Date(
+        t.ride?.tripCompletedAt ||
+        t.ride?.departureTime ||
+        t.createdAt
+      );
       if (Number.isNaN(rowDate.getTime())) return false;
 
       if (!matchesRange(rowDate, driverRange, driverFrom, driverTo)) return false;
@@ -954,9 +1139,13 @@ export default function AccountBillingPage() {
                     <p className="mt-2 text-xl font-semibold text-slate-900">
                       {money(riderSummary.totalAmountCents, "USD")}
                     </p>
-                    <p className="mt-1 text-[11px] text-slate-500">
-                      Net total after refunds and reversals
-                    </p>
+                    {riderSummary.reviewCount > 0 ? (
+                      <p className="mt-2 text-xs text-amber-700">
+                        {riderSummary.reviewCount} payment record(s)
+                        require reconciliation. The displayed total
+                        may be incomplete.
+                      </p>
+                    ) : null}
                   </div>
 
                   <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
@@ -1150,7 +1339,33 @@ export default function AccountBillingPage() {
                                     {finalPaymentLabel(p, group)}
                                   </td>
                                   <td className="px-4 py-2 text-right font-medium text-slate-900">
-                                    {money(riderTotalCharged(p), p.currency)}
+                                    {p.netAmountCents == null ? (
+                                      <span className="text-xs text-amber-700">
+                                        Requires review
+                                      </span>
+                                    ) : (
+                                      money(riderTotalCharged(p), p.currency)
+                                    )}
+
+                                    {safeCents(p.refundAmountCents) > 0 ? (
+                                      <div className="mt-1 space-y-1 text-xs font-normal">
+                                        <div className="text-slate-500">
+                                          Charged:{" "}
+                                          {money(
+                                            safeCents(p.originalAmountCents),
+                                            p.currency
+                                          )}
+                                        </div>
+
+                                        <div className="text-emerald-700">
+                                          Refunded:{" "}
+                                          {money(
+                                            -safeCents(p.refundAmountCents),
+                                            p.currency
+                                          )}
+                                        </div>
+                                      </div>
+                                    ) : null}
                                   </td>
                                 </tr>
                               ))}
@@ -1410,7 +1625,11 @@ export default function AccountBillingPage() {
                                 <React.Fragment key={t.id}>
                                   <tr className="border-t border-slate-100">
                                     <td className="px-4 py-2 text-slate-700">
-                                      {new Date(t.createdAt).toLocaleDateString()}
+                                      {t.ride?.tripCompletedAt
+                                        ? new Date(t.ride.tripCompletedAt).toLocaleString()
+                                        : `${new Date(
+                                            t.ride?.departureTime || t.createdAt
+                                          ).toLocaleDateString()} (legacy date)`}
                                     </td>
                                     <td className="px-4 py-2 text-slate-700">
                                       {driverRouteLabel(t)}
@@ -1432,6 +1651,22 @@ export default function AccountBillingPage() {
                                     </td>
                                     <td className="px-4 py-2 text-right font-medium text-slate-900">
                                       {money(t.netAmountCents, "USD")}
+
+                                      {safeCents(t.driverDisputeFeeCents) > 0 ? (
+                                        <div className="mt-1 space-y-1 text-xs font-normal">
+                                          <div className="text-rose-700">
+                                            Dispute fee: -
+                                            {money(safeCents(t.driverDisputeFeeCents), "USD")}
+                                          </div>
+
+                                          <div className="font-medium text-slate-900">
+                                            After fee:{" "}
+                                            {typeof t.netAfterDisputeFeeCents === "number"
+                                              ? money(t.netAfterDisputeFeeCents, "USD")
+                                              : "Requires review"}
+                                          </div>
+                                        </div>
+                                      ) : null}
                                     </td>
                                     <td className="px-4 py-2 text-right">
                                       {hasRefundDetails ? (

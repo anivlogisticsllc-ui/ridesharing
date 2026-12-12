@@ -7,6 +7,7 @@ import { UserRole } from "@prisma/client";
 
 import { authOptions } from "@/pages/api/auth/[...nextauth]";
 import { prisma } from "@/lib/prisma";
+import { buildDriverPayoutView } from "@/lib/payouts/buildDriverPayoutView";
 
 type SessionUser = {
   id?: string | null;
@@ -90,8 +91,33 @@ export async function GET(req: NextRequest) {
         reason: true,
         riderStatement: true,
         createdAt: true,
+        resolvedAt: true,
+        refundIssued: true,
+        refundAmountCents: true,
+        refundIssuedAt: true,
       },
     });
+
+    let driverDisputeFeeCents: number | null = null;
+
+    if (dispute?.refundIssued) {
+      const billingView = await buildDriverPayoutView(driverId);
+
+      const matchingTransaction = billingView.transactions.find(
+        (t) =>
+          t.bookingId === booking.id &&
+          t.rideId === booking.ride.id &&
+          t.refundIssued &&
+          t.refundAmountCents === dispute.refundAmountCents &&
+          t.refundIssuedAt ===
+            (dispute.refundIssuedAt?.toISOString() ?? null)
+      );
+
+      if (matchingTransaction) {
+        driverDisputeFeeCents =
+          matchingTransaction.driverDisputeFeeCents;
+      }
+    }
 
     return NextResponse.json({
       ok: true,
@@ -131,6 +157,18 @@ export async function GET(req: NextRequest) {
             reason: dispute.reason,
             riderStatement: dispute.riderStatement,
             createdAt: dispute.createdAt.toISOString(),
+
+            resolvedAt:
+              dispute.resolvedAt?.toISOString() ?? null,
+
+            refundIssued: dispute.refundIssued,
+
+            refundAmountCents:
+              dispute.refundAmountCents ?? null,
+
+            refundIssuedAt:
+              dispute.refundIssuedAt?.toISOString() ?? null,
+              driverDisputeFeeCents,
           }
         : null,
     });

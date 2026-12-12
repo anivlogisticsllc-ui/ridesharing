@@ -38,6 +38,11 @@ type ChargeView =
         reason: string | null;
         riderStatement: string | null;
         createdAt: string;
+
+        resolvedAt: string | null;
+        refundIssued: boolean;
+        refundAmountCents: number | null;
+        refundIssuedAt: string | null;
       } | null;
     }
   | {
@@ -347,13 +352,102 @@ export default function RiderDisputeDetailPageClient() {
                     </div>
                   </div>
 
-                  <div>
-                    <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                      Status
-                    </p>
-                    <p className="mt-1 text-sm text-slate-700">
-                      {charge.dispute?.status || "Submitted"}
-                    </p>
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    <div>
+                      <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
+                        Status
+                      </p>
+
+                      <p className="mt-1 text-sm text-slate-700">
+                        {charge.dispute?.status === "RESOLVED_RIDER"
+                          ? "Resolved in your favor"
+                          : charge.dispute?.status === "RESOLVED_DRIVER"
+                            ? "Resolved in driver's favor"
+                            : charge.dispute?.status
+                              ? charge.dispute.status.replace(/_/g, " ")
+                              : "Submitted"}
+                      </p>
+                    </div>
+
+                    <div>
+                      <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
+                        Submitted at
+                      </p>
+
+                      <p className="mt-1 text-sm text-slate-700">
+                        {charge.dispute?.createdAt
+                          ? new Date(
+                              charge.dispute.createdAt
+                            ).toLocaleString()
+                          : "Not recorded"}
+                      </p>
+                    </div>
+
+                    {charge.dispute?.resolvedAt ? (
+                      <div>
+                        <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
+                          Resolved at
+                        </p>
+
+                        <p className="mt-1 text-sm text-slate-700">
+                          {new Date(
+                            charge.dispute.resolvedAt
+                          ).toLocaleString()}
+                        </p>
+                      </div>
+                    ) : null}
+
+                    <div>
+                      <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
+                        Refund status
+                      </p>
+
+                      <p
+                        className={`mt-1 text-sm font-medium ${
+                          charge.dispute?.refundIssued
+                            ? "text-emerald-700"
+                            : "text-slate-600"
+                        }`}
+                      >
+                        {charge.dispute?.refundIssued
+                          ? "Refund recorded"
+                          : "No refund recorded"}
+                      </p>
+                    </div>
+
+                    {charge.dispute?.refundIssued ? (
+                      <>
+                        <div>
+                          <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
+                            Refund amount
+                          </p>
+
+                          <p className="mt-1 text-sm font-semibold text-emerald-700">
+                            {typeof charge.dispute.refundAmountCents === "number" &&
+                            charge.dispute.refundAmountCents > 0
+                              ? money(
+                                  charge.dispute.refundAmountCents,
+                                  charge.booking.currency
+                                )
+                              : "Requires reconciliation"}
+                          </p>
+                        </div>
+
+                        <div>
+                          <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
+                            Refund issued at
+                          </p>
+
+                          <p className="mt-1 text-sm text-slate-700">
+                            {charge.dispute.refundIssuedAt
+                              ? new Date(
+                                  charge.dispute.refundIssuedAt
+                                ).toLocaleString()
+                              : "Not recorded"}
+                          </p>
+                        </div>
+                      </>
+                    ) : null}
                   </div>
                 </div>
               ) : (
