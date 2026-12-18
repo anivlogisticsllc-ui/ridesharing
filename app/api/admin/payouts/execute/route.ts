@@ -10,6 +10,8 @@ import { prisma } from "@/lib/prisma";
 import { stripe } from "@/lib/stripe";
 import { sendEmail } from "@/lib/email";
 import { buildDriverPayoutView } from "@/lib/payouts/buildDriverPayoutView";
+import { lockDriverPayoutPlan, cancellationPayoutEnabled } from "@/lib/payouts/cancellationPayoutPlan";
+import { verifyCancellationPayoutAllocation } from "@/lib/payments/collectCardCancellationFee";
 
 type SessionUser = {
   id?: string | null;
@@ -18,6 +20,8 @@ type SessionUser = {
 
 type ExecutePayoutBody = {
   payoutId?: string;
+  expectedAmountCents?: number;
+  confirmed?: boolean;
 };
 
 function asCleanString(v: unknown) {
@@ -327,8 +331,13 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const rejection = await prisma.$transaction(async tx => {
+    await lockDriverPayoutPlan(tx, payout.driverId);
+    const currentDriver = await tx.user.findUnique({ where: { id: payout.driverId }, select: { stripeConnectedAccountId: true, stripePayoutsEnabled: true, stripeAccountReady: true } });
+    if (!currentDriver || currentDriver.stripeConnectedAccountId !== driver.stripeConnectedAccountId || !currentDriver.stripePayoutsEnabled || !currentDriver.stripeAccountReady)
+      return NextResponse.json({ ok: false, error: "Driver payout destination or readiness changed." }, { status: 409 });
     // Block execution when duplicate payout records exist.
-    const duplicatePayout = await prisma.payout.findFirst({
+    const duplicatePayout = await tx.payout.findFirst({
       where: {
         driverId: payout.driverId,
         payoutWeekKey: payout.payoutWeekKey,
@@ -353,7 +362,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const billing = await buildDriverPayoutView(payout.driverId);
+    const billing = await buildDriverPayoutView(payout.driverId, tx);
 
     const selectedWeek =
       billing.weeklyPayouts.find(
@@ -369,6 +378,8 @@ export async function POST(req: NextRequest) {
         { status: 409 }
       );
     }
+
+    if (selectedWeek.payoutBlockedReason) return NextResponse.json({ ok: false, error: selectedWeek.payoutBlockedReason }, { status: 409 });
 
     const amountsMatch =
       selectedWeek.finalTransferAmountCents === payout.amountCents &&
@@ -411,7 +422,18 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const claim = await prisma.payout.updateMany({
+    const allocations = await tx.rideCancellationPayoutAllocation.findMany({ where: { payoutId: payout.id }, orderBy: { id: "asc" } });
+    if (allocations.reduce((sum, a) => sum + a.netAmountCents, 0) !== selectedWeek.cancellationCompensationCents ||
+        allocations.length !== selectedWeek.cancellationCompensationRideIds.length)
+      return NextResponse.json({ ok: false, error: "Cancellation payout allocation mismatch." }, { status: 409 });
+    if (allocations.length) {
+      if (!cancellationPayoutEnabled() || body.confirmed !== true || body.expectedAmountCents !== payout.amountCents)
+        return NextResponse.json({ ok: false, error: "Cancellation payout requires enabled sandbox integration and explicit amount confirmation." }, { status: 409 });
+      // Bound a single execution's network work; large batches need explicit review.
+      if (allocations.length > 20) return NextResponse.json({ ok: false, error: "Large cancellation allocation requires manual review." }, { status: 409 });
+      for (const a of allocations) await verifyCancellationPayoutAllocation(tx, a);
+    }
+    const claim = await tx.payout.updateMany({
       where: {
         id: payout.id,
         status: PayoutStatus.PENDING,
@@ -435,6 +457,9 @@ export async function POST(req: NextRequest) {
         { status: 409 }
       );
     }
+    return null;
+    }, { maxWait: 5000, timeout: 120000 });
+    if (rejection) return rejection;
     let confirmedTransferId: string | null = null;
     try {
       const transfer = await stripe.transfers.create(

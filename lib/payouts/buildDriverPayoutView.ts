@@ -2,6 +2,10 @@
 // FILE: lib/payouts/buildDriverPayoutView.ts
 
 import { prisma } from "@/lib/prisma";
+import type { Prisma } from "@prisma/client";
+import { cancellationPayoutEnabled, readCancellationPayoutPlan } from "./cancellationPayoutPlan";
+import { readDriverCancellationCompensation } from "./readDriverCancellationCompensation";
+import type { CancellationCompensationRow } from "./cancellationCompensation";
 import {
   BookingStatus,
   DisputeStatus,
@@ -35,6 +39,10 @@ export type DriverBillingRow = {
   settlementType: LedgerSettlementType;
   payoutEligible: boolean;
   exclusionReason: string | null;
+  cardPaymentAttention:
+  | "PENDING"
+  | "REVIEW_REQUIRED"
+  | null;
 
   refundIssued: boolean;
   refundAmountCents: number;
@@ -106,6 +114,9 @@ export type DriverPayoutWeek = {
 
   cashRideServiceFeeOffsetCents: number;
   finalTransferAmountCents: number;
+  cancellationCompensationCents: number;
+  cancellationCompensationRideIds: string[];
+  payoutBlockedReason: string | null;
 
   rides: DriverBillingRow[];
 };
@@ -155,6 +166,7 @@ export type DriverBillingView = {
     netAfterDisputeFeeCents: number;
   };
   transactions: DriverBillingRow[];
+  cancellationCompensation: CancellationCompensationRow[];
   weeklyPayouts: DriverPayoutWeek[];
   payoutView: {
     defaultWeekKey: string | null;
@@ -557,15 +569,19 @@ function emptyWeekTotals(args: {
 
     cashRideServiceFeeOffsetCents: 0,
     finalTransferAmountCents: 0,
+    cancellationCompensationCents: 0,
+    cancellationCompensationRideIds: [],
+    payoutBlockedReason: null,
 
     rides: [],
   };
 }
 
 export async function buildDriverPayoutView(
-  userId: string
+  userId: string,
+  db: Prisma.TransactionClient = prisma
 ): Promise<DriverBillingView> {
-  const driver = await prisma.user.findUnique({
+  const driver = await db.user.findUnique({
     where: { id: userId },
     select: {
       id: true,
@@ -585,10 +601,9 @@ export async function buildDriverPayoutView(
     throw new Error("Driver not found");
   }
 
-  const payouts = await prisma.payout.findMany({
+  const allPayouts = await db.payout.findMany({
     where: { driverId: userId },
     orderBy: [{ payoutWeekStart: "desc" }, { createdAt: "desc" }],
-    take: 100,
     select: {
       id: true,
       amountCents: true,
@@ -606,7 +621,11 @@ export async function buildDriverPayoutView(
     },
   });
 
-  const bookings = await prisma.booking.findMany({
+  const payouts = allPayouts.slice(0, 100);
+  const cancellationCompensation = await readDriverCancellationCompensation(userId, db);
+  const cancellationPlan = await readCancellationPayoutPlan(db, userId, cancellationCompensation);
+
+  const bookings = await db.booking.findMany({
     where: {
       status: { in: [BookingStatus.ACCEPTED, BookingStatus.COMPLETED] },
       ride: {
@@ -656,7 +675,7 @@ export async function buildDriverPayoutView(
   const rideIds = uniqueBookings.map((booking) => booking.rideId);
 
   const ridePayments = rideIds.length
-    ? await prisma.ridePayment.findMany({
+    ? await db.ridePayment.findMany({
         where: {
           rideId: { in: rideIds },
           OR: [
@@ -687,6 +706,7 @@ export async function buildDriverPayoutView(
           tipAmountCents: true,
           tipPercent: true,
           tipStatus: true,
+          tipEligibleUntil: true,
           refunds: {
             select: {
               status: true,
@@ -713,7 +733,7 @@ export async function buildDriverPayoutView(
   }
 
   const disputes = rideIds.length
-    ? await prisma.dispute.findMany({
+    ? await db.dispute.findMany({
         where: {
           driverId: userId,
           rideId: { in: rideIds },
@@ -734,7 +754,7 @@ export async function buildDriverPayoutView(
     : [];
 
   const blockingFallbackDisputes = rideIds.length
-    ? await prisma.dispute.findMany({
+    ? await db.dispute.findMany({
         where: {
           driverId: userId,
           rideId: { in: rideIds },
@@ -764,7 +784,7 @@ export async function buildDriverPayoutView(
     .filter((v): v is string => typeof v === "string" && v.trim().length > 0);
 
   const refunds = ridePaymentIds.length
-    ? await prisma.refund.findMany({
+    ? await db.refund.findMany({
         where: {
           ridePaymentId: { in: ridePaymentIds },
           status: RefundStatus.SUCCEEDED,
@@ -826,6 +846,7 @@ export async function buildDriverPayoutView(
   }
 
   const allTransactions: DriverBillingRow[] = [];
+  const paymentAttentionNow = Date.now();
 
   for (const booking of uniqueBookings) {
     const ride = booking.ride;
@@ -1035,6 +1056,39 @@ export async function buildDriverPayoutView(
             })
       );
 
+      // Presentation only. Does not change payout eligibility.
+      const tipDeadlineMs =
+        latestPayment?.tipEligibleUntil instanceof Date
+          ? latestPayment.tipEligibleUntil.getTime()
+          : NaN;
+
+      const isWithinNormalPaymentWindow =
+        !isFallbackSettlement &&
+        latestPayment?.riderId === booking.riderId &&
+        latestPayment?.paymentType === PaymentType.CARD &&
+        latestPayment?.provider === "STRIPE" &&
+        Boolean(latestPayment?.stripePaymentIntentId) &&
+        !latestPayment?.capturedAt &&
+        !latestPayment?.refunds?.length &&
+        (
+          latestPayment?.status === RidePaymentStatus.AUTHORIZED ||
+          latestPayment?.status === RidePaymentStatus.PENDING
+        ) &&
+        ["ELIGIBLE", "PENDING", "SKIPPED"].includes(
+          String(latestPayment?.tipStatus ?? "")
+        ) &&
+        Number.isFinite(tipDeadlineMs) &&
+        tipDeadlineMs > paymentAttentionNow;
+
+      const cardPaymentAttention:
+        DriverBillingRow["cardPaymentAttention"] =
+          settlementType === "CARD_PAYOUT" &&
+          !hasConfirmedCardCapture
+            ? isWithinNormalPaymentWindow
+              ? "PENDING"
+              : "REVIEW_REQUIRED"
+            : null;
+
     const driverDisputeFeeCents =
       settlementType === "CASH_PRESERVED" && refundIssued
         ? asNonNegativeCents(fallbackRefund?.processorFeeLostCents)
@@ -1084,6 +1138,7 @@ export async function buildDriverPayoutView(
       settlementType,
       payoutEligible,
       exclusionReason,
+      cardPaymentAttention,
 
       payoutWeekKey: weekMeta.weekKey,
       payoutWeekStart: weekMeta.weekStart.toISOString(),
@@ -1155,7 +1210,9 @@ export async function buildDriverPayoutView(
 
   const pendingNetAmountCents = Math.max(
     0,
-    bankPayoutEligibleNetAmountCents - paidPayoutAmountCents
+    bankPayoutEligibleNetAmountCents - paidPayoutAmountCents +
+      payouts.filter(p => String(p.status) === "PAID").reduce((sum, p) => sum + Math.min(p.amountCents,
+        cancellationPlan.allocations.filter(a => a.payoutId === p.id).reduce((n, a) => n + a.netAmountCents, 0)), 0)
   );
 
   const weeklyMap = new Map<string, DriverPayoutWeek>();
@@ -1243,7 +1300,7 @@ export async function buildDriverPayoutView(
     }
   >();
 
-  for (const payout of payouts) {
+  for (const payout of allPayouts) {
     const key =
       typeof payout.payoutWeekKey === "string" ? payout.payoutWeekKey.trim() : "";
 
@@ -1282,6 +1339,34 @@ export async function buildDriverPayoutView(
       );
     }
 
+  // Existing payout records freeze their cancellation allocation. New fees use
+  // the first week with no saved payout, based on verified reconciliation date.
+  for (const a of cancellationPlan.allocations) {
+    if (a.payout.driverId !== userId || !a.payout.payoutWeekKey || !a.payout.payoutWeekStart || !a.payout.payoutWeekEnd) continue;
+    const key = a.payout.payoutWeekKey;
+    if (!weeklyMap.has(key)) weeklyMap.set(key, emptyWeekTotals({ key,
+      weekStart: a.payout.payoutWeekStart.toISOString(), weekEnd: a.payout.payoutWeekEnd.toISOString(),
+      label: formatPacificWeekLabel(a.payout.payoutWeekStart, a.payout.payoutWeekEnd) }));
+    const week = weeklyMap.get(key)!;
+    week.cancellationCompensationCents += a.netAmountCents;
+    week.cancellationCompensationRideIds.push(a.fee.rideId);
+  }
+  if (cancellationPayoutEnabled() && !cancellationPlan.blockedReason) {
+    for (const r of cancellationPlan.unallocated) {
+      const at = new Date(r.reconciledAt!);
+      if (!Number.isFinite(at.getTime()) || at > new Date()) continue;
+      let meta = getPacificWeekMeta(at);
+      // Never mutate a saved payout, including a pending or failed one.
+      while (payoutsByWeekKey.has(meta.weekKey)) meta = getPacificWeekMeta(new Date(meta.weekEnd.getTime() + 1));
+      if (!weeklyMap.has(meta.weekKey)) weeklyMap.set(meta.weekKey, emptyWeekTotals({ key: meta.weekKey,
+        weekStart: meta.weekStart.toISOString(), weekEnd: meta.weekEnd.toISOString(), label: meta.label }));
+      const week = weeklyMap.get(meta.weekKey)!;
+      week.cancellationCompensationCents += r.netAmountCents!;
+      week.cancellationCompensationRideIds.push(r.rideId);
+      r.payoutWeekKey = meta.weekKey;
+    }
+  }
+
   const weeklyPayouts = Array.from(weeklyMap.values())
     .map((week) => {
       week.cashRideServiceFeeOffsetCents =
@@ -1289,11 +1374,15 @@ export async function buildDriverPayoutView(
 
       week.finalTransferAmountCents = Math.max(
         0,
-        week.cardPayableNetAmountCents -
+        week.cardPayableNetAmountCents + week.cancellationCompensationCents -
           week.cashRideServiceFeeOffsetCents -
           week.driverDisputeFeeCents
       );
 
+      week.payoutBlockedReason = cancellationPlan.blockedReason ??
+        (week.cancellationCompensationCents > 0 && !cancellationPayoutEnabled() ? "Cancellation payout integration is disabled." : null) ??
+        (week.cancellationCompensationCents > 0 && new Date(week.weekStart) > new Date() ? "Cancellation payout week has not started." : null) ??
+        (week.cancellationCompensationRideIds.length > 20 ? "Large cancellation allocation requires manual review." : null);
       const savedPayout = payoutsByWeekKey.get(week.key);
 
       if (savedPayout) {
@@ -1324,7 +1413,7 @@ export async function buildDriverPayoutView(
 
   const defaultWeekKey = currentWeekMeta.weekKey;
 
-  const membershipCharges = await prisma.membershipCharge.findMany({
+  const membershipCharges = await db.membershipCharge.findMany({
     where: { userId },
     orderBy: { createdAt: "desc" },
     take: 100,
@@ -1384,6 +1473,7 @@ export async function buildDriverPayoutView(
       netAfterDisputeFeeCents,
     },
     transactions: allTransactions,
+    cancellationCompensation,
     weeklyPayouts,
     payoutView: {
       defaultWeekKey,

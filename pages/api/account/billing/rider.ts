@@ -3,6 +3,8 @@ import type { NextApiRequest, NextApiResponse } from "next";
 import { getServerSession } from "next-auth";
 import { authOptions } from "../../auth/[...nextauth]";
 import { prisma } from "../../../../lib/prisma";
+import { isCancellationFeeResolved, type CancellationBalanceRow } from "../../../../lib/payments/outstandingCancellationFees";
+import { isRecordedUncapturedAuthorizationCancellation } from "../../../../lib/payments/recordedAuthorizationCancellation";
 import {
   BookingStatus,
   DisputeStatus,
@@ -20,12 +22,12 @@ type RiderBillingRow = {
   status: string;
   currency: string;
 
-  amountCents: number;
+  amountCents: number | null;
   baseFareCents: number;
   tipCents: number;
   discountCents: number;
   convenienceFeeCents: number;
-  totalChargedCents: number;
+  totalChargedCents: number | null;
 
   paymentType: RiderPaymentType;
   tipStatus?: string | null;
@@ -34,10 +36,18 @@ type RiderBillingRow = {
   refundIssued?: boolean;
   refundAmountCents?: number;
   refundIssuedAt?: string | null;
-  originalAmountCents?: number;
+  originalAmountCents?: number | null;
   netAmountCents: number | null;
   cashPreserved?: boolean;
   accountingReviewReason?: string | null;
+  cancellationState?: "AUTHORIZATION_CANCELED" | "REVIEW_REQUIRED" | null;
+  authorizationCanceledAt?: string | null;
+  authorizationAmountCents?: number | null;
+  estimatedFareCents?: number | null;
+  cancellationFeeState?: "PAID" | "WAIVED" | "PENDING" | "REVIEW_REQUIRED";
+  cancellationFeeCents?: number;
+  originalRidePaymentType?: string;
+  recordedCancellationCaptureCents?: number | null;
 
   ride: {
     id: string;
@@ -63,6 +73,7 @@ type RiderBillingResponse =
       payments: RiderBillingRow[];
       summary: {
         count: number;
+        cancelledRideCount: number;
         totalAmountCents: number;
       };
     }
@@ -94,6 +105,37 @@ function derivePaymentType(args: {
   return "UNKNOWN";
 }
 
+// Cancellation fee is the monetary source of truth, not the original fare or hold.
+// Keep the existing fare accounting separate. A disputed or ambiguous capture
+// is shown for review, not counted as settled or assumed to be zero.
+type FeeHistory = CancellationBalanceRow & {
+  id: string; rideId: string; currency: string; cancelledAt: Date;
+  originalPaymentType: string; reviewReason: string | null;
+  ride: { id: string; departureTime: Date | null; originCity: string | null; destinationCity: string | null; status: string };
+};
+function cancellationHistoryRow(f: FeeHistory, conflictingChargeEvidence = false): RiderBillingRow {
+  const valid = f.currency.toLowerCase() === "usd" && f.feeAmountCents === 300 && f.ride.status === "CANCELLED";
+  const noCapture = (f.capturedAmountCents === null || f.capturedAmountCents === 0) &&
+    !f.capturedAt && !f.stripeChargeId && f.refundedAmountCents === 0;
+  const paid = valid && !conflictingChargeEvidence && !f.reviewReason && f.status !== "WAIVED" &&
+    isCancellationFeeResolved(f) && Boolean(f.stripeChargeId?.startsWith("ch_"));
+  const waived = valid && !conflictingChargeEvidence && f.status === "WAIVED" && noCapture && Boolean(f.reconciledAt) && !f.reviewReason;
+  const pending = valid && !conflictingChargeEvidence && noCapture && ["PENDING", "PROCESSING", "FAILED"].includes(f.status);
+  const state = paid ? "PAID" : waived ? "WAIVED" : pending ? "PENDING" : "REVIEW_REQUIRED";
+  const net = paid ? f.feeAmountCents : waived ? 0 : null;
+  return {
+    id: `cancellation_fee:${f.id}`, createdAt: f.cancelledAt.toISOString(),
+    status: paid ? "SUCCEEDED" : waived ? "WAIVED" : pending && f.status === "FAILED" ? "FAILED" : "PENDING",
+    currency: normalizeCurrency(f.currency), amountCents: net, totalChargedCents: net, netAmountCents: net,
+    baseFareCents: 0, tipCents: 0, discountCents: 0, convenienceFeeCents: 0,
+    cancellationFeeState: state, cancellationFeeCents: f.feeAmountCents,
+    originalRidePaymentType: f.originalPaymentType, recordedCancellationCaptureCents: f.capturedAmountCents,
+    // Even an originally CASH ride has a card-collected cancellation fee.
+    paymentType: "CARD", paymentMethod: null,
+    ride: { ...f.ride, departureTime: toIso(f.ride.departureTime) },
+  };
+}
+
 export default async function handler(
   req: NextApiRequest,
   res: NextApiResponse<RiderBillingResponse>
@@ -119,8 +161,18 @@ export default async function handler(
     const take = Math.min(Number(req.query.take ?? 500) || 500, 1000);
 
 
+    const cancellationFees = await prisma.rideCancellationFee.findMany({
+      where: { riderId: userId }, orderBy: { cancelledAt: "desc" }, take,
+      select: {
+        id: true, rideId: true, currency: true, cancelledAt: true, originalPaymentType: true,
+        status: true, feeAmountCents: true, capturedAmountCents: true, refundedAmountCents: true,
+        capturedAt: true, reconciledAt: true, stripeChargeId: true, reviewReason: true,
+        ride: { select: { id: true, departureTime: true, originCity: true, destinationCity: true, status: true } },
+      },
+    });
+    const feeChargeByRide = new Map(cancellationFees.filter(f => f.stripeChargeId).map(f => [f.rideId, f.stripeChargeId]));
     const ridePayments = await prisma.ridePayment.findMany({
-      where: { riderId: userId },
+      where: { riderId: userId, status: { not: RidePaymentStatus.CANCELLATION_FEE_CAPTURED } },
       orderBy: { createdAt: "desc" },
       take,
       include: {
@@ -144,6 +196,7 @@ export default async function handler(
             expYear: true,
           },
         },
+        disputes: { select: { id: true } },
         refunds: {
           select: {
             id: true,
@@ -486,7 +539,10 @@ export default async function handler(
     }
 
     const effectiveRidePayments = ridePayments.filter(
-      (p) => !supersededCashPaymentIds.has(p.id)
+      (p) => !supersededCashPaymentIds.has(p.id) &&
+        // The fee projection owns this exact charge even if a later payment
+        // update changes the original RidePayment status. Preserve other charges.
+        !(p.stripeChargeId && feeChargeByRide.get(p.rideId) === p.stripeChargeId)
     );
 
     const mappedPayments: RiderBillingRow[] = effectiveRidePayments.map((p) => {
@@ -533,6 +589,14 @@ export default async function handler(
       const isSettledPayment =
         p.status === RidePaymentStatus.SUCCEEDED ||
         p.status === RidePaymentStatus.REFUNDED;
+
+      const rideCancelled = p.ride?.status === RideStatus.CANCELLED;
+      const recordedCancellation = isRecordedUncapturedAuthorizationCancellation(p);
+      const cancellationState = recordedCancellation
+        ? "AUTHORIZATION_CANCELED" as const
+        : rideCancelled || p.status === RidePaymentStatus.CANCELED
+          ? "REVIEW_REQUIRED" as const
+          : null;
 
       const successfulRefunds = p.refunds.filter(
         (r) => r.status === RefundStatus.SUCCEEDED
@@ -601,6 +665,12 @@ export default async function handler(
         accountingReviewReason = "Refund outcome requires reconciliation.";
       }
 
+      // An unresolved cancellation must not be represented as a confirmed zero.
+      // Preserve independently confirmed settled amounts and their refund math.
+      if (cancellationState === "REVIEW_REQUIRED" && !isSettledPayment) {
+        accountingReviewReason = "Cancellation payment outcome requires reconciliation.";
+      }
+
       let netAmountCents: number | null =
         accountingReviewReason
           ? null
@@ -650,12 +720,20 @@ export default async function handler(
         status,
         currency,
 
-        amountCents: totalChargedCents,
+        amountCents: cancellationState && !isSettledPayment ? netAmountCents : totalChargedCents,
         baseFareCents,
         tipCents,
         discountCents,
         convenienceFeeCents,
-        totalChargedCents,
+        totalChargedCents: cancellationState && !isSettledPayment ? netAmountCents : totalChargedCents,
+        cancellationState,
+        authorizationCanceledAt: recordedCancellation ? toIso(p.canceledAt) : null,
+        authorizationAmountCents: cancellationState && paymentType === "CARD" &&
+          p.provider === "STRIPE" && p.stripePaymentIntentId && !isSettledPayment &&
+          Number.isSafeInteger(p.amountCents) && p.amountCents > 0 ? p.amountCents : null,
+        estimatedFareCents: cancellationState && !isSettledPayment &&
+          asCents(p.baseAmountCents) > 0 && asCents(p.baseAmountCents) >= asCents(p.discountCents)
+          ? asCents(p.baseAmountCents) - asCents(p.discountCents) : null,
 
         paymentType,
         tipStatus: p.tipStatus ?? null,
@@ -671,7 +749,7 @@ export default async function handler(
             confirmedRefundCents > 0
           )?.refundIssuedAt
         ),
-        originalAmountCents: recordedChargeCents,
+        originalAmountCents: cancellationState && !isSettledPayment ? netAmountCents : recordedChargeCents,
         netAmountCents,
         cashPreserved,
         accountingReviewReason,
@@ -707,13 +785,22 @@ export default async function handler(
       };
     });
 
+    const chargeExceptions = new Set(ridePayments.filter(p =>
+      p.stripeChargeId && feeChargeByRide.get(p.rideId) === p.stripeChargeId &&
+      (p.refunds.length > 0 || p.disputes.length > 0 || p.status === RidePaymentStatus.REFUNDED)
+    ).map(p => p.rideId));
+    mappedPayments.push(...cancellationFees.map(f => cancellationHistoryRow(f, chargeExceptions.has(f.rideId))));
+    mappedPayments.sort((a, b) => new Date(b.authorizationCanceledAt || b.createdAt).getTime() -
+      new Date(a.authorizationCanceledAt || a.createdAt).getTime());
+
     const summary = {
       count: new Set(
-        mappedPayments.map(
+        mappedPayments.filter(row => row.ride?.status !== RideStatus.CANCELLED).map(
           (row) => row.ride?.id || `ungrouped_${row.id}`
         )
       ).size,
 
+      cancelledRideCount: new Set(mappedPayments.filter(row => row.ride?.status === RideStatus.CANCELLED).map(row => row.ride!.id)).size,
       totalAmountCents: mappedPayments.reduce(
         (sum, row) => sum + (row.netAmountCents ?? 0),
         0

@@ -16,6 +16,8 @@ import {
   requireTrialOrActive,
 } from "@/lib/guardMembership";
 import { stripe } from "@/lib/stripe";
+import { createOrReplayRiderRequest, RiderRequestConflict } from "@/lib/rides/createOrReplayRiderRequest";
+import { BookingCancellationConsentError, getBookingCancellationPolicy, validateBookingCancellationConsent } from "@/lib/payments/rideCancellationBookingDisclosure";
 
 const JWT_SECRET = process.env.MOBILE_JWT_SECRET;
 
@@ -566,124 +568,17 @@ export async function POST(req: NextRequest) {
             finalAmountCents: totalPriceCents,
           };
 
-    const { ride, booking } =
-      await prisma.$transaction(
-        async (tx) => {
-          const ride =
-            await tx.ride.upsert({
-              where: {
-                clientRequestId,
-              },
-              update: {
-                riderId,
-                originCity,
-                originLat,
-                originLng,
-                destinationCity,
-                destinationLat,
-                destinationLng,
-                departureTime,
-                passengerCount,
-                distanceMiles,
-                totalPriceCents,
-                status: RideStatus.OPEN,
-              },
-              create: {
-                clientRequestId,
-                riderId,
-                originCity,
-                originLat,
-                originLng,
-                destinationCity,
-                destinationLat,
-                destinationLng,
-                departureTime,
-                passengerCount,
-                distanceMiles,
-                totalPriceCents,
-                status: RideStatus.OPEN,
-              },
-            });
+    const disclosure = validateBookingCancellationConsent(
+      getBookingCancellationPolicy(), paymentType, body.cancellationConsent, new Date()
+    );
 
-          const existingBooking =
-            await tx.booking.findFirst({
-              where: {
-                rideId: ride.id,
-                riderId,
-              },
-              orderBy: {
-                createdAt: "asc",
-              },
-              select: {
-                id: true,
-              },
-            });
-
-          if (!existingBooking) {
-            const booking =
-              await tx.booking.create({
-                data: {
-                  rideId: ride.id,
-                  riderId,
-                  status:
-                    BookingStatus.PENDING,
-
-                  paymentType,
-                  cashDiscountBps,
-
-                  originalPaymentType:
-                    paymentType,
-
-                  originalCashDiscountBps:
-                    cashDiscountBps,
-
-                  paymentMethodId: null,
-                  currency: "usd",
-
-                  baseAmountCents:
-                    receipt.baseAmountCents,
-
-                  discountCents:
-                    receipt.discountCents,
-
-                  finalAmountCents:
-                    receipt.finalAmountCents,
-                } as any,
-              });
-
-            return {
-              ride,
-              booking,
-            };
-          }
-
-          const updated =
-            await tx.booking.update({
-              where: {
-                id: existingBooking.id,
-              },
-              data: {
-                paymentType,
-                cashDiscountBps,
-                currency: "usd",
-
-                baseAmountCents:
-                  receipt.baseAmountCents,
-
-                discountCents:
-                  receipt.discountCents,
-
-                finalAmountCents:
-                  receipt.finalAmountCents,
-              } as any,
-            });
-
-          return {
-            ride,
-            booking: updated,
-          };
-        }
-      );
+    const { ride, booking } = await prisma.$transaction((tx) =>
+      createOrReplayRiderRequest(tx, {
+        clientRequestId, riderId, originCity, originLat, originLng,
+        destinationCity, destinationLat, destinationLng, departureTime,
+        passengerCount, distanceMiles, totalPriceCents,
+      }, { paymentType, cashDiscountBps, ...receipt }, disclosure)
+    );
 
     return NextResponse.json(
       {
@@ -697,6 +592,12 @@ export async function POST(req: NextRequest) {
       }
     );
   } catch (err) {
+    if (err instanceof BookingCancellationConsentError || err instanceof RiderRequestConflict) {
+      return NextResponse.json(
+        { ok: false, error: err.message },
+        { status: 409, headers: corsHeaders }
+      );
+    }
     console.error(
       "[mobile/rider/request-ride] unhandled error:",
       err

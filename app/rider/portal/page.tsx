@@ -6,8 +6,10 @@ import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { RiderTripMeter } from "@/components/rider/RiderTripMeter";
+import { RideCancellationDialog, canCancelRiderRide } from "@/components/rider/RideCancellationDialog";
+import type { RiderCancellationConfirmation } from "@/lib/rides/riderCancellationQuote";
 
-type BookingStatus = "PENDING" | "CONFIRMED" | "COMPLETED" | "CANCELLED" | "EXPIRED";
+type BookingStatus = "PENDING" | "CONFIRMED" | "ACCEPTED" | "COMPLETED" | "CANCELLED" | "EXPIRED";
 type PaymentType = "CARD" | "CASH";
 type RiderMeterStatus = "OPEN" | "FULL" | "IN_ROUTE" | "COMPLETED";
 type TipPercent = 10 | 15 | 20;
@@ -23,6 +25,7 @@ type Booking = {
   originCity: string;
   destinationCity: string;
   departureTime: string;
+  cancelledAt?: string | null;
   rideStatus: string;
   driverName: string | null;
   driverPublicId: string | null;
@@ -70,7 +73,22 @@ type ConversationNotification = {
   senderType: "RIDER" | "DRIVER" | "UNKNOWN";
 };
 
-type CompletedFilter = "LAST_7" | "LAST_30" | "ALL" | "CUSTOM";
+type RideTab = "UPCOMING" | "COMPLETED" | "CANCELLED";
+type RideDateFilter = "LAST_7" | "LAST_30" | "NEXT_7" | "NEXT_30" | "ALL" | "CUSTOM";
+type RideFilters = {
+  date: RideDateFilter;
+  search: string;
+  method: "ALL" | "CARD" | "CASH" | "UNKNOWN";
+  from: string;
+  to: string;
+  draftFrom: string;
+  draftTo: string;
+};
+
+function defaultRideFilters(tab: RideTab): RideFilters {
+  return { date: tab === "COMPLETED" ? "LAST_30" : "ALL", search: "", method: "ALL",
+    from: "", to: "", draftFrom: "", draftTo: "" };
+}
 
 /* ---------- helpers ---------- */
 
@@ -175,6 +193,36 @@ function getDisplayPaymentLabel(b: Booking): string {
   if (b.paymentType === "CASH") return "CASH";
   if (b.paymentType === "CARD") return "CARD";
   return "n/a";
+}
+
+function matchesRideFilters(b: Booking, tab: RideTab, filters: RideFilters, now: Date): boolean {
+  const search = filters.search.trim().toLowerCase();
+  if (search && !`${b.originCity} ${b.destinationCity}`.toLowerCase().includes(search)) return false;
+
+  const label = getDisplayPaymentLabel(b);
+  const method = label.startsWith("CASH") ? "CASH" : label.startsWith("CARD") ? "CARD" : "UNKNOWN";
+  if (filters.method !== "ALL" && filters.method !== method) return false;
+  if (filters.date === "ALL") return true;
+
+  const date = tab === "CANCELLED"
+    ? safeDate(b.cancelledAt)
+    : (tab === "COMPLETED" ? safeDate(b.tripCompletedAt) : null) ?? safeDate(b.departureTime);
+  if (!date) return false;
+  if (filters.date === "CUSTOM") {
+    // Date inputs represent local calendar dates, not UTC midnight.
+    const from = filters.from ? safeDate(`${filters.from}T00:00:00`) : null;
+    const to = filters.to ? safeDate(`${filters.to}T23:59:59.999`) : null;
+    return (!from || date >= from) && (!to || date <= to);
+  }
+
+  const boundary = new Date(now);
+  const days = filters.date.endsWith("7") ? 7 : 30;
+  if (filters.date.startsWith("NEXT_")) {
+    boundary.setDate(boundary.getDate() + days);
+    return date >= now && date <= boundary;
+  }
+  boundary.setDate(boundary.getDate() - days);
+  return date >= boundary && date <= now;
 }
 
 function getPaymentBadgeStyle(label: string) {
@@ -299,6 +347,16 @@ export default function RiderPortalPage() {
   const [error, setError] = useState<string | null>(null);
 
   const [actionBusyId, setActionBusyId] = useState<string | null>(null);
+  const [cancelTargetId, setCancelTargetId] = useState<string | null>(null);
+  const cancelTarget = cancelTargetId === null ? null : bookings.find((b) =>
+    (b.isRideOnly || !b.bookingId ? b.id : b.bookingId) === cancelTargetId
+  ) ?? null;
+
+  useEffect(() => {
+    if (cancelTargetId !== null && (!cancelTarget || !canCancelRiderRide(cancelTarget))) {
+      setCancelTargetId(null);
+    }
+  }, [cancelTargetId, cancelTarget]);
   const [receiptBusyId, setReceiptBusyId] = useState<string | null>(null);
 
   const [expandedBookingId, setExpandedBookingId] = useState<string | null>(null);
@@ -327,13 +385,16 @@ export default function RiderPortalPage() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [toastVariant, setToastVariant] = useState<"success" | "error">("success");
 
-  const [activeTab, setActiveTab] = useState<"UPCOMING" | "COMPLETED">("UPCOMING");
-  const [completedFilter, setCompletedFilter] = useState<CompletedFilter>("LAST_30");
-  const [customFrom, setCustomFrom] = useState("");
-  const [customTo, setCustomTo] = useState("");
-  const [completedSearch, setCompletedSearch] = useState("");
-  const [customFromDraft, setCustomFromDraft] = useState("");
-  const [customToDraft, setCustomToDraft] = useState("");
+  const [activeTab, setActiveTab] = useState<RideTab>("UPCOMING");
+  const [rideFilters, setRideFilters] = useState<Record<RideTab, RideFilters>>(() => ({
+    UPCOMING: defaultRideFilters("UPCOMING"),
+    COMPLETED: defaultRideFilters("COMPLETED"),
+    CANCELLED: defaultRideFilters("CANCELLED"),
+  }));
+
+  function updateRideFilters(tab: RideTab, changes: Partial<RideFilters>) {
+    setRideFilters((prev) => ({ ...prev, [tab]: { ...prev[tab], ...changes } }));
+  }
 
   useEffect(() => {
     activeChatRef.current = activeChat;
@@ -528,10 +589,10 @@ export default function RiderPortalPage() {
   }
 
   const isCompletedBooking = (b: Booking) => b.status === "COMPLETED" || b.rideStatus === "COMPLETED";
-  const isCancelledLike = (b: Booking) => b.status === "CANCELLED" || b.status === "EXPIRED";
-  const now = new Date();
+  const isCancelledRide = (b: Booking) => b.status === "CANCELLED" || b.rideStatus === "CANCELLED";
+  const isCancelledLike = (b: Booking) => isCancelledRide(b) || b.status === "EXPIRED";
 
-  const { activeRides, upcoming, completed } = useMemo(() => {
+  const { activeRides, upcoming, completed, cancelled } = useMemo(() => {
     const active = bookings.filter((b) => b.rideStatus === "IN_ROUTE");
 
     const upcomingRaw = bookings.filter(
@@ -548,7 +609,19 @@ export default function RiderPortalPage() {
       return db - da;
     });
 
-    return { activeRides: active, upcoming: upcomingRaw, completed: completedRaw };
+    const cancelledRaw = bookings.filter(
+      (b) => isCancelledRide(b) && !isCompletedBooking(b) && b.rideStatus !== "IN_ROUTE"
+    );
+    cancelledRaw.sort((a, b) => {
+      const da = safeDate(a.cancelledAt)?.getTime() ?? -Infinity;
+      const db = safeDate(b.cancelledAt)?.getTime() ?? -Infinity;
+      if (da !== db) return db - da;
+      // Scheduled time is only a tie-breaker, never a cancellation timestamp.
+      return (safeDate(b.departureTime)?.getTime() ?? 0) -
+        (safeDate(a.departureTime)?.getTime() ?? 0) || a.id.localeCompare(b.id);
+    });
+
+    return { activeRides: active, upcoming: upcomingRaw, completed: completedRaw, cancelled: cancelledRaw };
   }, [bookings]);
 
   useEffect(() => {
@@ -597,76 +670,13 @@ export default function RiderPortalPage() {
     [completed, postTripReviewRideIds]
   );
 
-  const cancelledCount = useMemo(
-    () => bookings.filter((b) => b.status === "CANCELLED").length,
-    [bookings]
-  );
+  const cancelledCount = cancelled.length;
   const total = bookings.length;
 
-  function applyCustomRange() {
-    setCompletedFilter("CUSTOM");
-    setCustomFrom(customFromDraft);
-    setCustomTo(customToDraft);
-  }
-
-  function clearCustomRange() {
-    setCustomFromDraft("");
-    setCustomToDraft("");
-    setCustomFrom("");
-    setCustomTo("");
-  }
-
-  function inDateRange(b: Booking): boolean {
-    const completedDate = safeDate(b.tripCompletedAt) || safeDate(b.departureTime);
-    if (!completedDate) return true;
-
-    if (completedFilter === "LAST_7") {
-      const cutoff = new Date(now);
-      cutoff.setDate(cutoff.getDate() - 7);
-      return completedDate >= cutoff && completedDate <= now;
-    }
-
-    if (completedFilter === "LAST_30") {
-      const cutoff = new Date(now);
-      cutoff.setDate(cutoff.getDate() - 30);
-      return completedDate >= cutoff && completedDate <= now;
-    }
-
-    if (completedFilter === "CUSTOM") {
-      if (!customFrom && !customTo) return true;
-
-      let from = customFrom ? new Date(customFrom) : null;
-      let to = customTo ? new Date(customTo) : null;
-
-      if (from && Number.isNaN(from.getTime())) from = null;
-      if (to && Number.isNaN(to.getTime())) to = null;
-
-      if (from && completedDate < from) return false;
-      if (to) {
-        const end = new Date(to);
-        end.setHours(23, 59, 59, 999);
-        if (completedDate > end) return false;
-      }
-      return true;
-    }
-
-    return true;
-  }
-
-  const normalizedSearch = completedSearch.trim().toLowerCase();
-
-  const filteredCompleted = useMemo(
-    () =>
-      completedHistory.filter((b) => {
-        if (!inDateRange(b)) return false;
-        if (normalizedSearch) {
-          const text = `${b.originCity} ${b.destinationCity}`.toLowerCase();
-          if (!text.includes(normalizedSearch)) return false;
-        }
-        return true;
-      }),
-    [completedHistory, completedFilter, customFrom, customTo, normalizedSearch]
-  );
+  const filterNow = new Date();
+  const filteredUpcoming = upcoming.filter((b) => matchesRideFilters(b, "UPCOMING", rideFilters.UPCOMING, filterNow));
+  const filteredCompleted = completedHistory.filter((b) => matchesRideFilters(b, "COMPLETED", rideFilters.COMPLETED, filterNow));
+  const filteredCancelled = cancelled.filter((b) => matchesRideFilters(b, "CANCELLED", rideFilters.CANCELLED, filterNow));
 
   const totalCompletedShown = filteredCompleted.length;
   const totalMiles = filteredCompleted.reduce((sum, b) => sum + (b.distanceMiles ?? 0), 0);
@@ -770,7 +780,7 @@ export default function RiderPortalPage() {
     }
   }
 
-  async function handleAction(bookingOrRideId: string, action: "cancel" | "complete") {
+  async function handleAction(bookingOrRideId: string, action: "cancel" | "complete", confirmation?: RiderCancellationConfirmation) {
     try {
       setActionBusyId(bookingOrRideId);
       setError(null);
@@ -780,17 +790,21 @@ export default function RiderPortalPage() {
       const res = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ bookingId: bookingOrRideId }),
+        body: JSON.stringify({ bookingId: bookingOrRideId, ...(action === "cancel" ? { confirmation } : {}) }),
       });
 
-      const data: { ok?: boolean; error?: string } | null = await res.json().catch(() => null);
+      const data: { ok?: boolean; error?: string; paymentCancellation?: string } | null = await res.json().catch(() => null);
 
       if (!res.ok || !data?.ok) {
+        if (action === "cancel" && res.status === 409) await refreshBookings({ silent: true });
         setError(data?.error || `Failed to ${action} booking.`);
         return;
       }
 
       await refreshBookings({ silent: true });
+      if (action === "cancel" && data.paymentCancellation === "REVIEW_REQUIRED") {
+        setError("Your ride was cancelled. Payment processing needs review. If a cancellation fee is outstanding, resolve it before requesting another ride.");
+      }
     } catch (err) {
       console.error(`Error trying to ${action} booking:`, err);
       setError(`Unexpected error while trying to ${action} booking.`);
@@ -867,6 +881,35 @@ export default function RiderPortalPage() {
     }
   }
 
+  function handleExportRideCsv(tab: RideTab) {
+    if (tab === "COMPLETED") {
+      handleExportCompletedCsv();
+      return;
+    }
+
+    const rides = tab === "UPCOMING" ? [...activeRides, ...filteredUpcoming] : filteredCancelled;
+    if (!rides.length) return;
+
+    const rows: string[][] = [
+      ["Ride ID", "Booking ID", "From", "To", "Scheduled time", "Trip started",
+        ...(tab === "CANCELLED" ? ["Cancellation time"] : []), "Ride status", "Booking status", "Driver", "Payment method",
+        "Recorded estimated fare (not a charge)", "Passengers"],
+      ...rides.map((b) => {
+        const estimate = getEffectiveFareCents(b);
+        return [
+          b.rideId, b.bookingId ?? "", b.originCity, b.destinationCity,
+          formatDateTime(b.departureTime) ?? "", formatDateTime(b.tripStartedAt) ?? "",
+          ...(tab === "CANCELLED" ? [formatDateTime(b.cancelledAt) ?? ""] : []),
+          b.rideStatus, b.status, b.driverName ?? "", getDisplayPaymentLabel(b),
+          // The active meter is not represented by the stored booking estimate.
+          b.rideStatus !== "IN_ROUTE" && estimate != null ? `$${formatMoney(estimate)}` : "",
+          b.passengerCount != null ? String(b.passengerCount) : "",
+        ];
+      }),
+    ];
+    downloadRideCsv(rows, tab === "UPCOMING" ? "upcoming-rides.csv" : "cancelled-rides.csv");
+  }
+
   function handleExportCompletedCsv() {
     if (!filteredCompleted.length) return;
 
@@ -911,26 +954,7 @@ export default function RiderPortalPage() {
       }),
     ];
 
-    const csv = rows
-      .map((row) =>
-        row
-          .map((cell) => {
-            const escaped = String(cell ?? "").replace(/"/g, '""');
-            return `"${escaped}"`;
-          })
-          .join(",")
-      )
-      .join("\n");
-
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "completed-rides.csv";
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    downloadRideCsv(rows, "completed-rides.csv");
   }
 
   return (
@@ -1088,6 +1112,21 @@ export default function RiderPortalPage() {
             >
               Completed ({completedHistory.length})
             </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("CANCELLED")}
+              style={{
+                border: "none",
+                background: "transparent",
+                padding: "8px 0",
+                cursor: "pointer",
+                fontWeight: activeTab === "CANCELLED" ? 700 : 500,
+                color: activeTab === "CANCELLED" ? "#111827" : "#6b7280",
+                borderBottom: activeTab === "CANCELLED" ? "2px solid #111827" : "2px solid transparent",
+              }}
+            >
+              Cancelled ({cancelledCount})
+            </button>
           </div>
 
           {activeTab === "UPCOMING" && (
@@ -1097,6 +1136,15 @@ export default function RiderPortalPage() {
                 subtitle={activeRides.length > 0 ? "Your active and upcoming rides." : "Your next rides."}
               />
 
+              <RideFilterControls
+                tab="UPCOMING"
+                filters={rideFilters.UPCOMING}
+                onChange={(changes) => updateRideFilters("UPCOMING", changes)}
+                shown={filteredUpcoming.length}
+                total={upcoming.length}
+                onExport={() => handleExportRideCsv("UPCOMING")}
+                exportCount={activeRides.length + filteredUpcoming.length}
+              />
               {activeRides.length > 0 && (
                 <div
                   style={{
@@ -1124,8 +1172,8 @@ export default function RiderPortalPage() {
                 </div>
               )}
 
-              {upcoming.length === 0 && activeRides.length === 0 ? (
-                <EmptyState message="You have no upcoming rides." />
+              {filteredUpcoming.length === 0 && activeRides.length === 0 ? (
+                <EmptyState message={upcoming.length ? "No upcoming rides match these filters." : "You have no upcoming rides."} />
               ) : (
                 <>
                   {activeRides.length > 0 && (
@@ -1136,7 +1184,7 @@ export default function RiderPortalPage() {
                         bookings={activeRides}
                         allowChat
                         showActions
-                        onCancel={(id) => handleAction(id, "cancel")}
+                        onCancel={(id) => { if (actionBusyId === null) setCancelTargetId(id); }}
                         onComplete={(bookingId) => handleAction(bookingId, "complete")}
                         onRequestCompleteTrip={handleRequestCompleteTrip}
                         requestCompleteBusyRideId={requestCompleteBusyRideId}
@@ -1154,15 +1202,15 @@ export default function RiderPortalPage() {
                     </>
                   )}
 
-                  {upcoming.length > 0 && (
+                  {filteredUpcoming.length > 0 && (
                     <>
                       <h3 style={{ margin: "8px 0 6px", fontSize: 15, fontWeight: 700 }}>Upcoming rides</h3>
 
                       <RideList
-                        bookings={upcoming}
+                        bookings={filteredUpcoming}
                         allowChat
                         showActions
-                        onCancel={(id) => handleAction(id, "cancel")}
+                        onCancel={(id) => { if (actionBusyId === null) setCancelTargetId(id); }}
                         onComplete={(bookingId) => handleAction(bookingId, "complete")}
                         onRequestCompleteTrip={handleRequestCompleteTrip}
                         requestCompleteBusyRideId={requestCompleteBusyRideId}
@@ -1178,6 +1226,62 @@ export default function RiderPortalPage() {
                     </>
                   )}
                 </>
+              )}
+            </section>
+          )}
+
+          {activeTab === "CANCELLED" && (
+            <section>
+              <SectionHeader
+                title="Cancelled rides"
+                subtitle="Your cancelled ride requests, ordered by cancellation date (newest first). Payment details are available in Account billing."
+              />
+              <RideFilterControls
+                tab="CANCELLED"
+                filters={rideFilters.CANCELLED}
+                onChange={(changes) => updateRideFilters("CANCELLED", changes)}
+                shown={filteredCancelled.length}
+                total={cancelled.length}
+                onExport={() => handleExportRideCsv("CANCELLED")}
+                exportCount={filteredCancelled.length}
+              />
+              {cancelled.some((b) => !safeDate(b.cancelledAt)) && (
+                <p style={{ fontSize: 12, color: "#6b7280", marginBottom: 12 }}>
+                  {cancelled.filter((b) => !safeDate(b.cancelledAt)).length} cancellation(s) have no confirmed cancellation date. Select All time to see them.
+                </p>
+              )}
+              {filteredCancelled.length === 0 ? (
+                <EmptyState message={cancelled.length ? "No cancelled rides match these filters." : "You have no cancelled rides."} />
+              ) : (
+                <ul style={{ listStyle: "none", padding: 0, margin: 0 }}>
+                  {filteredCancelled.map((b) => {
+                    const estimate = getEffectiveFareCents(b);
+                    return (
+                      <li key={b.rideId} style={{ border: "1px solid #fecaca", borderRadius: 12, padding: 14, marginBottom: 12, background: "#fef2f2" }}>
+                        <div style={{ fontWeight: 700, overflowWrap: "anywhere" }}>
+                          {b.originCity} {"\u2192"} {b.destinationCity}
+                        </div>
+                        <div style={{ fontSize: 13, color: "#4b5563", marginTop: 4, fontWeight: 600 }}>
+                          Cancelled: {formatDateTime(b.cancelledAt) ?? "Date unavailable"}
+                        </div>
+                        <div style={{ fontSize: 13, color: "#4b5563" }}>
+                          Scheduled: {formatDateTime(b.departureTime) ?? "Not available"}
+                        </div>
+                        {estimate !== null && (
+                          <div style={{ fontSize: 13, color: "#4b5563" }}>
+                            Recorded estimated fare: ${formatMoney(estimate)} (not a charge)
+                          </div>
+                        )}
+                        {b.driverName && <div style={{ fontSize: 12, color: "#6b7280" }}>Driver: {b.driverName}</div>}
+                        <div style={{ fontSize: 12, color: "#6b7280" }}>Payment method: {b.paymentType ?? "Unknown"}</div>
+                        <div style={{ marginTop: 6, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12 }}>
+                          <span style={{ fontSize: 12, fontWeight: 600, color: "#b91c1c" }}>CANCELLED</span>
+                          <Link href="/account/billing" style={{ fontSize: 12, color: "#4f46e5" }}>Account billing</Link>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
               )}
             </section>
           )}
@@ -1203,95 +1307,16 @@ export default function RiderPortalPage() {
                   <MiniStat label="Avg. miles / ride" value={avgMiles ? avgMiles.toFixed(2) : "0.00"} />
                 </div>
 
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-                  <FilterPill label="Last 7 days" active={completedFilter === "LAST_7"} onClick={() => setCompletedFilter("LAST_7")} />
-                  <FilterPill label="Last 30 days" active={completedFilter === "LAST_30"} onClick={() => setCompletedFilter("LAST_30")} />
-                  <FilterPill label="All time" active={completedFilter === "ALL"} onClick={() => setCompletedFilter("ALL")} />
-                  <FilterPill label="Custom" active={completedFilter === "CUSTOM"} onClick={() => setCompletedFilter("CUSTOM")} />
+                <RideFilterControls
+                  tab="COMPLETED"
+                  filters={rideFilters.COMPLETED}
+                  onChange={(changes) => updateRideFilters("COMPLETED", changes)}
+                  shown={filteredCompleted.length}
+                  total={completedHistory.length}
+                  onExport={() => handleExportRideCsv("COMPLETED")}
+                  exportCount={filteredCompleted.length}
+                />
 
-                  {completedFilter === "CUSTOM" && (
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6, fontSize: 11, alignItems: "center" }}>
-                      <label>
-                        <span style={{ marginRight: 4 }}>From</span>
-                        <input
-                          type="date"
-                          value={customFromDraft}
-                          onChange={(e) => setCustomFromDraft(e.target.value)}
-                          style={{ borderRadius: 999, border: "1px solid #d1d5db", padding: "3px 8px", fontSize: 11 }}
-                        />
-                      </label>
-
-                      <label>
-                        <span style={{ marginRight: 4 }}>To</span>
-                        <input
-                          type="date"
-                          value={customToDraft}
-                          onChange={(e) => setCustomToDraft(e.target.value)}
-                          style={{ borderRadius: 999, border: "1px solid #d1d5db", padding: "3px 8px", fontSize: 11 }}
-                        />
-                      </label>
-
-                      <button
-                        type="button"
-                        onClick={applyCustomRange}
-                        style={{
-                          borderRadius: 999,
-                          border: "1px solid #111827",
-                          padding: "6px 10px",
-                          fontSize: 12,
-                          background: "#111827",
-                          color: "#ffffff",
-                          cursor: "pointer",
-                        }}
-                      >
-                        Apply
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={clearCustomRange}
-                        style={{
-                          borderRadius: 999,
-                          border: "1px solid #d1d5db",
-                          padding: "6px 10px",
-                          fontSize: 12,
-                          background: "#ffffff",
-                          color: "#111827",
-                          cursor: "pointer",
-                        }}
-                      >
-                        Clear
-                      </button>
-                    </div>
-                  )}
-
-                  <div style={{ flex: 1 }} />
-
-                  <input
-                    type="text"
-                    placeholder="Search by address"
-                    value={completedSearch}
-                    onChange={(e) => setCompletedSearch(e.target.value)}
-                    style={{ minWidth: 220, borderRadius: 999, border: "1px solid #d1d5db", padding: "6px 10px", fontSize: 12 }}
-                  />
-
-                  <button
-                    type="button"
-                    onClick={handleExportCompletedCsv}
-                    disabled={!filteredCompleted.length}
-                    style={{
-                      borderRadius: 999,
-                      border: "1px solid #d1d5db",
-                      padding: "6px 10px",
-                      fontSize: 12,
-                      background: filteredCompleted.length ? "#ffffff" : "#f3f4f6",
-                      color: filteredCompleted.length ? "#111827" : "#9ca3af",
-                      cursor: filteredCompleted.length ? "pointer" : "not-allowed",
-                    }}
-                  >
-                    Export CSV
-                  </button>
-                </div>
               </div>
 
               {filteredCompleted.length === 0 ? (
@@ -1315,6 +1340,20 @@ export default function RiderPortalPage() {
         </>
       )}
 
+      {cancelTargetId !== null && cancelTarget && canCancelRiderRide(cancelTarget) && actionBusyId === null && (
+        <RideCancellationDialog
+          key={cancelTargetId}
+          bookingId={cancelTargetId}
+          rideId={cancelTarget.rideId}
+          onKeepRide={() => setCancelTargetId(null)}
+          onConfirm={(confirmation) => {
+            setCancelTargetId(null);
+            if (canCancelRiderRide(cancelTarget) && actionBusyId === null) {
+              void handleAction(cancelTargetId, "cancel", confirmation);
+            }
+          }}
+        />
+      )}
       {activeChat && (
         <ChatOverlay
           conversationId={activeChat.conversationId}
@@ -1589,6 +1628,89 @@ function MiniStat(props: { label: string; value: string }) {
     <div style={{ padding: "6px 10px", borderRadius: 999, border: "1px solid #e5e7eb", background: "#ffffff" }}>
       <span style={{ fontSize: 11, color: "#6b7280", marginRight: 6 }}>{label}:</span>
       <span style={{ fontSize: 12, fontWeight: 600 }}>{value}</span>
+    </div>
+  );
+}
+
+// CSV quoting does not by itself prevent spreadsheet formula execution.
+function escapeRideCsvCell(cell: string): string {
+  const value = String(cell ?? "");
+  const safe = /^[\s\uFEFF]*[=+@-]/.test(value) || /^[\t\r\n]/.test(value)
+    ? `'${value}` : value;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+
+function downloadRideCsv(rows: string[][], filename: string) {
+  const csv = rows.map((row) => row.map(escapeRideCsvCell).join(",")).join("\r\n");
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  try {
+    link.click();
+  } finally {
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}
+
+function RideFilterControls({ tab, filters, onChange, shown, total, onExport, exportCount }: {
+  tab: RideTab;
+  filters: RideFilters;
+  onChange: (changes: Partial<RideFilters>) => void;
+  shown: number;
+  total: number;
+  onExport: () => void;
+  exportCount: number;
+}) {
+  const invalidRange = Boolean(filters.draftFrom && filters.draftTo && filters.draftFrom > filters.draftTo);
+  const options: Array<{ value: RideDateFilter; label: string }> = [
+    { value: "LAST_7", label: "Last 7 days" },
+    { value: "LAST_30", label: "Last 30 days" },
+    ...(tab === "UPCOMING" ? ([{ value: "NEXT_7", label: "Next 7 days" }, { value: "NEXT_30", label: "Next 30 days" }] as const) : []),
+    { value: "ALL", label: "All time" },
+    { value: "CUSTOM", label: "Custom" },
+  ];
+  const inputStyle = { borderRadius: 999, border: "1px solid #d1d5db", padding: "6px 10px", fontSize: 12, maxWidth: "100%" } as const;
+  return (
+    <div style={{ marginBottom: 12, display: "grid", gap: 8 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+        {options.map(({ value, label }) => (
+          <FilterPill key={value} label={label} active={filters.date === value} onClick={() => onChange({ date: value })} />
+        ))}
+      </div>
+      {filters.date === "CUSTOM" && (
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, fontSize: 12 }}>
+          <label>From <input aria-label="From date" type="date" value={filters.draftFrom} onChange={(e) => onChange({ draftFrom: e.target.value })} style={inputStyle} /></label>
+          <label>To <input aria-label="To date" type="date" value={filters.draftTo} onChange={(e) => onChange({ draftTo: e.target.value })} style={inputStyle} /></label>
+          <button type="button" disabled={invalidRange} onClick={() => onChange({ from: filters.draftFrom, to: filters.draftTo })} style={inputStyle}>Apply</button>
+          <button type="button" onClick={() => onChange({ from: "", to: "", draftFrom: "", draftTo: "" })} style={inputStyle}>Clear</button>
+          {invalidRange && <span role="alert" style={{ color: "#b91c1c" }}>From date must be on or before To date.</span>}
+        </div>
+      )}
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+        <input type="search" aria-label="Search by address" placeholder="Search by address" value={filters.search}
+          onChange={(e) => onChange({ search: e.target.value })} style={{ ...inputStyle, flex: "1 1 180px", minWidth: 0 }} />
+        <select aria-label="Payment method" value={filters.method} onChange={(e) => onChange({ method: e.target.value as RideFilters["method"] })} style={inputStyle}>
+          <option value="ALL">All payment methods</option>
+          <option value="CARD">Card</option>
+          <option value="CASH">Cash</option>
+          <option value="UNKNOWN">Unknown</option>
+        </select>
+        <button type="button" onClick={() => onChange(defaultRideFilters(tab))} style={inputStyle}>Reset filters</button>
+        <button type="button" onClick={onExport} disabled={exportCount === 0}
+          title={`Export ${exportCount} displayed rides`}
+          style={{ ...inputStyle, background: exportCount ? "#ffffff" : "#f3f4f6",
+            color: exportCount ? "#111827" : "#9ca3af", cursor: exportCount ? "pointer" : "not-allowed" }}>
+          Export CSV
+        </button>
+      </div>
+      <div style={{ fontSize: 12, color: "#6b7280" }}>
+        Showing {shown} of {total} {tab === "UPCOMING" ? "upcoming" : tab === "CANCELLED" ? "cancelled" : "completed"} rides.
+        {tab === "UPCOMING" ? " Uses scheduled date; active rides are not filtered." : tab === "CANCELLED" ? " Uses recorded cancellation date. Undated cancellations are visible under All time." : " Uses completion date when available."}
+      </div>
     </div>
   );
 }
@@ -1877,22 +1999,24 @@ function RideList(props: {
 
                 {showActions && !isCancelled && (
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
-                    <button
-                      type="button"
-                      onClick={() => onCancel && onCancel(cancelKey)}
-                      disabled={busy}
-                      style={{
-                        padding: "4px 10px",
-                        borderRadius: 999,
-                        border: "1px solid #fecaca",
-                        background: "#fef2f2",
-                        fontSize: 12,
-                        cursor: busy ? "not-allowed" : "pointer",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {busy ? "Working..." : "Cancel"}
-                    </button>
+                    {canCancelRiderRide(b) && onCancel && (
+                      <button
+                        type="button"
+                        onClick={() => onCancel(cancelKey)}
+                        disabled={busy}
+                        style={{
+                          padding: "4px 10px",
+                          borderRadius: 999,
+                          border: "1px solid #fecaca",
+                          background: "#fef2f2",
+                          fontSize: 12,
+                          cursor: busy ? "not-allowed" : "pointer",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {busy ? "Working..." : "Cancel"}
+                      </button>
+                    )}
 
                     <button
                       type="button"

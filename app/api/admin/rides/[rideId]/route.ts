@@ -4,6 +4,8 @@ import { getServerSession } from "next-auth";
 import { authOptions } from "@/pages/api/auth/[...nextauth]";
 import { prisma } from "@/lib/prisma";
 import { DisputeStatus } from "@prisma/client";
+import { readAdminCancellationFeeView } from "@/lib/payments/adminCancellationFeeView";
+import { adminRidePaymentSelect, shapeAdminRidePayment } from "@/lib/payments/adminRidePaymentView";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -127,8 +129,30 @@ export async function GET(_: Request, ctx: Ctx) {
       },
     });
 
+    const [payments, bookingReferences, transactions, cancellationFee] = await Promise.all([
+      prisma.ridePayment.findMany({
+        where: { rideId },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        select: adminRidePaymentSelect,
+      }),
+      prisma.booking.findMany({
+        where: { rideId },
+        select: { id: true, riderId: true, status: true, stripePaymentIntentId: true },
+        orderBy: { createdAt: "desc" },
+      }),
+      prisma.transaction.findMany({
+        where: { rideId },
+        select: { id: true, driverId: true, grossAmountCents: true, serviceFeeCents: true, netAmountCents: true, status: true },
+      }),
+      readAdminCancellationFeeView(rideId),
+    ]);
+    const now = new Date();
     const shaped = {
       ...ride,
+      payments: payments.map(p => shapeAdminRidePayment(p, ride.status, now)),
+      bookingReferences,
+      transactions,
+      cancellationFee,
       departureTime: toIsoOrNull(ride.departureTime),
       tripStartedAt: toIsoOrNull(ride.tripStartedAt),
       tripCompletedAt: toIsoOrNull(ride.tripCompletedAt),

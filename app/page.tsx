@@ -238,10 +238,6 @@ export default async function Home() {
                           <p className="text-sm font-semibold text-slate-900">
                             ${price.toFixed(2)} total
                           </p>
-                          <p className="text-xs text-slate-500">
-                            Room for {passengerCount}{" "}
-                            {passengerCount === 1 ? "passenger" : "passengers"}
-                          </p>
                         </div>
 
                         <BookRideButton rideId={ride.id} />

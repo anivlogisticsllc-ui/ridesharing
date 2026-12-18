@@ -4,6 +4,9 @@
 
 import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import { cancellationHistoryTotals, cancellationPayoutLabel } from "@/lib/payouts/driverEarningsHistory";
+import { type CancellationCompensationRow } from "@/lib/payouts/cancellationCompensation";
+import CancellationFeeBilling from "@/components/rider/CancellationFeeBilling";
 import { useRouter } from "next/navigation";
 import { useSession } from "next-auth/react";
 
@@ -19,12 +22,12 @@ type RiderPayment = {
   status: string;
   currency: string;
 
-  amountCents: number;
+  amountCents: number | null;
   baseFareCents?: number;
   tipCents?: number;
   discountCents?: number;
   convenienceFeeCents?: number;
-  totalChargedCents?: number;
+  totalChargedCents?: number | null;
 
   paymentType: "CARD" | "CASH" | "UNKNOWN";
   tipStatus?: string | null;
@@ -35,10 +38,18 @@ type RiderPayment = {
   fallbackCardChargedAt?: string | null;
   recordedFallbackCardAmountCents?: number | null;
   refundIssuedAt?: string | null;
-  originalAmountCents?: number;
+  originalAmountCents?: number | null;
   netAmountCents?: number | null;
   cashPreserved?: boolean;
   accountingReviewReason?: string | null;
+  cancellationState?: "AUTHORIZATION_CANCELED" | "REVIEW_REQUIRED" | null;
+  authorizationCanceledAt?: string | null;
+  authorizationAmountCents?: number | null;
+  estimatedFareCents?: number | null;
+  cancellationFeeState?: "PAID" | "WAIVED" | "PENDING" | "REVIEW_REQUIRED";
+  cancellationFeeCents?: number;
+  originalRidePaymentType?: string;
+  recordedCancellationCaptureCents?: number | null;
   ride?: {
     id: string;
     departureTime: string | null;
@@ -82,6 +93,7 @@ type DriverTransaction = {
     | "UNKNOWN";
 
   exclusionReason?: string | null;
+  cardPaymentAttention?: "PENDING" | "REVIEW_REQUIRED" | null;
   refundIssued?: boolean;
   refundAmountCents?: number;
   fallbackCardChargedAt?: string | null;
@@ -118,6 +130,7 @@ type RiderApiResponse =
       payments: RiderPayment[];
       summary: {
         count: number;
+        cancelledRideCount: number;
         totalAmountCents: number;
       };
     }
@@ -143,6 +156,7 @@ type DriverApiResponse =
         netAfterDisputeFeeCents?: number;
       };
       transactions: DriverTransaction[];
+      cancellationCompensation?: CancellationCompensationRow[];
       membershipCharges: DriverMembershipCharge[];
     }
   | { ok: false; error: string };
@@ -185,6 +199,7 @@ type RiderStatusFilter =
   | "completed"
   | "failed"
   | "refunded"
+  | "cancelled"
   | "pending";
 
 type RiderMethodFilter = "all" | "card" | "cash" | "unknown";
@@ -197,16 +212,6 @@ type DriverRange =
   | "this_month"
   | "all"
   | "custom";
-
-type DriverStatusFilter =
-  | "all"
-  | "completed"
-  | "pending"
-  | "failed"
-  | "paid"
-  | "refunded";
-
-type DriverMethodFilter = "all" | "card" | "cash" | "unknown";
 
 type RiderPaymentGroup = {
   key: string;
@@ -251,6 +256,8 @@ function riderTotalCharged(p: RiderPayment) {
 }
 
 function methodLabel(p: RiderPayment) {
+  if (p.cancellationFeeState === "WAIVED") return "Not charged";
+  if (p.cancellationFeeState) return p.cancellationFeeState === "PAID" ? "CARD" : "CARD (not confirmed)";
   if (isRefundRow(p)) return "CARD refund";
   if (p.paymentType === "CASH") return "CASH";
   if (p.paymentType === "CARD" && !p.paymentMethod) return "CARD";
@@ -268,10 +275,28 @@ function methodLabel(p: RiderPayment) {
   return [brand, last4, exp].filter(Boolean).join(" ");
 }
 
+function isCancelledRiderRide(p: RiderPayment) {
+  return p.ride?.status === "CANCELLED";
+}
+
+function riderBillingDate(p: RiderPayment) {
+  return p.authorizationCanceledAt || p.createdAt;
+}
+
 function finalPaymentLabel(
   p: RiderPayment,
   _group: RiderPaymentGroup
 ) {
+  if (p.cancellationFeeState) {
+    const text = p.cancellationFeeState === "PAID" ? "Cancellation fee paid" :
+      p.cancellationFeeState === "WAIVED" ? "Cancellation fee waived" :
+      p.cancellationFeeState === "PENDING" ? "Cancellation payment pending" : "Cancellation fee requires review";
+    return <div><div className={p.netAmountCents == null ? "font-medium text-amber-700" : "font-medium text-slate-900"}>{text}</div>
+      {p.cancellationFeeState === "PAID" ? <div className="text-xs text-slate-500">Verified payment recorded</div> : null}
+      {p.netAmountCents == null && p.recordedCancellationCaptureCents != null && p.recordedCancellationCaptureCents > 0 ?
+        <div className="text-xs text-slate-500">Recorded capture: {money(p.recordedCancellationCaptureCents, p.currency)} (requires review)</div> : null}
+    </div>;
+  }
   if (p.accountingReviewReason) {
     return (
       <div>
@@ -283,6 +308,15 @@ function finalPaymentLabel(
         </div>
       </div>
     );
+  }
+
+  if (p.cancellationState === "AUTHORIZATION_CANCELED") {
+    return <div><div className="font-medium text-slate-700">Authorization cancelled</div>
+      <div className="text-xs text-slate-500">No capture recorded. Card hold release timing depends on your card issuer.</div></div>;
+  }
+
+  if (p.cancellationState === "REVIEW_REQUIRED") {
+    return <div className="font-medium text-amber-700">Cancelled ride payment requires review</div>;
   }
 
   if (p.cashPreserved) {
@@ -357,59 +391,6 @@ function finalPaymentLabel(
 }
 
 // These are presentation rows, not new accounting transactions.
-function splitCashPreservedRefund(t: DriverTransaction) {
-  return (
-    t.settlementType === "CASH_PRESERVED" &&
-    t.refundIssued === true &&
-    safeCents(t.refundAmountCents) > 0 &&
-    !t.payoutEligible &&
-    typeof t.netAfterDisputeFeeCents === "number" &&
-    Number.isFinite(t.netAfterDisputeFeeCents) &&
-    t.netAfterDisputeFeeCents ===
-      t.netAmountCents - safeCents(t.driverDisputeFeeCents)
-  );
-}
-
-function driverMethodLabel(t: DriverTransaction) {
-  if (
-    t.settlementType === "CASH_PRESERVED" ||
-    t.settlementType === "CASH_COLLECTED"
-  ) {
-    return "CASH";
-  }
-
-  if (t.paymentType === "CARD") return "CARD";
-  if (t.paymentType === "CASH") return "CASH";
-
-  return "UNKNOWN";
-}
-
-function payoutEligibilityLabel(t: DriverTransaction) {
-  if (t.settlementType === "CASH_PRESERVED") {
-    return "Cash preserved";
-  }
-
-  if (t.settlementType === "CASH_COLLECTED") {
-    return "Driver paid directly";
-  }
-
-  if (t.settlementType === "REFUND_ADJUSTED") {
-    return t.payoutEligible
-      ? "Refund adjusted / payout eligible"
-      : "Refund adjusted / excluded";
-  }
-
-  if (t.payoutEligible) {
-    return "Payout eligible";
-  }
-
-  if (t.paymentType === "CARD") {
-    return t.exclusionReason || "Card not payout eligible";
-  }
-
-  return t.exclusionReason || "Requires review";
-}
-
 function riderRouteLabel(p: RiderPayment) {
   const from = p.ride?.originCity?.trim() || "Unknown";
   const to = p.ride?.destinationCity?.trim() || "Unknown";
@@ -438,23 +419,6 @@ function statusPill(status: string) {
       className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${cls}`}
     >
       {s || "—"}
-    </span>
-  );
-}
-
-function smallPill(kind: "good" | "warn" | "muted", text: string) {
-  const cls =
-    kind === "good"
-      ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200"
-      : kind === "warn"
-      ? "bg-amber-50 text-amber-800 ring-1 ring-amber-200"
-      : "bg-slate-50 text-slate-700 ring-1 ring-slate-200";
-
-  return (
-    <span
-      className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${cls}`}
-    >
-      {text}
     </span>
   );
 }
@@ -568,8 +532,9 @@ function matchesRange(rowDate: Date, range: RiderRange | DriverRange, from: stri
   return true;
 }
 
-function matchesRiderStatus(status: string, filter: RiderStatusFilter) {
-  const s = String(status || "").toUpperCase();
+function matchesRiderStatus(p: RiderPayment, filter: RiderStatusFilter) {
+  const s = String(p.status || "").toUpperCase();
+  if (filter === "cancelled") return isCancelledRiderRide(p) || s === "CANCELED" || s === "CANCELLED";
   if (filter === "all") return true;
   if (filter === "succeeded") return s === "SUCCEEDED";
   if (filter === "completed") return s === "COMPLETED";
@@ -584,29 +549,7 @@ function matchesRiderStatus(status: string, filter: RiderStatusFilter) {
   return true;
 }
 
-function matchesDriverStatus(status: string, filter: DriverStatusFilter) {
-  const s = String(status || "").toUpperCase();
-  if (filter === "all") return true;
-  if (filter === "completed") return s === "COMPLETED";
-  if (filter === "pending") return s === "PENDING" || s === "AUTHORIZED";
-  if (filter === "failed") return s === "FAILED";
-  if (filter === "paid") return s === "PAID" || s === "SUCCEEDED";
-  if (filter === "refunded") return s === "REFUNDED";
-  return true;
-}
-
 function matchesMethod(paymentType: RiderPayment["paymentType"], filter: RiderMethodFilter) {
-  if (filter === "all") return true;
-  if (filter === "card") return paymentType === "CARD";
-  if (filter === "cash") return paymentType === "CASH";
-  if (filter === "unknown") return paymentType === "UNKNOWN";
-  return true;
-}
-
-function matchesDriverMethod(
-  paymentType: DriverTransaction["paymentType"],
-  filter: DriverMethodFilter
-) {
   if (filter === "all") return true;
   if (filter === "card") return paymentType === "CARD";
   if (filter === "cash") return paymentType === "CASH";
@@ -623,27 +566,11 @@ function matchesRiderQuery(p: RiderPayment, q: string) {
     p.ride?.destinationCity || "",
     p.ride?.id || "",
     p.status || "",
+    p.cancellationState || p.cancellationFeeState ? "cancelled canceled cancellation authorization" : "",
+    p.originalRidePaymentType || "",
     p.paymentType || "",
     p.paymentMethod?.brand || "",
     p.paymentMethod?.last4 || "",
-  ]
-    .join(" ")
-    .toLowerCase();
-
-  return hay.includes(s);
-}
-
-function matchesDriverQuery(t: DriverTransaction, q: string) {
-  const s = q.trim().toLowerCase();
-  if (!s) return true;
-
-  const hay = [
-    t.ride?.originCity || "",
-    t.ride?.destinationCity || "",
-    t.ride?.id || "",
-    t.rideId || "",
-    t.status || "",
-    t.paymentType || "",
   ]
     .join(" ")
     .toLowerCase();
@@ -656,7 +583,7 @@ function buildRiderPaymentGroups(payments: RiderPayment[]): RiderPaymentGroup[] 
 
   for (const p of payments) {
     const key = p.ride?.id || `ungrouped_${p.id}`;
-    const rowDate = new Date(p.createdAt).getTime();
+    const rowDate = new Date(riderBillingDate(p)).getTime();
 
     if (!map.has(key)) {
       map.set(key, {
@@ -673,152 +600,111 @@ function buildRiderPaymentGroups(payments: RiderPayment[]): RiderPaymentGroup[] 
 
   return Array.from(map.values())
     .map((group) => {
-      group.rows.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      group.rows.sort((a, b) => new Date(riderBillingDate(b)).getTime() - new Date(riderBillingDate(a)).getTime());
       return group;
     })
     .sort((a, b) => b.sortAt - a.sortAt);
 }
 
-function RefundedDriverDetails({ t }: { t: DriverTransaction }) {
-  const refundAmountCents = safeCents(t.refundAmountCents);
+const feeKinds = ["HDRIVEN usage fee", "Stripe processing (cancellation)", "Stripe processing (refund)"] as const;
+const treatments = ["Offset against eligible payout earnings", "Deducted from cancellation fee",
+  "Pending confirmation", "Requires review"] as const;
 
-  if (t.settlementType !== "CASH_PRESERVED") {
-    return (
-      <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm text-slate-700">
-        <p className="font-semibold">Refund recorded</p>
-        <p className="mt-2">Refund amount: {money(refundAmountCents, "USD")}</p>
-        {t.refundIssuedAt ? (
-          <p>Recorded: {new Date(t.refundIssuedAt).toLocaleString()}</p>
-        ) : null}
-        <p className="mt-2">Settlement: {payoutEligibilityLabel(t)}</p>
-        <p>Recorded ride net before dispute fees: {money(t.netAmountCents, "USD")}</p>
-        <p className="mt-2 text-xs text-slate-600">
-          Cash preservation has not been confirmed for this refund.
-          Refer to the settlement and bank payout eligibility above.
-        </p>
-      </div>
-    );
+type Fee = {
+  source: DriverTransaction | CancellationCompensationRow;
+  key: string;
+  rideId: string;
+  date: Date;
+  route: string;
+  method: string;
+  kind: typeof feeKinds[number];
+  treatment: typeof treatments[number];
+  cents: number;
+};
+
+function driverFees(transactions: DriverTransaction[], cancellations: CancellationCompensationRow[]) {
+  const rows: Fee[] = [];
+  for (const t of transactions) {
+    const date = new Date(t.ride?.tripCompletedAt || t.ride?.departureTime || t.createdAt);
+    if (Number.isNaN(date.getTime())) continue;
+    const base = { source: t, rideId: t.rideId, date, route: driverRouteLabel(t), method: t.paymentType };
+    const treatment = t.cardPaymentAttention === "REVIEW_REQUIRED" ? treatments[3]
+      : t.cardPaymentAttention === "PENDING" || t.status === "PENDING" ? treatments[2]
+      : t.payoutEligible || t.settlementType === "CASH_COLLECTED" || t.settlementType === "CASH_PRESERVED"
+        ? treatments[0] : treatments[3];
+    const usage = safeCents(t.serviceFeeCents);
+    const dispute = safeCents(t.driverDisputeFeeCents);
+    if (usage) rows.push({ ...base, key: "usage:" + t.id, kind: feeKinds[0], cents: usage, treatment });
+    if (dispute) rows.push({ ...base, key: "dispute:" + t.id, kind: feeKinds[2], cents: dispute,
+      treatment: treatments[0] });
   }
+  for (const c of cancellations) {
+    const date = new Date(c.cancelledAt);
+    const cents = cancellationHistoryTotals([c]).processingCents;
+    if (!cents || Number.isNaN(date.getTime())) continue;
+    rows.push({ source: c, key: "processing:" + c.rideId, rideId: c.rideId, date,
+      route: c.originCity + " → " + c.destinationCity, method: c.originalPaymentType,
+      kind: feeKinds[1], cents, treatment: c.payoutState === "REVIEW_REQUIRED" ? treatments[3] : treatments[1] });
+  }
+  return rows.sort((a, b) => b.date.getTime() - a.date.getTime());
+}
 
-  const originalGrossAmountCents = safeCents(
-    t.originalGrossAmountCents ?? t.grossAmountCents
-  );
-
-  const originalServiceFeeCents = safeCents(
-    t.originalServiceFeeCents ?? t.serviceFeeCents
-  );
-
-  const originalNetAmountCents = safeCents(
-    t.originalNetAmountCents ?? t.netAmountCents
-  );
-
-  const driverDisputeFeeCents = safeCents(
-    t.driverDisputeFeeCents
-  );
-
-  const netAfterDisputeFeeCents = safeCents(
-    t.netAfterDisputeFeeCents ??
-      Math.max(
-        0,
-        originalNetAmountCents - driverDisputeFeeCents
-      )
-  );
-
-  const recordedFallbackChargeCents =
-    typeof t.recordedFallbackCardAmountCents === "number" &&
-    Number.isFinite(t.recordedFallbackCardAmountCents) &&
-    t.recordedFallbackCardAmountCents > 0
-      ? safeCents(t.recordedFallbackCardAmountCents)
-      : null;
-
-  const netCardResultCents =
-    recordedFallbackChargeCents !== null &&
-    refundAmountCents >= 0 &&
-    refundAmountCents <= recordedFallbackChargeCents
-      ? recordedFallbackChargeCents - refundAmountCents
-      : null;
-
+function FeeDetails({ fee }: { fee: Fee }) {
+  const source = fee.source;
+  const fields: [string, string][] = [];
+  const amount = (value?: number | null) => value == null ? "Unavailable" : money(value, "USD");
+  if ("cancelledAt" in source) {
+    fields.push(
+      ["Cancellation fee", amount(source.feeAmountCents)],
+      ["Stripe processing", amount(source.processorFeeCents)],
+      ["Driver earnings", amount(source.netAmountCents)],
+      ["Weekly payout", cancellationPayoutLabel(source)]
+    );
+    if (source.payoutWeekKey) fields.push(["Payout week", source.payoutWeekKey]);
+  } else {
+    fields.push(
+      ["Gross earnings", amount(source.grossAmountCents)],
+      ["HDRIVEN usage fee", amount(source.serviceFeeCents)],
+      ["Stripe processing (refund)", amount(source.driverDisputeFeeCents)],
+      ["Net after refund processing", amount(source.netAfterDisputeFeeCents)],
+      ["Transaction status", source.status]
+    );
+    if (source.refundIssued) fields.push(["Refund amount", amount(source.refundAmountCents)]);
+    if (source.exclusionReason) fields.push(["Payout note", source.exclusionReason]);
+  }
   return (
-    <div className="mt-3 rounded-xl border border-emerald-200 bg-emerald-50 p-3">
-      <div className="flex flex-wrap items-center gap-2">
-        {smallPill("good", "Refund recorded")}
-        {t.refundIssuedAt ? (
-          <span className="text-xs text-emerald-800">
-            Issued: {new Date(t.refundIssuedAt).toLocaleString()}
-          </span>
-        ) : null}
-      </div>
-
-      <div className="mt-3 grid gap-3 md:grid-cols-2">
-        <div className="rounded-lg border border-emerald-200 bg-white/80 p-3">
-          <p className="text-[11px] font-semibold uppercase tracking-wide text-emerald-800">
-            Card reversal view
-          </p>
-
-          <div className="mt-2 space-y-1 text-sm text-slate-700">
-          <div className="flex items-center justify-between">
-            <span>Recorded fallback charge</span>
-
-            <span className="font-medium">
-              {recordedFallbackChargeCents !== null
-                ? money(recordedFallbackChargeCents, "USD")
-                : "Not available"}
-            </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span>Refund after dispute</span>
-              <span className="font-medium">-{money(refundAmountCents, "USD")}</span>
-            </div>
-            <div className="flex items-center justify-between border-t border-emerald-200 pt-2">
-              <span className="font-semibold">
-                Net card charge after refund
-              </span>
-
-              <span className="font-semibold">
-                {netCardResultCents !== null
-                  ? money(netCardResultCents, "USD")
-                  : "Requires review"}
-              </span>
-            </div>
+    <div className="space-y-3 rounded-xl bg-slate-50 p-4">
+      <p className="font-medium text-slate-900">{fee.kind} · {amount(fee.cents)}</p>
+      <dl className="grid grid-cols-2 gap-4 md:grid-cols-4">
+        {fields.map(([label, value]) => (
+          <div key={label}>
+            <dt className="text-xs text-slate-600">{label}</dt>
+            <dd className="mt-1 font-medium tabular-nums text-slate-900">{value}</dd>
           </div>
-        </div>
-
-        <div className="rounded-lg border border-emerald-200 bg-white/80 p-3">
-          <p className="text-[11px] font-semibold uppercase tracking-wide text-emerald-800">
-            Driver accounting view
-          </p>
-
-          <div className="mt-2 space-y-1 text-sm text-slate-700">
-            <div className="flex items-center justify-between">
-              <span>Ride value kept as cash preserved</span>
-              <span className="font-medium">{money(originalGrossAmountCents, "USD")}</span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span>Normal platform fee</span>
-              <span className="font-medium">{money(originalServiceFeeCents, "USD")}</span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span>Driver earnings before dispute fee</span>
-              <span className="font-medium">{money(originalNetAmountCents, "USD")}</span>
-            </div>
-            <div className="flex items-center justify-between text-rose-700">
-              <span>Driver dispute fee</span>
-              <span className="font-medium">-{money(driverDisputeFeeCents, "USD")}</span>
-            </div>
-            <div className="flex items-center justify-between border-t border-emerald-200 pt-2">
-              <span className="font-semibold">Net after dispute fee</span>
-              <span className="font-semibold">{money(netAfterDisputeFeeCents, "USD")}</span>
-            </div>
-          </div>
-        </div>
+        ))}
+      </dl>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+        <span>Ride ID: {fee.rideId}</span>
+        <Link className="font-medium text-blue-700 underline" href={`/driver/rides/${encodeURIComponent(fee.rideId)}`}>
+          View ride
+        </Link>
       </div>
-
-      <p className="mt-3 text-xs text-slate-600">
-        Rider-favored dispute reversed the fallback card charge. The ride remains cash-preserved,
-        but a separate dispute fee is deducted from the driver.
-      </p>
     </div>
   );
+}
+
+function exportFees(rows: Fee[]) {
+  const cells = [["Ride date (UTC)", "Ride ID", "Route", "Ride method", "Fee", "Treatment", "Amount (USD)"],
+    ...rows.map(f => [f.date.toISOString(), f.rideId, f.route, f.method, f.kind, f.treatment, (f.cents / 100).toFixed(2)])];
+  const csv = cells.map(row => row.map((v, i) => {
+    const value = i !== 6 && /^\s*[=+@-]/.test(v) ? "'" + v : v;
+    return '"' + value.replace(/"/g, '""') + '"';
+  }).join(",")).join("\r\n");
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8" }));
+  link.download = "HDRIVEN-driver-fees.csv";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
 
 export default function AccountBillingPage() {
@@ -835,9 +721,9 @@ export default function AccountBillingPage() {
   const [error, setError] = useState<string | null>(null);
 
   const [allRiderPayments, setAllRiderPayments] = useState<RiderPayment[]>([]);
+  const [billingRevision, setBillingRevision] = useState(0);
   const [driverBilling, setDriverBilling] = useState<DriverApiResponse | null>(null);
   const [meMembership, setMeMembership] = useState<any>(null);
-  const [expandedDriverRowId, setExpandedDriverRowId] = useState<string | null>(null);
 
   const [range, setRange] = useState<RiderRange>("30d");
   const [statusFilter, setStatusFilter] = useState<RiderStatusFilter>("all");
@@ -849,10 +735,9 @@ export default function AccountBillingPage() {
   const [to, setTo] = useState(() => yyyyMmDd(new Date()));
 
   const [driverRange, setDriverRange] = useState<DriverRange>("30d");
-  const [driverStatusFilter, setDriverStatusFilter] =
-    useState<DriverStatusFilter>("all");
-  const [driverMethodFilter, setDriverMethodFilter] =
-    useState<DriverMethodFilter>("all");
+  const [expandedFee, setExpandedFee] = useState<string | null>(null);
+  const [feeKind, setFeeKind] = useState("All");
+  const [treatment, setTreatment] = useState("All");
   const [driverQ, setDriverQ] = useState("");
   const [driverFrom, setDriverFrom] = useState(() =>
     yyyyMmDd(new Date(new Date().setDate(new Date().getDate() - 29)))
@@ -931,15 +816,15 @@ export default function AccountBillingPage() {
     return () => {
       cancelled = true;
     };
-  }, [session, status, role, router, callbackUrl, showRider, showDriver, showBothSections]);
+  }, [session, status, role, router, callbackUrl, showRider, showDriver, showBothSections, billingRevision]);
 
   const visibleRiderPayments = useMemo(() => {
     return allRiderPayments.filter((p) => {
-      const rowDate = new Date(p.createdAt);
+      const rowDate = new Date(riderBillingDate(p));
       if (Number.isNaN(rowDate.getTime())) return false;
 
       if (!matchesRange(rowDate, range, from, to)) return false;
-      if (!matchesRiderStatus(p.status, statusFilter)) return false;
+      if (!matchesRiderStatus(p, statusFilter)) return false;
       if (!matchesMethod(p.paymentType, methodFilter)) return false;
       if (!matchesRiderQuery(p, q)) return false;
 
@@ -953,20 +838,22 @@ export default function AccountBillingPage() {
       0
     );
 
-    const uniqueRideIds = new Set(
-      visibleRiderPayments.map(
-        (p) => p.ride?.id || `ungrouped_${p.id}`
-      )
-    );
+    const nonCancelledPayments = visibleRiderPayments.filter(p => !isCancelledRiderRide(p));
+    const uniqueRideIds = new Set(nonCancelledPayments.map(p => p.ride?.id || `ungrouped_${p.id}`));
+    const cancelledRideCount = new Set(visibleRiderPayments.filter(isCancelledRiderRide).map(p => p.ride!.id)).size;
+    const nonCancelledTotalCents = nonCancelledPayments.reduce((sum, p) => sum + riderTotalCharged(p), 0);
 
     const reviewCount = visibleRiderPayments.filter(
       (p) =>
         Boolean(p.accountingReviewReason) ||
+        p.cancellationState === "REVIEW_REQUIRED" ||
         p.netAmountCents == null
     ).length;
 
     return {
       count: uniqueRideIds.size,
+      cancelledRideCount,
+      nonCancelledTotalCents,
       totalAmountCents,
       reviewCount,
     };
@@ -976,101 +863,17 @@ export default function AccountBillingPage() {
     return buildRiderPaymentGroups(visibleRiderPayments);
   }, [visibleRiderPayments]);
 
-  const driverUi = useMemo(() => {
-    if (!driverBilling || !driverBilling.ok) return null;
-
-    return {
-      serviceFees: driverBilling.serviceFees,
-      earningsSummary: driverBilling.earningsSummary,
-      transactions: driverBilling.transactions,
-      payouts: driverBilling.payouts,
-      membershipCharges: driverBilling.membershipCharges,
-    };
-  }, [driverBilling]);
-
-  const visibleDriverTransactions = useMemo(() => {
+  const driverUi = driverBilling?.ok ? driverBilling : null;
+  const fees = useMemo(() => {
     if (!driverUi) return [];
-
-    return driverUi.transactions.filter((t) => {
-      const rowDate = new Date(
-        t.ride?.tripCompletedAt ||
-        t.ride?.departureTime ||
-        t.createdAt
-      );
-      if (Number.isNaN(rowDate.getTime())) return false;
-
-      if (!matchesRange(rowDate, driverRange, driverFrom, driverTo)) return false;
-      // Keep the two display rows together so summaries remain ride-based.
-      const matchesStatusAndMethod = splitCashPreservedRefund(t)
-        ? (
-            matchesDriverStatus("COMPLETED", driverStatusFilter) &&
-            matchesDriverMethod("CASH", driverMethodFilter)
-          ) || (
-            matchesDriverStatus("REFUNDED", driverStatusFilter) &&
-            matchesDriverMethod("CARD", driverMethodFilter)
-          )
-        : matchesDriverStatus(t.status, driverStatusFilter) &&
-          matchesDriverMethod(t.paymentType, driverMethodFilter);
-      if (!matchesStatusAndMethod) return false;
-      if (!matchesDriverQuery(t, driverQ)) return false;
-
-      return true;
-    });
-  }, [
-    driverUi,
-    driverRange,
-    driverFrom,
-    driverTo,
-    driverStatusFilter,
-    driverMethodFilter,
-    driverQ,
-  ]);
-
-  const filteredDriverSummary = useMemo(() => {
-    const grossAmountCents = visibleDriverTransactions.reduce(
-      (sum, t) => sum + (t.grossAmountCents || 0),
-      0
+    const query = driverQ.trim().toLowerCase();
+    return driverFees(driverUi.transactions, driverUi.cancellationCompensation ?? []).filter(f =>
+      matchesRange(f.date, driverRange, driverFrom, driverTo) &&
+      (feeKind === "All" || feeKind === f.kind) &&
+      (treatment === "All" || treatment === f.treatment) &&
+      [f.route, f.rideId].some(v => v.toLowerCase().includes(query))
     );
-    const serviceFeeCents = visibleDriverTransactions.reduce(
-      (sum, t) => sum + (t.serviceFeeCents || 0),
-      0
-    );
-    const netAmountCents = visibleDriverTransactions.reduce(
-      (sum, t) => sum + (t.netAmountCents || 0),
-      0
-    );
-    const refundFeeChargedToDriverCents = visibleDriverTransactions.reduce(
-      (sum, t) => sum + safeCents(t.driverDisputeFeeCents),
-      0
-    );
-    const netAfterDisputeFeeCents = visibleDriverTransactions.reduce(
-      (sum, t) => sum + safeCents(t.netAfterDisputeFeeCents ?? t.netAmountCents),
-      0
-    );
-
-    const pendingNetAmountCents = visibleDriverTransactions
-      .filter((t) => t.payoutEligible)
-      .reduce((sum, t) => sum + (t.netAmountCents || 0), 0);
-
-    return {
-      rideCount: visibleDriverTransactions.length,
-      grossAmountCents,
-      serviceFeeCents,
-      netAmountCents,
-      pendingNetAmountCents,
-      refundFeeChargedToDriverCents,
-      netAfterDisputeFeeCents,
-    };
-  }, [visibleDriverTransactions]);
-
-  const totalPaidOut = useMemo(() => {
-    if (!driverUi) return 0;
-
-    return driverUi.payouts.reduce((sum, p) => {
-      const s = String(p.status || "").toUpperCase();
-      return s === "PAID" ? sum + (p.amountCents || 0) : sum;
-    }, 0);
-  }, [driverUi]);
+  }, [driverUi, driverQ, driverRange, driverFrom, driverTo, feeKind, treatment]);
 
   const m = membershipUi(meMembership);
 
@@ -1080,7 +883,8 @@ export default function AccountBillingPage() {
         <header className="space-y-2">
           <h1 className="text-2xl font-semibold text-slate-900">Account billing</h1>
           <p className="text-sm text-slate-600">
-            Ride payments, saved cards, membership charges, and driver earnings.
+            {role === "DRIVER" ? "Membership, saved cards, platform usage fees and other deductions."
+              : "Ride payments, saved cards and membership charges."}
           </p>
         </header>
 
@@ -1116,8 +920,9 @@ export default function AccountBillingPage() {
                   <h2 className="text-sm font-semibold text-slate-900">Membership</h2>
                   <p className="mt-1 text-sm text-slate-600">Status: {badge(m.tone, m.label)}</p>
                   <p className="mt-2 text-xs text-slate-500">
-                    If your membership is expired, you won’t be able to request rides until you
-                    activate a plan.
+                    {role === "DRIVER"
+                      ? "Manage your driver membership and review renewal settings."
+                      : "If your membership is expired, you won’t be able to request rides until you activate a plan."}
                   </p>
                 </div>
 
@@ -1139,21 +944,24 @@ export default function AccountBillingPage() {
               </div>
             </section>
 
+            {showRider && <CancellationFeeBilling onPaymentUpdated={() => setBillingRevision(n => n + 1)} />}
+
             {(showRider || showBothSections) && (
               <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
                 <div>
                   <h2 className="text-sm font-semibold text-slate-900">Ride payments</h2>
-                  <p className="text-xs text-slate-500">Your recent ride charges.</p>
+                  <p className="text-xs text-slate-500">Recorded ride payments, cancellation fees and card authorizations. Cancellation entries use the recorded cancellation date. Total includes verified cancellation charges once. Rides without payment records are available in the <Link href="/rider/portal" className="underline">Rider portal</Link>.</p>
                 </div>
 
                 <div className="grid gap-3 lg:grid-cols-4">
                   <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
                     <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                      Rides shown
+                      Non-cancelled rides shown
                     </p>
                     <p className="mt-2 text-xl font-semibold text-slate-900">
                       {riderSummary.count}
                     </p>
+                    <p className="mt-1 text-xs text-slate-500">{riderSummary.cancelledRideCount} cancelled ride(s) with payment records</p>
                   </div>
 
                   <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
@@ -1174,11 +982,11 @@ export default function AccountBillingPage() {
 
                   <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
                     <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                      Average ride
+                      Average non-cancelled ride
                     </p>
                     <p className="mt-2 text-xl font-semibold text-slate-900">
                       {riderSummary.count > 0
-                        ? money(Math.round(riderSummary.totalAmountCents / riderSummary.count), "USD")
+                        ? money(Math.round(riderSummary.nonCancelledTotalCents / riderSummary.count), "USD")
                         : money(0, "USD")}
                     </p>
                   </div>
@@ -1236,6 +1044,7 @@ export default function AccountBillingPage() {
                     >
                       <option value="all">All</option>
                       <option value="succeeded">Succeeded</option>
+                      <option value="cancelled">Cancelled</option>
                       <option value="completed">Completed</option>
                       <option value="failed">Failed</option>
                       <option value="refunded">Refunded</option>
@@ -1340,24 +1149,34 @@ export default function AccountBillingPage() {
                                 <tr
                                   key={p.id}
                                   className={
-                                    isRefundRow(p)
+                                    isRefundRow(p) || p.cancellationState || p.cancellationFeeState
                                       ? "border-t border-slate-100 bg-rose-50/40"
                                       : "border-t border-slate-100"
                                   }
                                 >
                                   <td className="px-4 py-2 text-slate-700">
-                                    {new Date(p.createdAt).toLocaleDateString()}
+                                    {new Date(riderBillingDate(p)).toLocaleDateString()}
+                                    {p.authorizationCanceledAt || p.cancellationFeeState ? <div className="text-xs text-slate-500">Cancellation date</div> : null}
                                   </td>
                                   <td className="px-4 py-2 text-slate-700">
                                     <div>{riderRouteLabel(p)}</div>
-                                    <div className="mt-1 text-xs text-slate-500">
-                                      Base {money(safeCents(p.baseFareCents), p.currency)} · Tip {money(safeCents(p.tipCents), p.currency)}
-                                      {typeof p.tipPercent === "number" ? ` (${p.tipPercent}%)` : ""} ·
-                                      Discount {money(safeCents(p.discountCents), p.currency)} ·
-                                      Fee {money(safeCents(p.convenienceFeeCents), p.currency)}
-                                    </div>
-                                  </td>                                  
-                                  <td className="px-4 py-2">{statusPill(p.status)}</td>
+                                    {p.cancellationFeeState ? (
+                                      <div className="mt-1 text-xs text-slate-500">Original ride: {p.originalRidePaymentType} | Cancellation fee: {money(safeCents(p.cancellationFeeCents), p.currency)}</div>
+                                    ) : p.cancellationState && (p.authorizationAmountCents != null || p.status === "CANCELED" || p.status === "AUTHORIZED" || p.status === "PENDING" || p.status === "FAILED") ? (
+                                      <div className="mt-1 space-y-1 text-xs text-slate-500">
+                                        {p.estimatedFareCents != null ? <div>Recorded estimate (not a charge): {money(p.estimatedFareCents, p.currency)}</div> : null}
+                                        {p.authorizationAmountCents != null ? <div>{p.cancellationState === "AUTHORIZATION_CANCELED" ? "Recorded authorization" : "Recorded card amount (not a confirmed charge)"}: {money(p.authorizationAmountCents, p.currency)}</div> : null}
+                                      </div>
+                                    ) : (
+                                      <div className="mt-1 text-xs text-slate-500">
+                                        Base {money(safeCents(p.baseFareCents), p.currency)} · Tip {money(safeCents(p.tipCents), p.currency)}
+                                        {typeof p.tipPercent === "number" ? ` (${p.tipPercent}%)` : ""} ·
+                                        Discount {money(safeCents(p.discountCents), p.currency)} ·
+                                        Fee {money(safeCents(p.convenienceFeeCents), p.currency)}
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td className="px-4 py-2">{statusPill(p.cancellationFeeState ? "CANCELED" : p.status)}</td>
                                   <td className="px-4 py-2 text-slate-700">{methodLabel(p)}</td>
                                   <td className="px-4 py-2 text-slate-700">
                                     {finalPaymentLabel(p, group)}
@@ -1365,7 +1184,7 @@ export default function AccountBillingPage() {
                                   <td className="px-4 py-2 text-right font-medium text-slate-900">
                                     {p.netAmountCents == null ? (
                                       <span className="text-xs text-amber-700">
-                                        Requires review
+                                        {p.cancellationFeeState === "PENDING" ? "Pending" : "Requires review"}
                                       </span>
                                     ) : (
                                       money(riderTotalCharged(p), p.currency)
@@ -1400,7 +1219,7 @@ export default function AccountBillingPage() {
                             <td className="px-4 py-3 text-slate-500" colSpan={5}>
                               <span className="font-semibold text-slate-800">Total</span>
                               <span className="ml-2 text-xs">
-                                ({riderSummary.count} {riderSummary.count === 1 ? "ride" : "rides"})
+                                ({riderSummary.count} non-cancelled, {riderSummary.cancelledRideCount} cancelled ride(s) with payment records)
                               </span>
                             </td>
                             <td className="px-4 py-3 text-right font-semibold text-slate-900">
@@ -1418,88 +1237,20 @@ export default function AccountBillingPage() {
             {(showDriver || showBothSections) && (
               <>
                 <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-                  <div>
-                    <h2 className="text-sm font-semibold text-slate-900">Driver earnings</h2>
-                    <p className="text-xs text-slate-500">
-                      Platform fees, your earned amount, payout status, and dispute fee adjustments.
-                    </p>
-                  </div>
-
-                  <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-5">
-                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
-                      <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                        Platform fees
-                      </p>
-                      <p className="mt-2 text-xl font-semibold text-slate-900">
-                        {money(filteredDriverSummary.serviceFeeCents, "USD")}
-                      </p>
-                      <p className="mt-1 text-[11px] text-slate-500">
-                        {filteredDriverSummary.rideCount
-                          ? `From ${filteredDriverSummary.rideCount} rides`
-                          : "No ride transactions yet"}
-                      </p>
-                    </div>
-
-                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
-                      <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                        Your earnings
-                      </p>
-                      <p className="mt-2 text-xl font-semibold text-slate-900">
-                        {money(filteredDriverSummary.netAmountCents, "USD")}
-                      </p>
-                      <p className="mt-1 text-[11px] text-slate-500">Before dispute fee deduction</p>
-                    </div>
-
-                    <div className="rounded-xl border border-rose-200 bg-rose-50 p-4">
-                      <p className="text-xs font-medium uppercase tracking-wide text-rose-600">
-                        Dispute fees
-                      </p>
-                      <p className="mt-2 text-xl font-semibold text-rose-700">
-                        -{money(filteredDriverSummary.refundFeeChargedToDriverCents, "USD")}
-                      </p>
-                      <p className="mt-1 text-[11px] text-rose-600">
-                        Charged to driver on rider-favored refunded cash-preserved disputes
-                      </p>
-                    </div>
-
-                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
-                      <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                        Net after dispute fees
-                      </p>
-                      <p className="mt-2 text-xl font-semibold text-slate-900">
-                        {money(filteredDriverSummary.netAfterDisputeFeeCents, "USD")}
-                      </p>
-                      <p className="mt-1 text-[11px] text-slate-500">
-                        Earnings after dispute-fee deduction
-                      </p>
-                    </div>
-
-                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
-                      <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                        Paid out
-                      </p>
-                      <p className="mt-2 text-xl font-semibold text-slate-900">
-                        {money(totalPaidOut, "USD")}
-                      </p>
-                      <p className="mt-1 text-[11px] text-slate-500">
-                        {driverUi?.payouts.length
-                          ? `${driverUi.payouts.length} payout records`
-                          : "No payout records yet"}
-                      </p>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <h2 className="font-semibold text-slate-900">Driver fees and deductions</h2>
+                    <div className="flex gap-4 text-sm">
+                      <Link className="underline" href="/driver/payments">Earnings</Link>
+                      <Link className="underline" href="/driver/payouts">Payouts</Link>
+                      <button className="underline disabled:opacity-50" type="button" disabled={!fees.length}
+                        onClick={() => exportFees(fees)}>Export CSV</button>
                     </div>
                   </div>
-                </section>
-
-                <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-                  <div>
-                    <h2 className="text-sm font-semibold text-slate-900">Ride earnings</h2>
-                    <p className="text-xs text-slate-500">
-                      Gross fare, platform fee, your net earnings, and settlement method.
-                      Cash-preserved refunds show two linked entries. Filters apply to
-                      the ride group using the ride date, and both entries remain together.
-                    </p>
-                  </div>
-
+                  <p className="text-sm text-slate-600">
+                    HDRIVEN platform usage fees reduce eligible payout earnings for both CARD and CASH rides.
+                    CARD earnings already include the deduction. CASH fees reduce the weekly transfer.
+                    Check Payouts for settlement details.
+                  </p>
                   <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-5">
                     <div>
                       <label className="mb-1 block text-[11px] font-medium uppercase tracking-wide text-slate-500">
@@ -1520,44 +1271,17 @@ export default function AccountBillingPage() {
                       </select>
                     </div>
 
-                    <div>
-                      <label className="mb-1 block text-[11px] font-medium uppercase tracking-wide text-slate-500">
-                        Status
+                    {[
+                      { label: "Fee category", options: feeKinds, value: feeKind, change: setFeeKind },
+                      { label: "Treatment", options: treatments, value: treatment, change: setTreatment },
+                    ].map(field => (
+                      <label key={field.label} className="text-xs text-slate-600">{field.label}
+                        <select className="mt-1 block w-full rounded-lg border border-slate-300 p-2 text-sm"
+                          value={field.value} onChange={e => field.change(e.target.value)}>
+                          {["All", ...field.options].map(v => <option key={v}>{v}</option>)}
+                        </select>
                       </label>
-                      <select
-                        value={driverStatusFilter}
-                        onChange={(e) =>
-                          setDriverStatusFilter(e.target.value as DriverStatusFilter)
-                        }
-                        className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                      >
-                        <option value="all">All</option>
-                        <option value="completed">Completed</option>
-                        <option value="refunded">Refunded</option>
-                        <option value="pending">Pending</option>
-                        <option value="failed">Failed</option>
-                        <option value="paid">Paid</option>
-                      </select>
-                    </div>
-
-                    <div>
-                      <label className="mb-1 block text-[11px] font-medium uppercase tracking-wide text-slate-500">
-                        Method
-                      </label>
-                      <select
-                        value={driverMethodFilter}
-                        onChange={(e) =>
-                          setDriverMethodFilter(e.target.value as DriverMethodFilter)
-                        }
-                        className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                      >
-                        <option value="all">All</option>
-                        <option value="card">Card</option>
-                        <option value="cash">Cash</option>
-                        <option value="unknown">Unknown</option>
-                      </select>
-                    </div>
-
+                    ))}
                     <div>
                       <label className="mb-1 block text-[11px] font-medium uppercase tracking-wide text-slate-500">
                         Search route
@@ -1575,14 +1299,14 @@ export default function AccountBillingPage() {
                         type="button"
                         onClick={() => {
                           setDriverRange("30d");
-                          setDriverStatusFilter("all");
-                          setDriverMethodFilter("all");
+                          setExpandedFee(null);
+                          setFeeKind("All");
+                          setTreatment("All");
                           setDriverQ("");
                           setDriverFrom(
                             yyyyMmDd(new Date(new Date().setDate(new Date().getDate() - 29)))
                           );
                           setDriverTo(yyyyMmDd(new Date()));
-                          setExpandedDriverRowId(null);
                         }}
                         className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
                       >
@@ -1619,229 +1343,58 @@ export default function AccountBillingPage() {
                     </div>
                   ) : null}
 
-                  {!driverUi || visibleDriverTransactions.length === 0 ? (
-                    <p className="text-sm text-slate-500">
-                      No ride earnings match the current filters.
-                    </p>
-                  ) : (
-                    <div className="overflow-hidden rounded-xl border border-slate-200">
-                      <div className="overflow-auto">
-                        <table className="min-w-full text-sm">
-                          <thead className="bg-slate-50 text-xs uppercase text-slate-500">
-                            <tr>
-                              <th className="px-4 py-2 text-left">Date</th>
-                              <th className="px-4 py-2 text-left">Route</th>
-                              <th className="px-4 py-2 text-left">Status</th>
-                              <th className="px-4 py-2 text-left">Method</th>
-                              <th className="px-4 py-2 text-left">Settlement</th>
-                              <th className="px-4 py-2 text-right">Gross</th>
-                              <th className="px-4 py-2 text-right">Fee</th>
-                              <th className="px-4 py-2 text-right">Earnings / adjustment</th>
-                              <th className="px-4 py-2 text-right">Details</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {visibleDriverTransactions.map((t) => {
-                              const isExpanded = expandedDriverRowId === t.id;
-                              const hasRefundDetails = Boolean(
-                                t.refundIssued && safeCents(t.refundAmountCents) > 0
-                              );
-
-                              const splitCashRefund = splitCashPreservedRefund(t);
-                              const disputeFeeCents = safeCents(t.driverDisputeFeeCents);
-                              const recordedFallbackCents =
-                                typeof t.recordedFallbackCardAmountCents === "number" &&
-                                Number.isFinite(t.recordedFallbackCardAmountCents) &&
-                                t.recordedFallbackCardAmountCents > 0
-                                  ? t.recordedFallbackCardAmountCents
-                                  : null;
-
-                              return (
-                                <React.Fragment key={t.id}>
-                                  {splitCashRefund ? (
-                                    <tr className="border-t border-slate-100 bg-rose-50/40">
-                                      <td className="px-4 py-2 text-slate-700">
-                                        {t.refundIssuedAt
-                                          ? new Date(t.refundIssuedAt).toLocaleString()
-                                          : "Refund date not recorded"}
-                                      </td>
-                                      <td className="px-4 py-2 text-slate-700">
-                                        <div>{driverRouteLabel(t)}</div>
-                                        <div className="mt-1 text-xs text-slate-500">
-                                          Fallback card charge: {recordedFallbackCents !== null
-                                            ? money(recordedFallbackCents, "USD")
-                                            : "Not recorded"}
-                                        </div>
-                                        <div className="mt-1 text-xs text-emerald-700">
-                                          Refunded: {money(-safeCents(t.refundAmountCents), "USD")}
-                                        </div>
-                                      </td>
-                                      <td className="px-4 py-2">{statusPill("REFUNDED")}</td>
-                                      <td className="px-4 py-2 text-slate-700">CARD refund</td>
-                                      <td className="px-4 py-2">
-                                        {smallPill("muted", "Fallback charge reversed")}
-                                      </td>
-                                      <td className="px-4 py-2 text-right text-slate-400">—</td>
-                                      <td className="px-4 py-2 text-right text-slate-400">—</td>
-                                      <td className="px-4 py-2 text-right font-medium text-rose-700">
-                                        {money(-disputeFeeCents, "USD")}
-                                        <div className="mt-1 text-xs font-normal text-slate-500">
-                                          Dispute fee
-                                        </div>
-                                      </td>
-                                      <td className="px-4 py-2 text-right">
-                                        <button
-                                          type="button"
-                                          aria-expanded={isExpanded}
-                                          onClick={() =>
-                                            setExpandedDriverRowId((curr) =>
-                                              curr === t.id ? null : t.id
-                                            )
-                                          }
-                                          className="rounded-full border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                                        >
-                                          {isExpanded ? "Hide" : "View"}
-                                        </button>
-                                      </td>
-                                    </tr>
-                                  ) : null}
-                                  <tr className="border-t border-slate-100">
-                                    <td className="px-4 py-2 text-slate-700">
-                                      {t.ride?.tripCompletedAt
-                                        ? new Date(t.ride.tripCompletedAt).toLocaleString()
-                                        : `${new Date(
-                                            t.ride?.departureTime || t.createdAt
-                                          ).toLocaleDateString()} (legacy date)`}
-                                    </td>
-                                    <td className="px-4 py-2 text-slate-700">
-                                      {driverRouteLabel(t)}
-                                    </td>
-                                    <td className="px-4 py-2">
-                                      {statusPill(splitCashRefund ? "COMPLETED" : t.status)}
-                                    </td>
-                                    <td className="px-4 py-2 text-slate-700">
-                                      {splitCashRefund ? "CASH" : driverMethodLabel(t)}
-                                    </td>
-                                    <td className="px-4 py-2">
-                                      {t.payoutEligible
-                                        ? smallPill("good", payoutEligibilityLabel(t))
-                                        : smallPill("muted", payoutEligibilityLabel(t))}
-                                    </td>
-                                    <td className="px-4 py-2 text-right font-medium text-slate-900">
-                                      {money(t.grossAmountCents, "USD")}
-                                    </td>
-                                    <td className="px-4 py-2 text-right text-slate-700">
-                                      {money(t.serviceFeeCents, "USD")}
-                                    </td>
-                                    <td className="px-4 py-2 text-right font-medium text-slate-900">
-                                      {money(t.netAmountCents, "USD")}
-
-                                      {!splitCashRefund && disputeFeeCents > 0 ? (
-                                        <div className="mt-1 space-y-1 text-xs font-normal">
-                                          <div className="text-rose-700">
-                                            Dispute fee: -
-                                            {money(safeCents(t.driverDisputeFeeCents), "USD")}
-                                          </div>
-
-                                          <div className="font-medium text-slate-900">
-                                            After fee:{" "}
-                                            {typeof t.netAfterDisputeFeeCents === "number"
-                                              ? money(t.netAfterDisputeFeeCents, "USD")
-                                              : "Requires review"}
-                                          </div>
-                                        </div>
-                                      ) : null}
-                                    </td>
-                                    <td className="px-4 py-2 text-right">
-                                      {hasRefundDetails && !splitCashRefund ? (
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            setExpandedDriverRowId((curr) =>
-                                              curr === t.id ? null : t.id
-                                            )
-                                          }
-                                          className="rounded-full border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                                        >
-                                          {isExpanded ? "Hide" : "View"}
-                                        </button>
-                                      ) : (
-                                        <span className="text-xs text-slate-400">—</span>
-                                      )}
-                                    </td>
-                                  </tr>
-
-                                  {hasRefundDetails && isExpanded ? (
-                                    <tr className="border-t border-slate-100 bg-slate-50/40">
-                                      <td colSpan={9} className="px-4 py-4">
-                                        <RefundedDriverDetails t={t} />
-                                      </td>
-                                    </tr>
-                                  ) : null}
-                                </React.Fragment>
-                              );
-                            })}
-
-                            <tr className="border-t-2 border-slate-200 bg-slate-50">
-                              <td className="px-4 py-3 text-slate-500" colSpan={5}>
-                                <span className="font-semibold text-slate-800">Total</span>
-                                <span className="ml-2 text-xs">
-                                  ({filteredDriverSummary.rideCount}{" "}
-                                  {filteredDriverSummary.rideCount === 1 ? "ride" : "rides"})
-                                </span>
-                              </td>
-                              <td className="px-4 py-3 text-right font-semibold text-slate-900">
-                                {money(filteredDriverSummary.grossAmountCents, "USD")}
-                              </td>
-                              <td className="px-4 py-3 text-right font-semibold text-slate-900">
-                                {money(filteredDriverSummary.serviceFeeCents, "USD")}
-                              </td>
-                              <td className="px-4 py-3 text-right font-semibold text-slate-900">
-                                {money(filteredDriverSummary.netAfterDisputeFeeCents, "USD")}
-                              </td>
-                              <td className="px-4 py-3" />
-                            </tr>
-                          </tbody>
-                        </table>
+                  <dl className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                    {[...feeKinds, "Total fees"].map(label => (
+                      <div key={label} className="rounded-xl bg-slate-50 p-3">
+                        <dt className="text-xs text-slate-600">{label}</dt>
+                        <dd className="mt-1 text-lg font-semibold tabular-nums">
+                          {money(fees.reduce((sum, f) => sum + (label === "Total fees" || f.kind === label ? f.cents : 0), 0), "USD")}
+                        </dd>
                       </div>
-                    </div>
-                  )}
-                </section>
-
-                <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-                  <div>
-                    <h2 className="text-sm font-semibold text-slate-900">Payout history</h2>
-                    <p className="text-xs text-slate-500">Actual amounts paid out to the driver.</p>
-                  </div>
-
-                  {!driverUi || driverUi.payouts.length === 0 ? (
-                    <p className="text-sm text-slate-500">No payout records yet.</p>
-                  ) : (
-                    <div className="overflow-hidden rounded-xl border border-slate-200">
-                      <div className="overflow-auto">
-                        <table className="min-w-full text-sm">
-                          <thead className="bg-slate-50 text-xs uppercase text-slate-500">
-                            <tr>
-                              <th className="px-4 py-2 text-left">Date</th>
-                              <th className="px-4 py-2 text-left">Status</th>
-                              <th className="px-4 py-2 text-right">Amount</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {driverUi.payouts.map((p) => (
-                              <tr key={p.id} className="border-t border-slate-100">
-                                <td className="px-4 py-2 text-slate-700">
-                                  {new Date(p.createdAt).toLocaleDateString()}
-                                </td>
-                                <td className="px-4 py-2">{statusPill(p.status)}</td>
-                                <td className="px-4 py-2 text-right font-medium text-slate-900">
-                                  {money(p.amountCents, p.currency)}
+                    ))}
+                  </dl>
+                  <p className="text-xs text-slate-600">
+                    Totals use the ride or cancellation date and include estimates awaiting confirmation.
+                    Membership charges appear separately. These totals do not indicate a balance due.
+                  </p>
+                  {!fees.length ? <p className="text-sm">No fees match these filters.</p> : (
+                    <div className="overflow-x-auto rounded-xl border border-slate-200">
+                      <table className="w-full text-left text-sm">
+                        <thead className="bg-slate-50 text-xs text-slate-600">
+                          <tr>{["Ride date", "Route", "Ride method", "Fee", "Treatment", "Amount", "Details"].map(h =>
+                            <th key={h} className={h === "Amount" ? "p-3 text-right" : "p-3"}>{h}</th>)}</tr>
+                        </thead>
+                        <tbody>{fees.map(f => {
+                          const open = expandedFee === f.key;
+                          const panelId = "fee-" + encodeURIComponent(f.key);
+                          return (
+                            <React.Fragment key={f.key}>
+                              <tr className="border-t border-slate-100">
+                                <td className="p-3">{f.date.toLocaleString()}</td>
+                                <td className="p-3">{f.route}</td>
+                                <td className="p-3">{f.method}</td>
+                                <td className="p-3">{f.kind}</td>
+                                <td className="p-3 text-xs text-slate-600">{f.treatment}</td>
+                                <td className="p-3 text-right font-medium tabular-nums">{money(f.cents, "USD")}</td>
+                                <td className="p-3">
+                                  <button type="button" aria-expanded={open}
+                                    aria-controls={open ? panelId : undefined}
+                                    aria-label={`${open ? "Hide" : "Show"} details for ${f.kind}, ${f.route}, ${f.date.toLocaleString()}`}
+                                    onClick={() => setExpandedFee(open ? null : f.key)}
+                                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 focus-visible:ring-2 focus-visible:ring-blue-600">
+                                    {open ? "Hide" : "Details"}
+                                  </button>
                                 </td>
                               </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
+                              {open && (
+                                <tr id={panelId}>
+                                  <td colSpan={7} className="px-3 pb-3"><FeeDetails fee={f} /></td>
+                                </tr>
+                              )}
+                            </React.Fragment>
+                          );
+                        })}</tbody>
+                      </table>
                     </div>
                   )}
                 </section>

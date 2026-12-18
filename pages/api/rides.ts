@@ -6,6 +6,8 @@ import { prisma } from "../../lib/prisma";
 import { BookingStatus, PaymentType, RideStatus, UserRole } from "@prisma/client";
 import { membershipErrorMessage, requireTrialOrActive } from "@/lib/guardMembership";
 import { stripe } from "@/lib/stripe";
+import { createOrReplayRiderRequest, RiderRequestConflict } from "@/lib/rides/createOrReplayRiderRequest";
+import { BookingCancellationConsentError, getBookingCancellationPolicy, validateBookingCancellationConsent } from "@/lib/payments/rideCancellationBookingDisclosure";
 import type Stripe from "stripe";
 
 type ApiResponse =
@@ -257,7 +259,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
 
       // CARD RULES (your design)
       const isTrial = gate.ok && gate.state === "TRIAL";
-      const mustHaveCard = paymentType === PaymentType.CARD || (paymentType === PaymentType.CASH && isTrial);
+      const mustHaveCard = getBookingCancellationPolicy().enabled || paymentType === PaymentType.CARD || (paymentType === PaymentType.CASH && isTrial);
 
       if (mustHaveCard) {
         const cardGate = await findCardOnFile(riderId);
@@ -275,86 +277,17 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
           ? computeReceipt(totalPriceCents, cashDiscountBps)
           : { baseAmountCents: totalPriceCents, discountCents: 0, finalAmountCents: totalPriceCents };
 
-      const { ride, booking } = await prisma.$transaction(async (tx) => {
-        const ride = await tx.ride.upsert({
-          where: { clientRequestId },
-          update: {
-            riderId,
-            originCity,
-            originLat,
-            originLng,
-            destinationCity,
-            destinationLat,
-            destinationLng,
-            departureTime,
-            passengerCount,
-            distanceMiles,
-            totalPriceCents,
-            status: RideStatus.OPEN,
-          },
-          create: {
-            clientRequestId,
-            riderId,
-            originCity,
-            originLat,
-            originLng,
-            destinationCity,
-            destinationLat,
-            destinationLng,
-            departureTime,
-            passengerCount,
-            distanceMiles,
-            totalPriceCents,
-            status: RideStatus.OPEN,
-          },
-        });
+      const disclosure = validateBookingCancellationConsent(
+        getBookingCancellationPolicy(), paymentType, body.cancellationConsent, new Date()
+      );
 
-        const existingBooking = await tx.booking.findFirst({
-          where: { rideId: ride.id, riderId },
-          orderBy: { createdAt: "asc" as any },
-          select: { id: true },
-        });
-
-        if (!existingBooking) {
-          const booking = await tx.booking.create({
-            data: {
-              rideId: ride.id,
-              riderId,
-              status: BookingStatus.PENDING,
-
-              paymentType,
-              cashDiscountBps,
-
-              // If your schema has these fields, keep them. If not, remove them.
-              originalPaymentType: paymentType,
-              originalCashDiscountBps: cashDiscountBps,
-
-              paymentMethodId: null,
-              currency: "usd",
-
-              baseAmountCents: receipt.baseAmountCents,
-              discountCents: receipt.discountCents,
-              finalAmountCents: receipt.finalAmountCents,
-            } as any,
-          });
-
-          return { ride, booking };
-        }
-
-        const updated = await tx.booking.update({
-          where: { id: existingBooking.id },
-          data: {
-            paymentType,
-            cashDiscountBps,
-            currency: "usd",
-            baseAmountCents: receipt.baseAmountCents,
-            discountCents: receipt.discountCents,
-            finalAmountCents: receipt.finalAmountCents,
-          } as any,
-        });
-
-        return { ride, booking: updated };
-      });
+      const { ride, booking } = await prisma.$transaction((tx) =>
+        createOrReplayRiderRequest(tx, {
+          clientRequestId, riderId, originCity, originLat, originLng,
+          destinationCity, destinationLat, destinationLng, departureTime,
+          passengerCount, distanceMiles, totalPriceCents,
+        }, { paymentType, cashDiscountBps, ...receipt }, disclosure)
+      );
 
       return res.status(201).json({ ok: true, ride, booking });
     }
@@ -362,6 +295,9 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
     res.setHeader("Allow", "GET, POST");
     return res.status(405).json({ ok: false, error: "Method not allowed" });
   } catch (err: any) {
+    if (err instanceof BookingCancellationConsentError || err instanceof RiderRequestConflict) {
+      return res.status(409).json({ ok: false, error: err.message });
+    }
     console.error("[api/rides] unhandled error:", err);
     return res.status(500).json({
       ok: false,

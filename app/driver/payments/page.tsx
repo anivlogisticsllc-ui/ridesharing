@@ -2,6 +2,9 @@
 "use client";
 
 import Link from "next/link";
+import CancellationEarningsRow from "@/components/driver/CancellationEarningsRow";
+import { mergeDriverEarningsHistory, cancellationHistoryTotals, cancellationBankPayable } from "@/lib/payouts/driverEarningsHistory";
+import { type CancellationCompensationRow } from "@/lib/payouts/cancellationCompensation";
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { useSession } from "next-auth/react";
 import { useRouter } from "next/navigation";
@@ -37,6 +40,7 @@ type DriverTransaction = {
   settlementType: LedgerSettlementType;
   payoutEligible: boolean;
   exclusionReason: string | null;
+  cardPaymentAttention?: "PENDING" | "REVIEW_REQUIRED" | null;
 
   refundIssued: boolean;
   refundAmountCents: number;
@@ -101,6 +105,7 @@ type DriverBillingApi =
         excludedFromBankPayoutNetAmountCents: number;
       };
       transactions: DriverTransaction[];
+      cancellationCompensation?: CancellationCompensationRow[];
       weeklyPayouts: {
         key: string;
         weekStart: string;
@@ -140,6 +145,7 @@ type DriverBillingApi =
 
 type DateRangeFilter = "LAST_7" | "LAST_30" | "THIS_MONTH" | "THIS_YEAR" | "ALL";
 type SettlementFilter =
+  | "CANCELLATION_EARNINGS"
   | "ALL"
   | "CARD_PAYOUT"
   | "CASH_COLLECTED"
@@ -386,6 +392,20 @@ export default function DriverPaymentsPage() {
     });
   }, [data, dateRange, settlementFilter, payoutFilter, search]);
 
+  const visibleCancellationEarnings = useMemo(() => {
+    if (!data?.ok || !["ALL", "CANCELLATION_EARNINGS", "CARD_PAYOUT"].includes(settlementFilter)) return [];
+    return (data.cancellationCompensation ?? []).filter(r => {
+      if (payoutFilter === "BANK_PAYOUT_ONLY" && !cancellationBankPayable(r)) return false;
+      if (payoutFilter === "EXCLUDED_ONLY" && cancellationBankPayable(r)) return false;
+      const date = safeDate(r.cancelledAt);
+      return !!date && matchesDateRange(date, dateRange) &&
+        `${r.originCity} ${r.destinationCity} ${r.rideId}`.toLowerCase().includes(search.trim().toLowerCase());
+    });
+  }, [data, dateRange, search, settlementFilter, payoutFilter]);
+  const cancellationTotals = cancellationHistoryTotals(visibleCancellationEarnings);
+  const cancellationNetCents = cancellationTotals.netCents;
+  const earningsHistory = mergeDriverEarningsHistory(transactions, visibleCancellationEarnings);
+
   const summary = useMemo(() => {
     const grossAmountCents = transactions.reduce(
       (sum, t) => sum + t.grossAmountCents,
@@ -449,7 +469,7 @@ export default function DriverPaymentsPage() {
         <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
           <h1 className="text-xl font-semibold text-slate-900">Driver payments</h1>
           <p className="mt-2 text-sm text-slate-600">
-            Earnings ledger for completed rides and membership billing.
+            Earnings ledger for completed rides, cancellation earnings and membership billing.
           </p>
 
           <div className="mt-6 flex flex-wrap gap-2">
@@ -516,7 +536,8 @@ export default function DriverPaymentsPage() {
                 className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 shadow-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
               >
                 <option value="ALL">All</option>
-                <option value="CARD_PAYOUT">Card payout</option>
+                <option value="CARD_PAYOUT">Card payments</option>
+                <option value="CANCELLATION_EARNINGS">Cancellation earnings</option>
                 <option value="CASH_COLLECTED">Cash collected</option>
                 <option value="CASH_PRESERVED">Cash preserved</option>
                 <option value="REFUND_ADJUSTED">Refund adjusted</option>
@@ -563,49 +584,56 @@ export default function DriverPaymentsPage() {
           </div>
         </section>
 
-        <section className="grid gap-3 md:grid-cols-5">
+        <section className="grid gap-3 md:grid-cols-3 xl:grid-cols-6">
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
             <div className="text-xs font-medium uppercase tracking-wide text-slate-500">Rides shown</div>
             <div className="mt-2 text-2xl font-semibold text-slate-900">{summary.rideCount}</div>
+            <p className="mt-1 text-[11px] text-slate-500">{visibleCancellationEarnings.length} cancellation fee records</p>
           </div>
 
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
             <div className="text-xs font-medium uppercase tracking-wide text-slate-500">Gross</div>
-            <div className="mt-2 text-2xl font-semibold text-slate-900">{money(summary.grossAmountCents)}</div>
+            <div className="mt-2 text-2xl font-semibold text-slate-900">{money(summary.grossAmountCents + cancellationTotals.grossCents)}</div>
           </div>
 
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-            <div className="text-xs font-medium uppercase tracking-wide text-slate-500">Platform fee</div>
+            <div className="text-xs font-medium uppercase tracking-wide text-slate-500">HDRIVEN usage fee</div>
             <div className="mt-2 text-2xl font-semibold text-slate-900">{money(summary.serviceFeeCents)}</div>
           </div>
 
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-            <div className="text-xs font-medium uppercase tracking-wide text-slate-500">
-              Driver net
-            </div>
-
+            <div className="text-xs font-medium uppercase tracking-wide text-slate-500">Stripe processing</div>
             <div className="mt-2 text-2xl font-semibold text-slate-900">
-              {money(summary.netAfterDisputeFeeCents)}
+              {money(cancellationTotals.processingCents + summary.driverDisputeFeeCents)}
             </div>
-
-            <p className="mt-1 text-[11px] text-slate-500">
-              Before dispute fees: {money(summary.netAmountCents)}
-            </p>
-
-            {summary.driverDisputeFeeCents > 0 ? (
-              <p className="mt-1 text-[11px] text-rose-700">
-                Dispute fees: -{money(summary.driverDisputeFeeCents)}
-              </p>
-            ) : null}
+            <p className="mt-1 text-xs text-slate-600">Cancellations: {money(cancellationTotals.processingCents)}</p>
+            <p className="text-xs text-slate-600">Refunds: {money(summary.driverDisputeFeeCents)}</p>
           </div>
 
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
             <div className="text-xs font-medium uppercase tracking-wide text-slate-500">
-              Eligible card net
+              Total earnings
+            </div>
+
+            <div className="mt-2 text-2xl font-semibold text-slate-900">
+              {money(summary.netAfterDisputeFeeCents + cancellationNetCents)}
+            </div>
+
+            <p className="mt-1 text-[11px] text-slate-500">
+              Before refund processing costs: {money(summary.netAmountCents + cancellationNetCents)}
+              <span className="block">Cancellation earnings included: {money(cancellationNetCents)}</span>
+            </p>
+
+
+          </div>
+
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="text-xs font-medium uppercase tracking-wide text-slate-500">
+              Eligible card ride net
             </div>
             <div className="mt-2 text-2xl font-semibold text-slate-900">{money(summary.bankPayoutAmountCents)}</div>
             <p className="mt-1 text-[11px] text-slate-500">
-              Before cash fee offsets and dispute fees
+              Excludes cancellation earnings of {money(cancellationNetCents)}. Weekly transfers depend on the payout period, allocations, cash fee offsets and refund processing costs.
             </p>
             <p className="mt-1 text-[11px] text-slate-500">
               Excluded: {money(summary.excludedFromBankPayoutCents)}
@@ -614,13 +642,13 @@ export default function DriverPaymentsPage() {
         </section>
 
         <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-          <h2 className="text-sm font-semibold text-slate-900">Ride earnings</h2>
+          <h2 className="text-sm font-semibold text-slate-900">Ride and cancellation earnings</h2>
           <p className="mt-1 text-xs text-slate-500">
-            This page shows earnings accounting. Cash rides still count in earnings, but do not transfer to bank payout.
+            This page shows earnings accounting, including expected earnings pending payment confirmation. Completed cash rides count in earnings but do not transfer to bank payout. Stripe processing shows recorded driver deductions for cancellations and refunds. A dash means no separate deduction is shown. Costs are already reflected in total earnings.
           </p>
 
-          {transactions.length === 0 ? (
-            <p className="mt-4 text-sm text-slate-500">No driver transactions match the current filters.</p>
+          {earningsHistory.length === 0 ? (
+            <p className="mt-4 text-sm text-slate-500">No earnings match the current filters.</p>
           ) : (
             <div className="mt-4 overflow-hidden rounded-xl border border-slate-200">
               <div className="overflow-auto">
@@ -634,20 +662,31 @@ export default function DriverPaymentsPage() {
                       <th className="px-4 py-2 text-left">Bank payout</th>
                       <th className="px-4 py-2 text-left">Reason</th>
                       <th className="px-4 py-2 text-right">Gross</th>
-                      <th className="px-4 py-2 text-right">Fee</th>
+                      <th className="px-4 py-2 text-right">HDRIVEN usage fee</th>
+                      <th className="px-4 py-2 text-right">Stripe processing</th>
                       <th className="px-4 py-2 text-right">
                         Driver earnings / adjustment
                       </th>
                     </tr>
                   </thead>
                   <tbody>
-                    {transactions.map((t) => {
+                    {earningsHistory.map((entry) => {
+                      if (entry.kind === "cancellation") return <CancellationEarningsRow key={`cancellation:${entry.fee.rideId}`} fee={entry.fee} layout="payments" />;
+                      const t = entry.ride;
                       const splitCashRefund =
                         t.settlementType === "CASH_PRESERVED" &&
                         t.refundIssued &&
                         t.refundAmountCents > 0 &&
                         t.recordedFallbackCardAmountCents ===
                           t.refundAmountCents;
+
+                      const paymentAttention =
+                        !splitCashRefund && !t.payoutEligible
+                          ? t.cardPaymentAttention
+                          : null;
+                      const paymentPending =
+                        paymentAttention === "PENDING" ||
+                        paymentAttention === "REVIEW_REQUIRED";
 
                       return (
                         <Fragment key={t.id}>
@@ -695,19 +734,26 @@ export default function DriverPaymentsPage() {
                                 —
                               </td>
 
+                              <td className="px-4 py-2 text-right">{money(t.driverDisputeFeeCents)}</td>
                               <td className="px-4 py-2 text-right">
                                 <div className="font-medium text-rose-700">
                                   {money(-t.driverDisputeFeeCents)}
                                 </div>
 
                                 <div className="mt-1 text-xs text-slate-500">
-                                  Dispute fee
+                                  Refund adjustment
                                 </div>
                               </td>
                             </tr>
                           ) : null}
 
-                          <tr className="border-t border-slate-100">
+                          <tr className={
+                            paymentAttention === "REVIEW_REQUIRED"
+                              ? "border-t border-rose-100 bg-rose-50"
+                              : paymentAttention === "PENDING"
+                                ? "border-t border-amber-100 bg-amber-50"
+                                : "border-t border-slate-100"
+                          }>
                             <td className="px-4 py-2 text-slate-700">
                               {t.ride?.tripCompletedAt
                                 ? safeDate(
@@ -731,7 +777,13 @@ export default function DriverPaymentsPage() {
                             </td>
 
                             <td className="px-4 py-2">
-                              {settlementPill(t.settlementType)}
+                              {paymentPending ? (
+                                <span className="inline-flex items-center rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 ring-1 ring-amber-200">
+                                  {paymentAttention === "PENDING"
+                                    ? "Payment processing"
+                                    : "Payment pending"}
+                                </span>
+                              ) : settlementPill(t.settlementType)}
 
                               {!splitCashRefund && t.fallbackCardChargedAt ? (
                                 <div className="mt-1 text-xs text-slate-600">
@@ -765,7 +817,11 @@ export default function DriverPaymentsPage() {
                             </td>
 
                             <td className="px-4 py-2 text-slate-600">
-                              {t.exclusionReason || "—"}
+                              {paymentAttention === "PENDING"
+                                ? "Awaiting final payment confirmation."
+                                : paymentAttention === "REVIEW_REQUIRED"
+                                  ? "Earnings are temporarily pending settlement."
+                                  : t.exclusionReason || "—"}
                             </td>
 
                             <td className="px-4 py-2 text-right font-medium text-slate-900">
@@ -775,15 +831,23 @@ export default function DriverPaymentsPage() {
                             <td className="px-4 py-2 text-right text-slate-700">
                               {money(t.serviceFeeCents)}
                             </td>
+                            <td className="px-4 py-2 text-right text-slate-700">
+                              {!splitCashRefund && t.driverDisputeFeeCents > 0 ? money(t.driverDisputeFeeCents) : "—"}
+                            </td>
 
                             <td className="px-4 py-2 text-right font-medium text-slate-900">
                               {money(t.netAmountCents)}
+                              {paymentPending ? (
+                                <div className="mt-1 text-xs font-normal text-slate-600">
+                                  Expected earnings
+                                </div>
+                              ) : null}
 
                               {!splitCashRefund &&
                               t.driverDisputeFeeCents > 0 ? (
                                 <div className="mt-1 space-y-1 text-xs font-normal">
                                   <div className="text-rose-700">
-                                    Dispute fee: -
+                                    Refund processing: -
                                     {money(t.driverDisputeFeeCents)}
                                   </div>
 
@@ -802,7 +866,7 @@ export default function DriverPaymentsPage() {
                 </table>
               </div>
               <div className="border-t border-slate-100 px-4 py-2 text-[11px] text-slate-500">
-                Cash rides, including cash-preserved rides, remain earnings but do not transfer to bank payout.
+                Completed cash rides, including cash-preserved rides, remain earnings but do not transfer to bank payout. Cancellation earnings are included in the weekly payout subject to server validation.
               </div>
             </div>
           )}

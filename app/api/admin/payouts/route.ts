@@ -8,6 +8,7 @@ import { UserRole } from "@prisma/client";
 import { authOptions } from "@/pages/api/auth/[...nextauth]";
 import { prisma } from "@/lib/prisma";
 import { buildDriverPayoutView } from "@/lib/payouts/buildDriverPayoutView";
+import { lockDriverPayoutPlan, reserveCancellationAllocations } from "@/lib/payouts/cancellationPayoutPlan";
 
 type SessionUser = {
   id?: string | null;
@@ -17,6 +18,7 @@ type SessionUser = {
 type CreatePayoutBody = {
   driverId?: string;
   payoutWeekKey?: string;
+  expectedAmountCents?: number;
 };
 
 function asCleanString(v: unknown) {
@@ -83,7 +85,9 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const existingPayout = await prisma.payout.findFirst({
+    return await prisma.$transaction(async tx => {
+    await lockDriverPayoutPlan(tx, driverId);
+    const existingPayout = await tx.payout.findFirst({
       where: {
         driverId,
         payoutWeekKey,
@@ -112,7 +116,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const billing = await buildDriverPayoutView(driverId);
+    const billing = await buildDriverPayoutView(driverId, tx);
 
     const selectedWeek =
       billing.weeklyPayouts.find((w) => w.key === payoutWeekKey) ?? null;
@@ -123,6 +127,10 @@ export async function POST(req: NextRequest) {
         { status: 404 }
       );
     }
+
+    if ((selectedWeek.cancellationCompensationCents > 0 || body.expectedAmountCents !== undefined) && body.expectedAmountCents !== selectedWeek.finalTransferAmountCents)
+      return NextResponse.json({ ok: false, error: "Payout preview changed. Refresh before reserving cancellation compensation." }, { status: 409 });
+    if (selectedWeek.payoutBlockedReason) return NextResponse.json({ ok: false, error: selectedWeek.payoutBlockedReason }, { status: 409 });
 
     if (selectedWeek.finalTransferAmountCents <= 0) {
       return NextResponse.json(
@@ -142,7 +150,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const payout = await prisma.payout.create({
+    const payout = await tx.payout.create({
       data: {
         driverId,
         amountCents: selectedWeek.finalTransferAmountCents,
@@ -174,6 +182,12 @@ export async function POST(req: NextRequest) {
         createdAt: true,
       },
     });
+
+    const rows = billing.cancellationCompensation.filter(r => selectedWeek.cancellationCompensationRideIds.includes(r.rideId));
+    if (rows.length !== selectedWeek.cancellationCompensationRideIds.length ||
+      rows.reduce((sum, r) => sum + (r.netAmountCents ?? 0), 0) !== selectedWeek.cancellationCompensationCents)
+      throw new Error("Cancellation compensation snapshot mismatch.");
+    await reserveCancellationAllocations(tx, payout.id, driverId, rows);
 
     return NextResponse.json({
       ok: true,
@@ -210,6 +224,7 @@ export async function POST(req: NextRequest) {
         driverDisputeFeeCents: selectedWeek.driverDisputeFeeCents,
       },
     });
+    }, { maxWait: 5000, timeout: 30000 });
   } catch (error) {
     console.error("[POST /api/admin/payouts] error:", error);
 

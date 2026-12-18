@@ -69,8 +69,19 @@ type PortalRidesResponse =
   | { ok: true; accepted: DriverRide[]; completed: DriverRide[] }
   | { ok: false; error: string };
 
+type CancellationNotice = {
+  id: string;
+  type: "RIDE_CANCELLED_BY_RIDER";
+  title: string;
+  message: string;
+  createdAt: string;
+  rideId: string | null;
+  readAt: string | null;
+};
+
 type ActiveChatContext = {
   conversationId: string;
+  rideId?: string;
   prefill: string | null;
   autoClose: boolean;
   readOnly?: boolean;
@@ -342,6 +353,13 @@ export default function DriverPortalInner() {
   const [ridesError, setRidesError] = useState<string | null>(null);
 
   const [activeChat, setActiveChat] = useState<ActiveChatContext | null>(null);
+  const [cancellationNotices, setCancellationNotices] = useState<CancellationNotice[]>([]);
+  const [cancellationNoticeError, setCancellationNoticeError] = useState<string | null>(null);
+  const [dismissingNoticeId, setDismissingNoticeId] = useState<string | null>(null);
+  const acknowledgedNoticeIdsRef = useRef(new Set<string>());
+  const cancelledRideIdsRef = useRef(new Set<string>());
+  const cancelledConversationIdsRef = useRef(new Set<string>());
+  const noticeSignatureRef = useRef("");
 
   const [rideActionError, setRideActionError] = useState<string | null>(null);
   const [rideActionBanner, setRideActionBanner] = useState<RideActionBanner>(null);
@@ -409,7 +427,8 @@ export default function DriverPortalInner() {
         .filter((ride) =>
           (ride.status === "ACCEPTED" || ride.status === "IN_ROUTE") &&
           !serverCompletedIds.has(ride.rideId) &&
-          !locallyCompletedRidesRef.current.has(ride.rideId)
+          !locallyCompletedRidesRef.current.has(ride.rideId) &&
+          !cancelledRideIdsRef.current.has(ride.rideId)
         );
 
       const completed = [...serverCompleted];
@@ -500,12 +519,115 @@ export default function DriverPortalInner() {
     return () => clearInterval(interval);
   }, [status, session, sessionRole, activeChat]);
 
+  // Cancellation notices are independent of ride polling and remain active during chat.
+  useEffect(() => {
+    if (status !== "authenticated" || (sessionRole !== "DRIVER" && sessionRole !== "BOTH")) return;
+    let disposed = false;
+    let inFlight = false;
+    const controller = new AbortController();
+
+    async function loadCancellationNotices() {
+      if (disposed || inFlight) return;
+      inFlight = true;
+      try {
+        const res = await fetch("/api/notifications?take=50&unreadOnly=1&type=RIDE_CANCELLED_BY_RIDER", {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || data?.ok !== true || !Array.isArray(data.notifications)) {
+          throw new Error("Could not check cancellation notifications.");
+        }
+        if (disposed) return;
+        const notices = (data.notifications as CancellationNotice[]).filter((n) =>
+          n.type === "RIDE_CANCELLED_BY_RIDER" && !n.readAt && !acknowledgedNoticeIdsRef.current.has(n.id)
+        );
+        for (const notice of notices) {
+          if (notice.rideId) cancelledRideIdsRef.current.add(notice.rideId);
+        }
+        setCancellationNotices(notices);
+        setCancellationNoticeError(null);
+        const signature = notices.map((n) => n.id).sort().join("|");
+        if (signature !== noticeSignatureRef.current) {
+          noticeSignatureRef.current = signature;
+          window.dispatchEvent(new Event("hdriven:notifications-changed"));
+        }
+      } catch (err) {
+        if (!disposed) {
+          console.warn("[driver portal] Cancellation notification check failed:", err);
+          setCancellationNoticeError("Unable to check for new cancellations. Retrying.");
+        }
+      } finally {
+        inFlight = false;
+      }
+    }
+
+    void loadCancellationNotices();
+    const interval = window.setInterval(() => void loadCancellationNotices(), 8000);
+    function onFocus() { void loadCancellationNotices(); }
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("hdriven:notifications-changed", onFocus);
+    return () => {
+      disposed = true;
+      controller.abort();
+      window.clearInterval(interval);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("hdriven:notifications-changed", onFocus);
+    };
+  }, [status, sessionRole]);
+
+  useEffect(() => {
+    const cancelledIds = cancelledRideIdsRef.current;
+    const removedRides = acceptedRides.filter((ride) => cancelledIds.has(ride.rideId));
+    for (const ride of removedRides) {
+      if (ride.conversationId) cancelledConversationIdsRef.current.add(ride.conversationId);
+    }
+    if (removedRides.length) {
+      setAcceptedRides((prev) => prev.filter((ride) => !cancelledIds.has(ride.rideId)));
+    }
+    if (activeChat && !activeChat.readOnly && (
+      (activeChat.rideId && cancelledIds.has(activeChat.rideId)) ||
+      cancelledConversationIdsRef.current.has(activeChat.conversationId)
+    )) {
+      cancelledConversationIdsRef.current.add(activeChat.conversationId);
+      setActiveChat(null);
+      if (searchParams?.get("conversationId") === activeChat.conversationId) router.replace("/driver/portal");
+    }
+  }, [cancellationNotices, acceptedRides, activeChat, router, searchParams]);
+
+  async function dismissCancellationNotice(id: string) {
+    if (dismissingNoticeId) return;
+    setDismissingNoticeId(id);
+    try {
+      const res = await fetch("/api/notifications/read", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || data?.ok !== true) throw new Error("Could not acknowledge cancellation.");
+      acknowledgedNoticeIdsRef.current.add(id);
+      setCancellationNotices((prev) => prev.filter((n) => n.id !== id));
+      setCancellationNoticeError(null);
+      window.dispatchEvent(new Event("hdriven:notifications-changed"));
+    } catch (err) {
+      console.warn("[driver portal] Cancellation acknowledgment failed:", err);
+      setCancellationNoticeError("Could not dismiss the cancellation. Please try again.");
+    } finally {
+      setDismissingNoticeId(null);
+    }
+  }
+
   useEffect(() => {
     if (activeChat) return;
 
     const sp = searchParams ?? new URLSearchParams();
     const convId = sp.get("conversationId");
     if (!convId) return;
+    if (cancelledConversationIdsRef.current.has(convId)) {
+      router.replace("/driver/portal");
+      return;
+    }
 
     const autoOpenChat = sp.get("autoOpenChat") === "1";
     const prefillParam = sp.get("prefill");
@@ -514,6 +636,7 @@ export default function DriverPortalInner() {
       const autoClose = sp.get("autoClose") === "1";
       setActiveChat({
         conversationId: convId,
+        rideId: acceptedRides.find((r) => r.conversationId === convId)?.rideId,
         prefill: prefillParam.trim().length > 0 ? prefillParam : null,
         autoClose,
         readOnly: false,
@@ -540,6 +663,7 @@ export default function DriverPortalInner() {
 
     setActiveChat({
       conversationId: convId,
+      rideId: ride.rideId,
       prefill: `Hi ${riderFirst}, this is ${driverFirst}. I will be at your location in 10 minutes.`,
       autoClose: true,
       readOnly: false,
@@ -895,6 +1019,34 @@ export default function DriverPortalInner() {
           enabled={status === "authenticated" && (sessionRole === "DRIVER" || sessionRole === "BOTH")}
         />
 
+        {cancellationNotices.length || cancellationNoticeError ? (
+          <section
+            aria-label="Ride cancellation notifications"
+            className={activeChat ? "fixed inset-x-4 top-4 z-[60] mx-auto max-h-[45vh] max-w-3xl space-y-2 overflow-y-auto" : "space-y-2"}
+          >
+            {cancellationNotices.map((notice) => (
+              <div key={notice.id} role="alert" className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900 shadow-sm">
+                <p className="font-semibold">{notice.title}</p>
+                <p className="mt-1">{notice.message}</p>
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs">{safeDate(notice.createdAt)?.toLocaleString() ?? ""}</span>
+                  <button
+                    type="button"
+                    disabled={dismissingNoticeId !== null}
+                    onClick={() => void dismissCancellationNotice(notice.id)}
+                    className="rounded-full border border-rose-300 bg-white px-3 py-1 text-xs font-semibold hover:bg-rose-100 disabled:opacity-60"
+                  >
+                    {dismissingNoticeId === notice.id ? "Dismissing..." : "Dismiss"}
+                  </button>
+                </div>
+              </div>
+            ))}
+            {cancellationNoticeError ? (
+              <p role="status" className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">{cancellationNoticeError}</p>
+            ) : null}
+          </section>
+        ) : null}
+
         {rideActionError ? (
           <section>
             <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-900">
@@ -991,6 +1143,7 @@ export default function DriverPortalInner() {
 
                           setActiveChat({
                             conversationId: ride.conversationId,
+                            rideId: ride.rideId,
                             prefill: `Hi ${riderFirst}, this is ${driverFirst}. I will be at your location in 10 minutes.`,
                             autoClose: true,
                             readOnly: false,

@@ -2,6 +2,7 @@
 
 import { useSession } from "next-auth/react";
 import { useRouter } from "next/navigation";
+import { BookingCancellationNotice, bookingCancellationConsent, useBookingCancellationPolicy } from "@/components/rider/BookingCancellationNotice";
 import { useEffect, useMemo, useState } from "react";
 
 type DepartureMode = "ASAP" | "SCHEDULED";
@@ -99,6 +100,7 @@ function safeUuid() {
 export function RiderRequestFormHome() {
   const { data: session, status } = useSession();
   const router = useRouter();
+  const cancellationPolicy = useBookingCancellationPolicy();
 
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -302,6 +304,7 @@ export function RiderRequestFormHome() {
 
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    if (!cancellationPolicy.policy || cancellationPolicy.blocked || cancellationPolicy.balanceError || !cancellationPolicy.balanceReady) return;
     setError(null);
     setMessage(null);
     setOutstandingOcId(null);
@@ -390,6 +393,7 @@ export function RiderRequestFormHome() {
           passengerCount: passengersNumber,
           distanceMiles: distanceToSend,
           paymentType,
+          cancellationConsent: bookingCancellationConsent(cancellationPolicy.policy, paymentType),
         }),
       });
 
@@ -799,9 +803,11 @@ export function RiderRequestFormHome() {
           </div>
         </div>
 
+        <BookingCancellationNotice {...cancellationPolicy} paymentType={paymentType} />
+
         <button
           type="submit"
-          disabled={submitting || estimating || bookingBlockedNoCard || pmLoading}
+          disabled={submitting || estimating || bookingBlockedNoCard || pmLoading || !cancellationPolicy.policy || cancellationPolicy.blocked || cancellationPolicy.balanceError || !cancellationPolicy.balanceReady}
           className="rounded-full bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-60"
         >
           {submitting

@@ -46,10 +46,19 @@ export default async function handler(
     const takeRaw = Number(req.query.take ?? 10);
     const take = Number.isFinite(takeRaw) ? Math.min(Math.max(takeRaw, 1), 50) : 10;
 
+    // Opt-in filters preserve the existing endpoint behavior for other callers.
+    const cancellationOnly = req.query.type === "RIDE_CANCELLED_BY_RIDER";
+    const unreadOnly = req.query.unreadOnly === "1" || cancellationOnly;
+    res.setHeader("Cache-Control", "private, no-store");
+
     const [notifications, unreadCount] = await Promise.all([
       prisma.notification.findMany({
-        where: { userId },
-        orderBy: { createdAt: "desc" },
+        where: {
+          userId,
+          ...(unreadOnly ? { readAt: null } : {}),
+          ...(cancellationOnly ? { type: "RIDE_CANCELLED_BY_RIDER" as const } : {}),
+        },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
         take,
         select: {
           id: true,

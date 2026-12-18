@@ -90,6 +90,8 @@ type DriverPayoutWeek = {
   cashRideServiceFeeOffsetCents: number;
   driverDisputeFeeCents: number;
   finalTransferAmountCents: number;
+  cancellationCompensationCents: number;
+  payoutBlockedReason: string | null;
 
   rides: DriverBillingRow[];
 };
@@ -316,7 +318,13 @@ export default function DriverPayoutsPage() {
       .reduce((sum, p) => sum + p.amountCents, 0);
 
     return {
-      availableToPayout: data.earningsSummary.pendingNetAmountCents,
+      availableToPayout: data.weeklyPayouts.reduce((sum, week) => {
+        // Same weekly calculation as Admin. Exclude paid, blocked and changed
+        // saved payouts; an estimated amount is not an executed transfer.
+        if (week.payoutStatus === "PAID" || week.payoutBlockedReason ||
+          (week.payoutId && (week.payoutStatus !== "PENDING" || week.payoutAmountCents !== week.finalTransferAmountCents))) return sum;
+        return sum + Math.max(0, week.finalTransferAmountCents);
+      }, 0),
       totalPaid,
       payoutCount: data.payouts.length,
     };
@@ -392,9 +400,9 @@ export default function DriverPayoutsPage() {
         {payoutSummary ? (
           <section className="grid gap-3 md:grid-cols-3">
             {summaryCard(
-              "Available to payout",
+              "Estimated unpaid payouts",
               money(payoutSummary.availableToPayout),
-              "Current unpaid bank-payable rides only"
+              "Includes cancellation earnings, after offsets; excludes blocked and paid weeks"
             )}
 
             {summaryCard(
@@ -533,6 +541,11 @@ export default function DriverPayoutsPage() {
                       </span>
                     </div>
 
+                    <div className="flex justify-between gap-4">
+                      <span>Cancellation earnings</span>
+                      <span className="font-medium">{money(selectedWeek.cancellationCompensationCents ?? 0)}</span>
+                    </div>
+                    {selectedWeek.payoutBlockedReason && <p className="rounded-lg bg-amber-50 p-3 text-xs text-amber-800">{selectedWeek.payoutBlockedReason}</p>}
                     <div className="flex justify-between gap-4">
                       <span>Cash ride platform fee offsets</span>
                       <span className="text-rose-700">

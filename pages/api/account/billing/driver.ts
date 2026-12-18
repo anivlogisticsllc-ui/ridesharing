@@ -47,6 +47,7 @@ export default async function handler(
         ? adminRequestedDriverId
         : sessionUserId;
 
+    res.setHeader("Cache-Control", "no-store");
     const view = await buildDriverPayoutView(userId);
 
     return res.status(200).json({

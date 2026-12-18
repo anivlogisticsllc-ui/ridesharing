@@ -7,6 +7,7 @@ import Stripe from "stripe";
 import { stripe } from "@/lib/stripe";
 import { prisma } from "@/lib/prisma";
 import { reconcileSucceededCardPayment } from "@/lib/payments/captureFinalCardPayment";
+import { reconcileCardCancellationEvent } from "@/lib/payments/collectCardCancellationFee";
 import {
   MembershipPlan,
   MembershipStatus,
@@ -559,6 +560,7 @@ export async function POST(req: Request) {
         if (event.account) break;
 
         const intent = event.data.object as Stripe.PaymentIntent;
+        if (await reconcileCardCancellationEvent(intent.id)) break;
         if (intent.capture_method !== "manual") break;
 
         const matchedPayment = await prisma.ridePayment.findUnique({
@@ -587,16 +589,39 @@ export async function POST(req: Request) {
         break;
       }
 
+      case "payment_intent.payment_failed":
+      case "payment_intent.canceled": {
+        if (!event.account) await reconcileCardCancellationEvent((event.data.object as Stripe.PaymentIntent).id);
+        break;
+      }
+      case "charge.dispute.created":
+      case "charge.dispute.updated":
+      case "charge.dispute.closed": {
+        if (event.account) break;
+        const dispute = event.data.object as Stripe.Dispute;
+        const chargeId = typeof dispute.charge === "string" ? dispute.charge : dispute.charge.id;
+        const charge = await stripe.charges.retrieve(chargeId);
+        const piId = typeof charge.payment_intent === "string" ? charge.payment_intent : charge.payment_intent?.id;
+        if (piId) await reconcileCardCancellationEvent(piId, true);
+        break;
+      }
       case "refund.created":
       case "refund.updated":
       case "refund.failed": {
         const refund = event.data.object as Stripe.Refund;
+        const directPi = typeof refund.payment_intent === "string" ? refund.payment_intent : refund.payment_intent?.id;
+        const chargeId = typeof refund.charge === "string" ? refund.charge : refund.charge?.id;
+        const charge = !directPi && chargeId && !event.account ? await stripe.charges.retrieve(chargeId) : null;
+        const piId = directPi ?? (typeof charge?.payment_intent === "string" ? charge.payment_intent : charge?.payment_intent?.id);
+        if (!event.account && piId && await reconcileCardCancellationEvent(piId, true)) break;
         await syncRefundFromStripe(refund);
         break;
       }
 
       case "charge.refunded": {
         const charge = event.data.object as Stripe.Charge;
+        const piId = typeof charge.payment_intent === "string" ? charge.payment_intent : charge.payment_intent?.id;
+        if (!event.account && piId && await reconcileCardCancellationEvent(piId, true)) break;
         await syncRefundsFromCharge(charge);
         break;
       }

@@ -161,6 +161,10 @@ export function Header() {
   function notificationHref(n: NotificationItem) {
     const metadata = asNotificationMetadata(n.metadata);
 
+    if (n.type === "RIDE_CANCELLED_BY_RIDER" && isDriver) {
+      return ROUTES.driver.portal;
+    }
+
     if (n.type === "CASH_UNPAID_FALLBACK_CHARGED" && n.bookingId) {
       return `/rider/disputes/${encodeURIComponent(n.bookingId)}`;
     }
@@ -197,20 +201,22 @@ export function Header() {
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [notifLoading, setNotifLoading] = useState(false);
+  const notificationRequestRef = useRef(0);
 
   async function loadNotifications() {
     if (!session) return;
+    const requestId = ++notificationRequestRef.current;
 
     try {
       setNotifLoading(true);
 
-      const res = await fetch("/api/notifications?take=8", {
+      const res = await fetch("/api/notifications?take=8&unreadOnly=1", {
         cache: "no-store",
       });
 
       const json = (await res.json().catch(() => null)) as NotificationsApiResponse | null;
 
-      if (!res.ok || !json || !json.ok) return;
+      if (requestId !== notificationRequestRef.current || !res.ok || !json || !json.ok) return;
 
       const unreadOnly = json.notifications.filter((n) => !n.readAt);
 
@@ -219,32 +225,39 @@ export function Header() {
     } catch (err) {
       console.error("[header] load notifications failed:", err);
     } finally {
-      setNotifLoading(false);
+      if (requestId === notificationRequestRef.current) setNotifLoading(false);
     }
   }
 
   async function markNotificationRead(id: string) {
     try {
-      await fetch("/api/notifications/read", {
+      const res = await fetch("/api/notifications/read", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id }),
       });
+      const result = await res.json().catch(() => null);
+      return res.ok && result?.ok === true;
     } catch (err) {
       console.error("[header] mark notification read failed:", err);
+      return false;
     }
   }
 
   async function markAllNotificationsRead() {
     try {
-      await fetch("/api/notifications/read", {
+      const res = await fetch("/api/notifications/read", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ all: true }),
       });
+      const result = await res.json().catch(() => null);
+      if (!res.ok || result?.ok !== true) return;
 
+      ++notificationRequestRef.current;
       setNotifications([]);
       setUnreadCount(0);
+      window.dispatchEvent(new Event("hdriven:notifications-changed"));
     } catch (err) {
       console.error("[header] mark all notifications read failed:", err);
     }
@@ -293,7 +306,15 @@ export function Header() {
       void loadNotifications();
     }, 30000);
 
-    return () => window.clearInterval(id);
+    function onNotificationsChanged() {
+      void loadNotifications();
+    }
+    window.addEventListener("hdriven:notifications-changed", onNotificationsChanged);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener("hdriven:notifications-changed", onNotificationsChanged);
+      ++notificationRequestRef.current;
+    };
   }, [status]);
 
   useEffect(() => {
@@ -319,9 +340,17 @@ export function Header() {
   }
 
   async function handleNotificationClick(n: NotificationItem) {
+    if (n.type === "RIDE_CANCELLED_BY_RIDER" && isDriver) {
+      // Open the portal without acknowledging the safety warning.
+      setOpen(false);
+      router.push(notificationHref(n));
+      return;
+    }
+
     const wasUnread = !n.readAt;
 
-    await markNotificationRead(n.id);
+    if (!(await markNotificationRead(n.id))) return;
+    ++notificationRequestRef.current;
 
     setNotifications((prev) => prev.filter((item) => item.id !== n.id));
 
@@ -330,6 +359,7 @@ export function Header() {
     }
 
     setOpen(false);
+    window.dispatchEvent(new Event("hdriven:notifications-changed"));
     router.push(notificationHref(n));
   }
 

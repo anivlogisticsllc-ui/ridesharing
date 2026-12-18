@@ -3,6 +3,9 @@
 
 import { useParams, useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
+import { adminPaymentStateLabels, type AdminRidePayment } from "@/lib/payments/adminRidePaymentView";
+import { isAwaitingDriverAuthorization } from "@/lib/payments/adminRidePaymentView";
+import AdminCancellationFeePanel from "@/components/admin/AdminCancellationFeePanel";
 
 type ApiGetResponse =
   | { ok: true; ride: any }
@@ -13,8 +16,6 @@ type ApiActionResponse =
   | { ok: false; error: string };
 
 type TimelineItem = { label: string; value: string };
-
-const PLATFORM_FEE_BPS = 1000; // 10%
 
 function dt(s: string | null | undefined) {
   if (!s) return "-";
@@ -33,18 +34,6 @@ function yn(v: any) {
 
 function cents(v: unknown): number {
   return typeof v === "number" && Number.isFinite(v) ? Math.max(0, Math.round(v)) : 0;
-}
-
-function computeDriverSplit(grossAmountCents: number) {
-  const gross = cents(grossAmountCents);
-  const fee = Math.round(gross * (PLATFORM_FEE_BPS / 10000));
-  const net = Math.max(0, gross - fee);
-
-  return {
-    grossAmountCents: gross,
-    platformFeeCents: fee,
-    driverNetCents: net,
-  };
 }
 
 function buildPaymentTimeline(b: any): TimelineItem[] {
@@ -164,7 +153,8 @@ export default function AdminRideDetailPage() {
   async function adminAction(
     action: "MARK_CASH_NOT_PAID" | "REVOKE_CASH_DISCOUNT" | "CHARGE_FALLBACK_CARD"
   ) {
-    if (!rideId) return;
+    if (!rideId || ride?.status !== "COMPLETED" || ride?.latestBooking?.status !== "COMPLETED") return;
+    if (action === "CHARGE_FALLBACK_CARD") return;
 
     try {
       setActing(true);
@@ -182,7 +172,7 @@ export default function AdminRideDetailPage() {
         throw new Error((data as any)?.error || `Action failed (HTTP ${res.status})`);
       }
 
-      setRide(data.ride);
+      await load();
     } catch (e: any) {
       setError(e?.message || "Action failed.");
     } finally {
@@ -213,29 +203,23 @@ export default function AdminRideDetailPage() {
   const charged = Boolean(b?.fallbackCardChargedAt);
 
   const originalFallbackChargeCents = cents(b?.finalAmountCents);
-  const refundAmountCents = Math.min(cents(dispute?.refundAmountCents), originalFallbackChargeCents);
+  const refundAmountCents = cents(dispute?.refundAmountCents);
   const refundedAfterDispute = Boolean(dispute?.refundIssued && refundAmountCents > 0);
-  const netCardResultCents = Math.max(0, originalFallbackChargeCents - refundAmountCents);
+  const netCardResultCents = originalFallbackChargeCents >= refundAmountCents ? originalFallbackChargeCents - refundAmountCents : null;
 
-  const originalDriverSplit = computeDriverSplit(originalFallbackChargeCents);
+  const payments: AdminRidePayment[] = Array.isArray(ride?.payments) ? ride.payments : [];
+  const transactions: { id: string; driverId: string; grossAmountCents: number; serviceFeeCents: number; netAmountCents: number; status: string }[] = Array.isArray(ride?.transactions) ? ride.transactions : [];
+  const bookingReferences: { id: string; riderId: string; status: string; stripePaymentIntentId: string | null }[] = Array.isArray(ride?.bookingReferences) ? ride.bookingReferences : [];
 
-  // Business view:
-  // if rider actually paid cash and admin refunded the fallback card charge,
-  // the platform should still see its fee on the ride value, and the driver
-  // should still be treated as having received the cash fare minus platform fee.
-  const adjustedDriverSplit =
-    refundedAfterDispute && originallyCash
-      ? originalDriverSplit
-      : computeDriverSplit(netCardResultCents);
-
-  const effectiveSettlementLabel =
-    refundedAfterDispute && originallyCash
-      ? "Cash ride preserved; fallback card reversed"
-      : netCardResultCents > 0
-        ? "Card result retained"
-        : "No remaining card proceeds";
-
-  const showAdminActions = originallyCash && (!charged || (!revoked && hasCashIssue));
+  const completedCashBooking = originallyCash && ride?.status === "COMPLETED" && b?.status === "COMPLETED";
+  const showAdminActions = completedCashBooking && (!charged || (!revoked && hasCashIssue));
+  const cancelledBeforeMeter = ride?.status === "CANCELLED" && !ride.tripStartedAt && !ride.tripCompletedAt;
+  const noRecordedCancellationPayment = cancelledBeforeMeter && !ride?.cancellationFee && payments.length === 0 && transactions.length === 0 &&
+    b?.status === "CANCELLED" && bookingReferences.length > 0 &&
+    bookingReferences.every(ref => ref.status === "CANCELLED" && !ref.stripePaymentIntentId) &&
+    !b.stripePaymentIntentId && !b.stripePaymentIntentStatus && !b.fallbackCardChargedAt && !b.cashNotPaidAt;
+  const cancelledCashWithoutPayment = noRecordedCancellationPayment && originallyCash && b?.paymentType === "CASH";
+  const cancelledUnassignedCard = noRecordedCancellationPayment && b?.paymentType === "CARD" && !ride?.driver && !ride?.driverId;
 
   return (
     <main className="min-h-[calc(100vh-4rem)] bg-slate-50">
@@ -279,11 +263,12 @@ export default function AdminRideDetailPage() {
                 <div><b>Departure:</b> {dt(ride.departureTime)}</div>
                 <div><b>Trip started:</b> {dt(ride.tripStartedAt)}</div>
                 <div><b>Trip completed:</b> {dt(ride.tripCompletedAt)}</div>
+                {ride.status === "CANCELLED" && <div><b>Cancelled:</b> {dt(ride.cancelledAt)}</div>}
                 <div><b>Created:</b> {dt(ride.createdAt)}</div>
                 <div><b>Updated:</b> {dt(ride.updatedAt)}</div>
                 <div><b>Distance:</b> {ride.distanceMiles ?? "-"}</div>
                 <div><b>Passengers:</b> {ride.passengerCount ?? "-"}</div>
-                <div><b>Total (estimate):</b> {money(ride.totalPriceCents)}</div>
+                <div><b>Recorded ride amount:</b> {money(ride.totalPriceCents)}</div>
                 <div><b>Rider:</b> {ride.rider?.email ?? ride.rider?.name ?? "-"}</div>
                 <div><b>Driver:</b> {ride.driver?.email ?? ride.driver?.name ?? "-"}</div>
               </div>
@@ -300,69 +285,99 @@ export default function AdminRideDetailPage() {
                 </div>
               </div>
 
-              <div className="mt-4 rounded-2xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-900">
-                <h2 className="text-sm font-semibold text-slate-900">Platform accounting view</h2>
-
-                <div className="mt-3 grid gap-2 sm:grid-cols-2">
-                  <div><b>Original fallback charge:</b> {money(originalFallbackChargeCents)}</div>
-                  <div><b>Platform fee on ride value:</b> {money(originalDriverSplit.platformFeeCents)}</div>
-                  <div><b>Driver net before refund:</b> {money(originalDriverSplit.driverNetCents)}</div>
-                  <div><b>Net card result:</b> {money(netCardResultCents)}</div>
-                </div>
-
-                <div className="mt-3 rounded-xl border border-slate-200 bg-white p-3">
-                  <div className="flex items-center justify-between">
-                    <span>Original fare / fallback charge</span>
-                    <span className="font-semibold">{money(originalFallbackChargeCents)}</span>
-                  </div>
-                  <div className="mt-1 flex items-center justify-between">
-                    <span>Platform fee (10%)</span>
-                    <span className="font-semibold">-{money(originalDriverSplit.platformFeeCents)}</span>
-                  </div>
-                  <div className="mt-1 flex items-center justify-between">
-                    <span>Driver net before refund</span>
-                    <span className="font-semibold">{money(originalDriverSplit.driverNetCents)}</span>
-                  </div>
-
-                  {refundedAfterDispute ? (
-                    <div className="mt-1 flex items-center justify-between">
-                      <span>Refund to rider card</span>
-                      <span className="font-semibold">-{money(refundAmountCents)}</span>
+              <section className="mt-4 rounded-2xl border border-slate-200 bg-slate-50 p-4 text-sm">
+                <h2 className="font-semibold text-slate-900">Payment reconciliation (read-only)</h2>
+                <p className="mt-1 text-xs text-slate-600">Local database records, not live Stripe verification. The recorded capture amount is inferred from the stored final total only when capture evidence is present. Payout eligibility requires the driver payout ledger.</p>
+                    {payments.length === 0 ? (
+                      ride.cancellationFee ? (
+                        <p className="mt-3 text-slate-600">Cancellation fee recorded separately below. No ordinary RidePayment record.</p>
+                      ) : isAwaitingDriverAuthorization(ride) ? (
+                        <p className="mt-3 text-slate-600">
+                          Awaiting driver acceptance. Card pre-authorization
+                          will be requested when a driver accepts this ride.
+                        </p>
+                      ) : cancelledCashWithoutPayment ? (
+                        <p className="mt-3 text-slate-600">Cash ride cancelled before meter start. No payment recorded.</p>
+                      ) : cancelledUnassignedCard ? (
+                        <p className="mt-3 text-slate-600">Cancelled without an assigned driver. No card authorization recorded locally.</p>
+                      ) : (
+                        <p className="mt-3 text-amber-800">
+                          No RidePayment records found. {cancelledBeforeMeter ? "Verify any outstanding payment references before taking action." : ""}
+                        </p>
+                      )
+                    ) : null}
+                {payments.map(p => {
+                  const recordedCancellation = p.state === "CANCELED" && Boolean(p.canceledAt) &&
+                    !p.capturedAt && !p.stripeChargeId && p.refunds.length === 0 && p.disputes.length === 0 &&
+                    (p.capturedAmountCents === null || p.capturedAmountCents === 0);
+                  const unresolvedCancellation = cancelledBeforeMeter && p.state === "REVIEW" &&
+                    (p.status === "AUTHORIZED" || p.status === "PENDING") && !p.capturedAt &&
+                    !p.stripeChargeId && p.refunds.length === 0 && p.disputes.length === 0;
+                  return (
+                  <div key={p.id} className="mt-3 rounded-xl border border-slate-200 bg-white p-3">
+                    <div className="flex flex-wrap justify-between gap-2">
+                      <b>{p.provider} / {p.paymentType ?? "Unknown"}</b>
+                      <span className={p.state === "UNCAPTURED" || p.state === "REVIEW" ? "font-semibold text-rose-700" : "font-semibold"}>{p.cashPayment && p.status === "SUCCEEDED"
+                          ? "Cash collected (recorded)"
+                          : recordedCancellation ? "Authorization cancelled (recorded)"
+                          : unresolvedCancellation ? "Authorization cancellation not confirmed"
+                          : p.status === "CANCELLATION_FEE_CAPTURED" && p.state === "OTHER" && ride.cancellationFee ? "Cancellation fee captured (recorded)" : adminPaymentStateLabels[p.state]}</span>
                     </div>
-                  ) : null}
-
-                  <div className="mt-2 flex items-center justify-between border-t border-slate-200 pt-2">
-                    <span className="font-semibold">Effective settlement view</span>
-                    <span className="font-semibold">{effectiveSettlementLabel}</span>
+                    <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                      <div><b>{p.amountLabel}:</b> {money(p.amountCents)} {p.currency.toUpperCase()}</div>
+                      <div><b>Final ride fare (recorded):</b> {money(p.finalFareCents)}</div>
+                      <div>
+                        <b>Captured total (recorded):</b>{" "}
+                        {p.cashPayment
+                          ? "Not applicable"
+                          : recordedCancellation ? "No capture recorded" : p.status === "CANCELLATION_FEE_CAPTURED" ? "See cancellation fee record below" : money(p.capturedAmountCents)}
+                      </div>
+                      <div><b>Payment status:</b> {p.status}</div>
+                      <div><b>Base fare:</b> {money(p.baseAmountCents)}</div>
+                      <div><b>Discount:</b> {money(p.discountCents)}</div>
+                      <div><b>Stored final amount:</b> {money(p.finalAmountCents)}</div>
+                      <div><b>Tip:</b> {money(p.tipAmountCents)} / {p.tipStatus}</div>
+                      <div><b>Created:</b> {dt(p.createdAt)}</div>
+                      <div><b>Authorized at:</b> {dt(p.authorizedAt)}</div>
+                      <div>
+                        <b>
+                          {p.cashPayment
+                            ? "Cash payment recorded at:"
+                            : "Captured at:"}
+                        </b>{" "}
+                        {dt(p.capturedAt)}
+                      </div>
+                      <div><b>Tip deadline:</b> {dt(p.tipEligibleUntil)} {p.deadlineExpired && p.tipStatus === "ELIGIBLE" ? <span className="text-rose-700">(expired)</span> : null}</div>
+                      <div><b>Tip selected at:</b> {dt(p.tipSelectedAt)}</div>
+                      <div><b>Tip skipped at:</b> {dt(p.tipSkippedAt)}</div>
+                      <div><b>Failed at:</b> {dt(p.failedAt)}</div>
+                      <div><b>Canceled at:</b> {dt(p.canceledAt)}</div>
+                    </div>
+                    {p.status === "AUTHORIZED" && !p.authorizedAt ? <p className="mt-2 text-amber-800">Authorization timestamp missing in database.</p> : null}
+                    <div className="mt-2"><b>Payout:</b> {p.payoutNote}</div>
+                    <div className="mt-2 break-all"><b>RidePayment ID:</b> {p.id}</div>
+                    <div className="break-all"><b>Rider ID:</b> {p.riderId}</div>
+                    <div className="break-all"><b>Stripe PaymentIntent:</b> {p.stripePaymentIntentId ?? "-"}</div>
+                    <div className="break-all"><b>Stripe Charge:</b> {p.stripeChargeId ?? "-"}</div>
+                    {p.stripePaymentIntentId ? <p className="mt-2 text-xs text-slate-600">Copy the PaymentIntent ID into the matching Stripe sandbox/live dashboard to verify the current authorization and capture state.</p> : null}
+                    {p.refunds.map(r => <div key={r.id} className="mt-2 border-t border-slate-100 pt-2 break-all">Refund {r.id}: {money(r.amountCents)} {r.currency.toUpperCase()} ({r.status}), {dt(r.createdAt)}. Processor fee lost: {money(r.processorFeeLostCents)}. Stripe reference: {r.providerRef ?? "-"}</div>)}
+                    {p.disputes.map(d => <div key={d.id} className="mt-1 break-all">Dispute {d.id}: {d.status}</div>)}
+                    <details className="mt-2"><summary className="cursor-pointer text-slate-600">Recorded payment fields</summary><pre className="mt-2 overflow-auto rounded bg-slate-900 p-2 text-xs text-slate-100">{JSON.stringify(p, null, 2)}</pre></details>
                   </div>
-                </div>
+                  );
+                })}
+                <h3 className="mt-4 font-semibold">Booking references</h3>
+                {bookingReferences.map(b => <div key={b.id} className="mt-1 break-all text-xs">{b.id} ({b.status}){b.stripePaymentIntentId ? ` / ${b.stripePaymentIntentId}` : ""}</div>)}
+              </section>
 
-                <div className="mt-3 rounded-xl border border-slate-200 bg-white p-3">
-                  <p className="text-xs font-semibold uppercase tracking-wide text-slate-700">
-                    Driver payout effect
-                  </p>
+              {ride.cancellationFee && <AdminCancellationFeePanel key={`${ride.id}:${ride.cancellationFee.updatedAt}`} rideId={ride.id} fee={ride.cancellationFee} onRefresh={load} />}
 
-                  <div className="mt-2 grid gap-2 sm:grid-cols-2">
-                    <div><b>Original driver earnings:</b> {money(originalDriverSplit.driverNetCents)}</div>
-                    <div><b>Adjusted driver earnings:</b> {money(adjustedDriverSplit.driverNetCents)}</div>
-                    <div><b>Original platform fee:</b> {money(originalDriverSplit.platformFeeCents)}</div>
-                    <div><b>Adjusted platform fee:</b> {money(adjustedDriverSplit.platformFeeCents)}</div>
-                  </div>
-
-                  {refundedAfterDispute && originallyCash ? (
-                    <p className="mt-3 text-xs text-slate-600">
-                      Rider-favored dispute refunded the fallback card charge, but the ride is still
-                      treated as cash-paid for platform fee purposes. Driver kept the cash payment,
-                      so platform fee remains due on the ride value.
-                    </p>
-                  ) : refundedAfterDispute ? (
-                    <p className="mt-3 text-xs text-slate-600">
-                      Refund reduced remaining card proceeds, so driver payout and platform fee are
-                      shown against the reduced card result.
-                    </p>
-                  ) : null}
-                </div>
-              </div>
+              <section className="mt-4 rounded-2xl border border-slate-200 bg-slate-50 p-4 text-sm">
+                <h2 className="font-semibold text-slate-900">Recorded driver transactions</h2>
+                <p className="mt-1 text-xs text-slate-600">Stored transaction amounts only. These are not proof of card capture or a payout quote; cash-preserved and dispute adjustments are calculated in the driver payout ledger.</p>
+                {transactions.length === 0 ? <p className="mt-2 text-slate-600">No transaction record found.</p> : null}
+                {transactions.map(t => <div key={t.id} className="mt-3 rounded-xl border border-slate-200 bg-white p-3"><div className="break-all text-xs">{t.id} / {t.status}</div><div className="mt-2 grid gap-2 sm:grid-cols-3"><div><b>Gross:</b> {money(t.grossAmountCents)}</div><div><b>Platform fee:</b> {money(t.serviceFeeCents)}</div><div><b>Recorded net:</b> {money(t.netAmountCents)}</div></div></div>)}
+              </section>
 
               {refundedAfterDispute ? (
                 <div className="mt-4 rounded-2xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-950">
@@ -379,7 +394,7 @@ export default function AdminRideDetailPage() {
 
                   <div className="mt-3 rounded-xl border border-emerald-200 bg-white/80 p-3">
                     <div className="flex items-center justify-between">
-                      <span>Original fallback charge</span>
+                      <span>Recorded booking fallback amount</span>
                       <span className="font-semibold">{money(originalFallbackChargeCents)}</span>
                     </div>
                     <div className="mt-1 flex items-center justify-between">
@@ -388,7 +403,7 @@ export default function AdminRideDetailPage() {
                     </div>
                     <div className="mt-2 flex items-center justify-between border-t border-emerald-200 pt-2">
                       <span className="font-semibold">Net card result</span>
-                      <span className="font-semibold">{money(netCardResultCents)}</span>
+                      <span className="font-semibold">{netCardResultCents === null ? "Requires review" : money(netCardResultCents)}</span>
                     </div>
                   </div>
 
@@ -449,13 +464,14 @@ export default function AdminRideDetailPage() {
 
                   <button
                     type="button"
-                    disabled={acting || charged}
-                    onClick={() => adminAction("CHARGE_FALLBACK_CARD")}
+                    disabled
+                    title="Admin fallback charging is not implemented"
                     className="rounded-full border border-slate-900 bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-60"
                   >
                     Charge fallback card
                   </button>
                 </div>
+                <p className="mt-2 text-xs text-slate-600">Admin fallback charging is not implemented. This control remains disabled.</p>
               </div>
             ) : null}
           </>

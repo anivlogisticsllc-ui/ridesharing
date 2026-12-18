@@ -235,6 +235,8 @@ model Ride {
   vehicleLiveLocation VehicleLiveLocation?
   locationHistory     RideLocationHistory[]
   meter               RideMeter?
+  cancellationFee     RideCancellationFee?
+  cancelledAt         DateTime?
 
   @@index([driverId, status])
   @@index([riderId, status])
@@ -304,6 +306,10 @@ model Booking {
   disputes                  Dispute[]
   notifications             Notification[]
   rideAuditLogs             RideAuditLog[]
+  cancellationFees          RideCancellationFee[]
+  cancellationFeePolicyVersion String?
+  cancellationFeeDisclosedCents Int?
+  cancellationFeePolicyAcceptedAt DateTime?
 
   @@index([rideId])
   @@index([riderId])
@@ -443,6 +449,117 @@ model PaymentMethod {
   @@index([userId, isDefault])
 }
 
+// One fee operation per terminal ride cancellation in the initial rollout.
+// Reopening/reaccepting a cancelled ride requires a separate lifecycle design.
+// Rider and driver identifiers are immutable eligibility snapshots.
+model RideCancellationFee {
+  id                        String                    @id @default(cuid())
+  rideId                    String                    @unique
+  bookingId                 String
+  riderId                   String
+  driverId                  String
+  sourceRidePaymentId       String?                   @unique
+  previousRideStatus        RideStatus
+  originalPaymentType       PaymentType
+  policyVersion             String
+  policyAcceptedAt          DateTime
+  cancelledAt               DateTime
+  feeAmountCents            Int
+  currency                  String                    @default("usd")
+  platformFeeCents          Int
+  processorFeeCents         Int?
+  driverNetCents            Int?
+  capturedAmountCents       Int?
+  refundedAmountCents       Int                       @default(0)
+  status                    RideCancellationFeeStatus @default(PENDING)
+  idempotencyKey            String                    @unique
+  stripePaymentIntentId     String?                   @unique
+  stripeChargeId            String?                   @unique
+  stripeBalanceTransactionId String?                  @unique
+  capturedAt                DateTime?
+  reconciledAt              DateTime?
+  reviewReason              String?
+  createdAt                 DateTime                  @default(now())
+  updatedAt                 DateTime                  @updatedAt
+  ride                      Ride                      @relation(fields: [rideId], references: [id], onDelete: Restrict)
+  booking                   Booking                   @relation(fields: [bookingId], references: [id], onDelete: Restrict)
+  sourceRidePayment         RidePayment?              @relation(fields: [sourceRidePaymentId], references: [id], onDelete: Restrict)
+
+  recoveryAttempts          RideCancellationRecoveryAttempt[]
+  adminActions              RideCancellationAdminAction[]
+  payoutAllocation          RideCancellationPayoutAllocation?
+
+  @@index([driverId, status])
+  @@index([riderId, cancelledAt])
+  @@index([bookingId])
+}
+
+// A replacement payment is not a new ride fare. Keep the original fee PI intact.
+model RideCancellationRecoveryAttempt {
+  id                    String @id @default(cuid())
+  feeId                 String
+  requestId             String @unique
+  amountCents           Int
+  currency              String
+  stripeCustomerId      String
+  stripePaymentMethodId String
+  stripePaymentIntentId String? @unique
+  stripeChargeId        String? @unique
+  status                String @default("PREPARED")
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+  fee                   RideCancellationFee @relation(fields: [feeId], references: [id], onDelete: Restrict)
+
+  @@index([feeId, createdAt])
+}
+
+// Append-only administrative decision history; outcome is completed once per request.
+model RideCancellationAdminAction {
+  id             String @id @default(cuid())
+  feeId          String
+  adminId        String
+  action         String
+  reason         String
+  beforeStatus   String
+  afterStatus    String?
+  outcome        String @default("REQUESTED")
+  evidence       Json
+  result         Json?
+  createdAt      DateTime @default(now())
+  completedAt    DateTime?
+  fee            RideCancellationFee @relation(fields: [feeId], references: [id], onDelete: Restrict)
+
+  @@index([feeId, createdAt])
+}
+
+// Immutable cancellation compensation reservation; payment state remains on the fee.
+model RideCancellationPayoutAllocation {
+  id                         String @id @default(cuid())
+  feeId                      String @unique
+  payoutId                   String
+  netAmountCents             Int
+  processorFeeCents          Int
+  stripeChargeId             String @unique
+  stripeBalanceTransactionId String @unique
+  createdAt                  DateTime @default(now())
+  fee                        RideCancellationFee @relation(fields: [feeId], references: [id], onDelete: Restrict)
+  payout                     Payout @relation(fields: [payoutId], references: [id], onDelete: Restrict)
+
+  @@index([payoutId])
+}
+
+enum RideCancellationFeeStatus {
+  PENDING
+  PROCESSING
+  REVIEW_REQUIRED
+  CAPTURED_FEE_PENDING
+  CONFIRMED
+  FAILED
+  WAIVED
+  PARTIALLY_REFUNDED
+  REFUNDED
+}
+
 model RidePayment {
   id                    String            @id @default(cuid())
   rideId                String
@@ -479,6 +596,7 @@ model RidePayment {
   tipStatus             TipStatus         @default(NOT_OFFERED)
   tipSkippedAt          DateTime?
   tipEligibleUntil      DateTime?
+  cancellationFee       RideCancellationFee?
 
   @@index([riderId])
   @@index([rideId])
@@ -527,6 +645,7 @@ model Payout {
   updatedAt DateTime @updatedAt
 
   driver User @relation(fields: [driverId], references: [id])
+  cancellationAllocations RideCancellationPayoutAllocation[]
 
   @@index([driverId])
   @@index([driverId, payoutWeekKey])
@@ -682,6 +801,8 @@ enum RidePaymentStatus {
   FAILED
   REFUNDED
   AUTHORIZED
+  CANCELED
+  CANCELLATION_FEE_CAPTURED
 }
 
 enum RefundStatus {
@@ -722,6 +843,7 @@ enum NotificationType {
   REFUND_ISSUED
   DRIVER_CASH_BLOCKED_30_DAYS
   DRIVER_REMOVED_FOR_REPEAT_CASH_FRAUD
+  RIDE_CANCELLED_BY_RIDER
 }
 
 enum DisputeReason {

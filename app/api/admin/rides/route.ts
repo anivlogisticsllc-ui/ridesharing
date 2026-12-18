@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/pages/api/auth/[...nextauth]";
 import { prisma } from "@/lib/prisma";
+import { adminRidePaymentSelect, shapeAdminRidePayment } from "@/lib/payments/adminRidePaymentView";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -11,17 +12,43 @@ function jsonError(status: number, error: string) {
   return NextResponse.json({ ok: false, error }, { status });
 }
 
-export async function GET() {
+export async function GET(req: Request) {
   const session = await getServerSession(authOptions);
   const role = (session?.user as any)?.role as string | undefined;
 
   if (!session) return jsonError(401, "Not authenticated");
   if (role !== "ADMIN") return jsonError(403, "Admin only");
 
+  const identifier = new URL(req.url).searchParams.get("identifier")?.trim() || "";
+  if (identifier && !/^[A-Za-z0-9_-]{1,255}$/.test(identifier)) {
+    return jsonError(400, "Invalid identifier");
+  }
+
+  // Exact identifier lookup is not limited by the recent-rides window.
+  // Stripe identifiers are case-sensitive. Never normalize them to lower case.
+  const matchingRideIds = identifier ? new Set<string>([identifier]) : null;
+  if (matchingRideIds) {
+    const [bookings, payments] = await Promise.all([
+      prisma.booking.findMany({
+        where: { OR: [{ id: identifier }, { stripePaymentIntentId: identifier }] },
+        select: { rideId: true },
+      }),
+      prisma.ridePayment.findMany({
+        where: { OR: [{ id: identifier }, { stripePaymentIntentId: identifier }, { stripeChargeId: identifier }] },
+        select: { rideId: true },
+      }),
+    ]);
+    for (const row of [...bookings, ...payments]) matchingRideIds.add(row.rideId);
+  }
+
   const rides = await prisma.ride.findMany({
     orderBy: { updatedAt: "desc" },
-    take: 300,
+    where: matchingRideIds
+      ? { id: { in: [...matchingRideIds] } }
+      : undefined,
+    take: matchingRideIds ? undefined : 300,
     include: {
+      _count: { select: { bookings: true } },
       driver: { select: { id: true, name: true, email: true, publicId: true } },
       rider: { select: { id: true, name: true, email: true } },
       bookings: {
@@ -58,6 +85,18 @@ export async function GET() {
     },
   });
 
+  const payments = rides.length ? await prisma.ridePayment.findMany({
+    where: { rideId: { in: rides.map(r => r.id) } },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    select: adminRidePaymentSelect,
+  }) : [];
+  const paymentsByRide = new Map<string, typeof payments>();
+  for (const payment of payments) {
+    const group = paymentsByRide.get(payment.rideId) ?? [];
+    group.push(payment);
+    paymentsByRide.set(payment.rideId, group);
+  }
+  const now = new Date();
   const shaped = rides.map((r) => {
     const b = (r as any).bookings?.[0] ?? null;
 
@@ -81,6 +120,9 @@ export async function GET() {
 
       rider: r.rider ?? null,
       driver: r.driver ?? null,
+      bookingCount: r._count.bookings,
+
+      payments: (paymentsByRide.get(r.id) ?? []).map(p => shapeAdminRidePayment(p, r.status, now)),
 
       latestBooking: b
         ? {

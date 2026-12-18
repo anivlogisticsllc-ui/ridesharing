@@ -3,7 +3,7 @@ import { NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/pages/api/auth/[...nextauth]";
 import { prisma } from "@/lib/prisma";
-import { PaymentType } from "@prisma/client";
+import { BookingStatus, PaymentType, RideStatus } from "@prisma/client";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -71,62 +71,33 @@ export async function POST(req: Request, ctx: Ctx) {
   const action = body.action;
   const note = typeof body.note === "string" ? body.note.trim().slice(0, 500) : "";
 
-  if (!action) return jsonError(400, "Missing action");
-
-  // Load ride + latest booking (only the fields we need for decisions)
-  const ride = await prisma.ride.findUnique({
-    where: { id: rideId },
-    include: {
-      driver: { select: { id: true, name: true, email: true, publicId: true } },
-      rider: { select: { id: true, name: true, email: true } },
-      bookings: {
-        orderBy: { createdAt: "desc" },
-        take: 1,
-        select: {
-          id: true,
-          status: true,
-
-          paymentType: true,
-          cashDiscountBps: true,
-
-          originalPaymentType: true,
-          originalCashDiscountBps: true,
-
-          baseAmountCents: true,
-          discountCents: true,
-          finalAmountCents: true,
-          currency: true,
-
-          cashNotPaidAt: true,
-          cashNotPaidByUserId: true,
-
-          cashDiscountRevokedAt: true,
-          cashDiscountRevokedReason: true,
-
-          fallbackCardChargedAt: true,
-
-          stripePaymentIntentId: true,
-          stripePaymentIntentStatus: true,
-
-          cashNotPaidNote: true,
-          cashNotPaidReportedById: true,
-
-          createdAt: true,
-          updatedAt: true,
-        },
-      },
-    },
-  });
-
-  if (!ride) return jsonError(404, "Ride not found");
-
-  const booking = ride.bookings?.[0];
-  if (!booking) return jsonError(400, "No booking exists for this ride");
-
-  const now = new Date();
+  if (action !== "MARK_CASH_NOT_PAID" && action !== "REVOKE_CASH_DISCOUNT" && action !== "CHARGE_FALLBACK_CARD") {
+    return jsonError(400, "Invalid or missing action");
+  }
 
   try {
-    await prisma.$transaction(async (tx) => {
+    const rejection = await prisma.$transaction(async (tx) => {
+      // Serialize with acceptance, cancellation and meter lifecycle changes.
+      const locked = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "Ride" WHERE "id" = ${rideId} FOR UPDATE
+      `;
+      if (!locked.length) return jsonError(404, "Ride not found");
+      const ride = await tx.ride.findUnique({ where: { id: rideId }, select: { status: true } });
+      if (!ride) return jsonError(404, "Ride not found");
+      if (ride.status !== RideStatus.COMPLETED) {
+        return jsonError(409, "Cash collection actions require a completed ride.");
+      }
+      const booking = await tx.booking.findFirst({
+        where: { rideId },
+        orderBy: { createdAt: "desc" },
+      });
+      if (!booking) return jsonError(400, "No booking exists for this ride");
+      if (booking.status !== BookingStatus.COMPLETED) {
+        return jsonError(409, "Cash collection actions require a completed booking.");
+      }
+      if (!isOriginallyCash(booking)) return jsonError(400, "This booking is not a CASH-intent booking.");
+      const now = new Date();
+
       if (action === "MARK_CASH_NOT_PAID") {
         if (!isOriginallyCash(booking)) {
           throw new Error("This booking is not a CASH-intent booking.");
@@ -202,6 +173,7 @@ export async function POST(req: Request, ctx: Ctx) {
       const _never: never = action;
       void _never;
     });
+    if (rejection) return rejection;
   } catch (e: any) {
     return jsonError(400, e?.message || "Failed to apply action");
   }

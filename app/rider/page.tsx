@@ -3,6 +3,7 @@
 
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
+import { BookingCancellationNotice, bookingCancellationConsent, useBookingCancellationPolicy } from "@/components/rider/BookingCancellationNotice";
 
 type AddressSuggestion = {
   id: string;
@@ -79,6 +80,7 @@ function makeClientRequestId() {
 
 export function RiderRequestFormHome() {
   const router = useRouter();
+  const cancellationPolicy = useBookingCancellationPolicy();
 
   const [departureMode, setDepartureMode] = useState<DepartureMode>("ASAP");
   const [departureTime, setDepartureTime] = useState<string>("");
@@ -286,6 +288,7 @@ export function RiderRequestFormHome() {
 
   async function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    if (!cancellationPolicy.policy || cancellationPolicy.blocked || cancellationPolicy.balanceError || !cancellationPolicy.balanceReady) return;
     if (!validate()) return;
 
     if (!distanceMiles || distanceMiles <= 0) {
@@ -321,6 +324,7 @@ export function RiderRequestFormHome() {
           passengerCount,
           distanceMiles,
           paymentType, // "CASH" | "CARD"
+          cancellationConsent: bookingCancellationConsent(cancellationPolicy.policy, paymentType),
         }),
       });
 
@@ -508,9 +512,11 @@ export function RiderRequestFormHome() {
         )}
       </div>
 
+      <BookingCancellationNotice {...cancellationPolicy} paymentType={paymentType} />
+
       <button
         type="submit"
-        disabled={submitting}
+        disabled={submitting || !cancellationPolicy.policy || cancellationPolicy.blocked || cancellationPolicy.balanceError || !cancellationPolicy.balanceReady}
         className="w-full rounded bg-black px-4 py-2 text-sm font-medium text-white disabled:opacity-60"
       >
         {submitting ? "Requesting your ride…" : "Request ride"}

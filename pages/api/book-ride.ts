@@ -162,10 +162,12 @@ export default async function handler(
       }
 
       if (
-        ride.status === RideStatus.COMPLETED ||
-        ride.status === RideStatus.IN_ROUTE
+        ride.status !== RideStatus.OPEN &&
+        !(ride.status === RideStatus.ACCEPTED && ride.driverId === driverId)
       ) {
-        throw new Error("This ride is no longer available to accept.");
+        const e = new Error("This ride is no longer available to accept.");
+        (e as any).code = "TAKEN";
+        throw e;
       }
 
       if (ride.driverId && ride.driverId !== driverId) {
@@ -177,8 +179,13 @@ export default async function handler(
       const updated = await tx.ride.updateMany({
         where: {
           id: ride.id,
-          OR: [{ driverId: null }, { driverId }],
-          status: { notIn: [RideStatus.COMPLETED, RideStatus.IN_ROUTE] },
+          OR: [
+            {
+              status: RideStatus.OPEN,
+              OR: [{ driverId: null }, { driverId }],
+            },
+            { status: RideStatus.ACCEPTED, driverId },
+          ],
         },
         data: {
           driverId,

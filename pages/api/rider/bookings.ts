@@ -7,11 +7,13 @@ import { authOptions } from "../auth/[...nextauth]";
 import { prisma } from "../../../lib/prisma";
 import {
   BookingStatus,
+  NotificationType,
   DisputeStatus,
   PaymentType,
   RidePaymentStatus,
   TipStatus,
 } from "@prisma/client";
+import { resolveRideCancelledAt } from "@/lib/rides/resolveRideCancelledAt";
 
 type ApiBooking = {
   id: string;
@@ -22,6 +24,7 @@ type ApiBooking = {
   originCity: string;
   destinationCity: string;
   departureTime: string;
+  cancelledAt: string | null;
   rideStatus: string;
 
   driverName: string | null;
@@ -156,6 +159,13 @@ export default async function handler(
             originCity: true,
             destinationCity: true,
             departureTime: true,
+            cancelledAt: true,
+            driverId: true,
+            notifications: {
+              where: { type: NotificationType.RIDE_CANCELLED_BY_RIDER },
+              orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+              select: { userId: true, createdAt: true },
+            },
             status: true,
             distanceMiles: true,
             totalPriceCents: true,
@@ -338,6 +348,7 @@ export default async function handler(
         originCity: b.ride.originCity,
         destinationCity: b.ride.destinationCity,
         departureTime: b.ride.departureTime.toISOString(),
+        cancelledAt: resolveRideCancelledAt(b.ride),
         rideStatus: b.ride.status,
 
         driverName: b.ride.driver?.name ?? null,
@@ -400,6 +411,11 @@ export default async function handler(
       orderBy: { createdAt: "desc" },
       take: 20,
       include: {
+        notifications: {
+          where: { type: NotificationType.RIDE_CANCELLED_BY_RIDER },
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+          select: { userId: true, createdAt: true },
+        },
         driver: {
           select: {
             name: true,
@@ -409,18 +425,41 @@ export default async function handler(
       },
     });
 
-    const shapedRideOnly: ApiBooking[] = ridesWithoutBookings.map((r) => {
+    // Keep cancelled requests without a Booking in history. Do not use the
+    // active-request limit for cancellation history.
+    const cancelledRidesWithoutBookings = await prisma.ride.findMany({
+      where: {
+        riderId: userId,
+        status: "CANCELLED",
+        bookings: { none: {} },
+      },
+      orderBy: { departureTime: "desc" },
+      include: {
+        notifications: {
+          where: { type: NotificationType.RIDE_CANCELLED_BY_RIDER },
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+          select: { userId: true, createdAt: true },
+        },
+        driver: { select: { name: true, publicId: true } },
+      },
+    });
+
+    const shapedRideOnly: ApiBooking[] = [
+      ...ridesWithoutBookings,
+      ...cancelledRidesWithoutBookings,
+    ].map((r) => {
       const total = safeNonNegativeInt(r.totalPriceCents);
 
       return {
         id: `ride-${r.id}`,
         bookingId: null,
-        status: BookingStatus.PENDING,
+        status: r.status === "CANCELLED" ? BookingStatus.CANCELLED : BookingStatus.PENDING,
 
         rideId: r.id,
         originCity: r.originCity,
         destinationCity: r.destinationCity,
         departureTime: r.departureTime.toISOString(),
+        cancelledAt: resolveRideCancelledAt(r),
         rideStatus: r.status,
 
         driverName: r.driver?.name ?? null,
@@ -463,9 +502,17 @@ export default async function handler(
     const combined = [...shapedBookings, ...shapedRideOnly];
 
     combined.sort((a, b) => {
-      const da = new Date(a.departureTime).getTime();
-      const db = new Date(b.departureTime).getTime();
-      return db - da;
+      // Preserve the scheduled ordering for non-cancelled history. Cancelled
+      // records form a separate group, newest cancellation first, unknown last.
+      const ac = a.status === BookingStatus.CANCELLED || a.rideStatus === "CANCELLED";
+      const bc = b.status === BookingStatus.CANCELLED || b.rideStatus === "CANCELLED";
+      if (ac !== bc) return ac ? 1 : -1;
+      if (ac && bc) {
+        const da = a.cancelledAt ? Date.parse(a.cancelledAt) : -Infinity;
+        const db = b.cancelledAt ? Date.parse(b.cancelledAt) : -Infinity;
+        if (da !== db) return db - da;
+      }
+      return Date.parse(b.departureTime) - Date.parse(a.departureTime) || a.id.localeCompare(b.id);
     });
 
     return res.status(200).json({ ok: true, bookings: combined });

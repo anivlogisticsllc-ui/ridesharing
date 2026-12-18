@@ -6,6 +6,7 @@ import { getServerSession } from "next-auth";
 import { authOptions } from "@/pages/api/auth/[...nextauth]";
 import DriverRideAutoRefresh from "@/components/driver/DriverRideAutoRefresh";
 import { prisma } from "@/lib/prisma";
+import { buildDriverPayoutView } from "@/lib/payouts/buildDriverPayoutView";
 import {
   BookingStatus,
   DisputeStatus,
@@ -18,8 +19,6 @@ export const dynamic = "force-dynamic";
 
 type Props = { params: Promise<{ id: string }> };
 
-const PLATFORM_FEE_BPS = 1000;
-
 function money(cents: number | null | undefined) {
   const v = typeof cents === "number" && Number.isFinite(cents) ? cents : 0;
   return (v / 100).toFixed(2);
@@ -31,17 +30,9 @@ function normalizeCents(v: number | null | undefined): number {
     : 0;
 }
 
-function computeDriverSplit(grossAmountCents: number, tipAmountCents = 0) {
-  const gross = Math.max(0, Math.round(grossAmountCents));
-  const tip = Math.min(gross, Math.max(0, Math.round(tipAmountCents)));
-  const fee = Math.round((gross - tip) * (PLATFORM_FEE_BPS / 10000));
-  const net = Math.max(0, gross - fee);
-
-  return {
-    grossAmountCents: gross,
-    serviceFeeCents: fee,
-    netAmountCents: net,
-  };
+function displayMoney(cents: number | null | undefined): string {
+  if (typeof cents !== "number" || !Number.isSafeInteger(cents)) return "Not available";
+  return cents < 0 ? `-$${money(-cents)}` : `$${money(cents)}`;
 }
 
 export default async function RideDetailPage({ params }: Props) {
@@ -67,9 +58,17 @@ export default async function RideDetailPage({ params }: Props) {
 
   if (!ride || ride.driverId !== user.id) notFound();
 
+  // Completed ride earnings use the same read-only ledger as the dashboard,
+  // Driver Payments and Account Billing. Never choose an arbitrary duplicate.
+  const ledgerRows = ride.status === RideStatus.COMPLETED
+    ? (await buildDriverPayoutView(user.id)).transactions.filter(row => row.rideId === id)
+    : [];
+  const uniqueLedgerRow = ledgerRows.length === 1 ? ledgerRows[0] : null;
+
   const booking = await prisma.booking.findFirst({
     where: {
       rideId: id,
+      ...(uniqueLedgerRow ? { id: uniqueLedgerRow.bookingId } : {}),
       status: { in: [BookingStatus.ACCEPTED, BookingStatus.COMPLETED] },
     },
     orderBy: { createdAt: "asc" },
@@ -90,6 +89,8 @@ export default async function RideDetailPage({ params }: Props) {
     },
   });
 
+  const ledger = uniqueLedgerRow && booking?.id === uniqueLedgerRow.bookingId
+    ? uniqueLedgerRow : null;
   const paymentRiderId = booking?.riderId ?? ride.riderId;
 
   const latestRidePayment =
@@ -104,6 +105,9 @@ export default async function RideDetailPage({ params }: Props) {
           select: {
             id: true,
             status: true,
+            provider: true,
+            stripePaymentIntentId: true,
+            stripeChargeId: true,
             baseAmountCents: true,
             discountCents: true,
             finalAmountCents: true,
@@ -178,8 +182,6 @@ export default async function RideDetailPage({ params }: Props) {
     return typeof value === "number" && Number.isFinite(value)
       ? Math.max(0, Math.round(value)) : null;
   }
-  const cardCaptured = latestRidePayment?.status === RidePaymentStatus.SUCCEEDED
-    && Boolean(latestRidePayment.capturedAt);
   const baseCents = availableCents(latestRidePayment?.baseAmountCents)
     ?? availableCents(booking?.baseAmountCents) ?? rideEstimateCents;
   const discountCents = availableCents(latestRidePayment?.discountCents)
@@ -187,43 +189,42 @@ export default async function RideDetailPage({ params }: Props) {
   const tipCents = normalizeCents(latestRidePayment?.tipAmountCents);
   const fareAfterDiscount = availableCents(booking?.finalAmountCents)
     ?? Math.max(0, baseCents - discountCents);
-  const totalChargedCents = cardCaptured
-    ? availableCents(latestRidePayment?.finalAmountCents) ?? fareAfterDiscount + tipCents
-    : fareAfterDiscount + tipCents;
-  const paymentConfirmed = booking?.paymentType === PaymentType.CARD
-    ? cardCaptured : booking?.paymentType === PaymentType.CASH && ride.status === RideStatus.COMPLETED;
-  const paymentFailed = latestRidePayment != null && !cardCaptured
-    && latestRidePayment.status !== RidePaymentStatus.AUTHORIZED
-    && latestRidePayment.status !== RidePaymentStatus.PENDING;
-  const refreshPayment = booking?.paymentType === PaymentType.CARD && !cardCaptured;
-
-  const convenienceFeeCents = Math.max(
-    0,
-    totalChargedCents - Math.max(0, baseCents - discountCents) - tipCents
-  );
-
+  const estimatedTotalCents = fareAfterDiscount + tipCents;
   const fallbackCharged = Boolean(booking?.cashNotPaidAt && booking?.fallbackCardChargedAt);
   const originallyCash = booking?.originalPaymentType === PaymentType.CASH;
   const originallyCard = booking?.originalPaymentType === PaymentType.CARD;
+  const switchedToCardFallback = originallyCash && booking?.paymentType === PaymentType.CARD && fallbackCharged;
 
-  const switchedToCardFallback =
-    originallyCash && booking?.paymentType === PaymentType.CARD && fallbackCharged;
-
-  const refundAmountCents = Math.min(
-    normalizeCents(dispute?.refundAmountCents),
-    totalChargedCents
-  );
+  // Card history is separate from earnings. A refunded capture remains a
+  // historical capture; the gross cash-preserved fare is not that card charge.
+  const localCapturedAmountCents = latestRidePayment?.provider === "STRIPE" &&
+    (latestRidePayment.status === RidePaymentStatus.SUCCEEDED ||
+      latestRidePayment.status === RidePaymentStatus.REFUNDED) &&
+    latestRidePayment.capturedAt && latestRidePayment.stripePaymentIntentId &&
+    latestRidePayment.stripeChargeId &&
+    Number.isSafeInteger(latestRidePayment.finalAmountCents) &&
+    (latestRidePayment.finalAmountCents ?? 0) > 0
+      ? latestRidePayment.finalAmountCents : null;
+  const recordedCardAmountCents = switchedToCardFallback
+    ? ledger?.recordedFallbackCardAmountCents ?? null
+    : localCapturedAmountCents;
+  const cardCaptured = recordedCardAmountCents !== null && latestRidePayment?.status === RidePaymentStatus.SUCCEEDED;
+  const refundAmountCents = normalizeCents(dispute?.refundAmountCents);
   const refundedAfterDispute = Boolean(dispute?.refundIssued && refundAmountCents > 0);
-
-  const netCardProcessorResultCents = Math.max(0, totalChargedCents - refundAmountCents);
-
-  const originalDriverSplit = computeDriverSplit(totalChargedCents, tipCents);
-
-  const preservedCashAccounting = switchedToCardFallback && refundedAfterDispute;
-
-  const effectiveDriverSplit = preservedCashAccounting
-    ? originalDriverSplit
-    : computeDriverSplit(netCardProcessorResultCents, Math.min(tipCents, netCardProcessorResultCents));
+  const refundMatchesLedger = refundedAfterDispute && ledger?.refundIssued === true &&
+    ledger.refundAmountCents === refundAmountCents &&
+    ledger.refundIssuedAt !== null && ledger.refundIssuedAt === dispute?.refundIssuedAt?.toISOString();
+  const netCardAfterRefundCents = refundMatchesLedger && recordedCardAmountCents !== null &&
+    refundAmountCents <= recordedCardAmountCents ? recordedCardAmountCents - refundAmountCents : null;
+  const preservedCashAccounting = ledger?.settlementType === "CASH_PRESERVED";
+  const driverEarningsCents = ledger ? ledger.netAmountCents - ledger.driverDisputeFeeCents : null;
+  const paymentFailed = latestRidePayment != null &&
+    latestRidePayment.status === RidePaymentStatus.FAILED;
+  const refreshPayment = ride.status === RideStatus.COMPLETED && booking?.paymentType === PaymentType.CARD &&
+    !refundedAfterDispute && !cardCaptured &&
+    (latestRidePayment?.status === RidePaymentStatus.AUTHORIZED || latestRidePayment?.status === RidePaymentStatus.PENDING);
+  const convenienceFeeCents = recordedCardAmountCents !== null
+    ? Math.max(0, recordedCardAmountCents - Math.max(0, baseCents - discountCents) - tipCents) : null;
 
   const originalSelectionLabel = originallyCash
     ? "CASH"
@@ -237,25 +238,43 @@ export default async function RideDetailPage({ params }: Props) {
 
   let processingLabel = "Standard settlement";
   if (switchedToCardFallback && refundedAfterDispute) {
-    processingLabel = "Fallback card charged, then refunded after dispute";
+    processingLabel = "Fallback card charge and refund recorded";
   } else if (switchedToCardFallback) {
-    processingLabel = "Fallback card charged after unpaid cash";
+    processingLabel = "Fallback card charge recorded";
   } else if (booking?.paymentType === PaymentType.CARD) {
-    processingLabel = cardCaptured ? "Card payment captured" : paymentFailed ? "Payment needs review" : "Awaiting final card capture";
+    processingLabel = refundedAfterDispute ? "Card refund recorded" : cardCaptured ? "Card payment captured (recorded)" : paymentFailed ? "Payment needs review" : "Awaiting final card capture";
   } else if (booking?.paymentType === PaymentType.CASH) {
     processingLabel = "Cash settlement";
   }
 
-  let finalOutcomeLabel = cardCaptured ? "CARD settled" : paymentFailed ? "Payment needs review" : "Awaiting capture";
-  if (preservedCashAccounting) {
-    finalOutcomeLabel = "CASH preserved";
-  } else if (booking?.paymentType === PaymentType.CASH) {
-    finalOutcomeLabel = "CASH settled";
+  let finalOutcomeLabel = "Not finalized";
+  if (ride.status === RideStatus.CANCELLED) finalOutcomeLabel = "Cancelled";
+  else if (ride.status === RideStatus.COMPLETED) {
+    if (!ledger || ledger.settlementType === "UNKNOWN") finalOutcomeLabel = "Accounting requires review";
+    else if (preservedCashAccounting) finalOutcomeLabel = "CASH preserved";
+    else if (ledger.settlementType === "CASH_COLLECTED") finalOutcomeLabel = "Cash collected";
+    else if (ledger.settlementType === "REFUND_ADJUSTED") finalOutcomeLabel = "Refund adjusted";
+    else if (ledger.settlementType === "CARD_PAYOUT") finalOutcomeLabel = ledger.payoutEligible
+      ? "CARD settled (recorded)" : ledger.exclusionReason ?? "Card payment requires review";
   }
 
-  const effectivePlatformFeeCents = preservedCashAccounting
-    ? originalDriverSplit.serviceFeeCents
-    : effectiveDriverSplit.serviceFeeCents;
+  const summaryLabel = ride.status === RideStatus.CANCELLED ? "Recorded estimate (not a charge)"
+    : preservedCashAccounting ? "Preserved cash fare"
+    : refundedAfterDispute ? "Card amount after refund"
+    : recordedCardAmountCents !== null ? "Card charge (recorded)"
+    : ledger?.settlementType === "CASH_COLLECTED" ? "Cash fare (recorded)"
+    : "Current fare estimate";
+  const summaryAmountCents = ride.status === RideStatus.CANCELLED ? estimatedTotalCents
+    : preservedCashAccounting ? ledger?.grossAmountCents ?? null
+    : refundedAfterDispute ? netCardAfterRefundCents
+    : recordedCardAmountCents !== null ? recordedCardAmountCents
+    : ledger?.settlementType === "CASH_COLLECTED" ? ledger.grossAmountCents : estimatedTotalCents;
+  const summaryNote = ride.status === RideStatus.CANCELLED ? "Ride cancelled"
+    : preservedCashAccounting ? "Fallback card refunded. Cash preserved; no bank payout."
+    : refundedAfterDispute ? netCardAfterRefundCents === null ? "Refund reconciliation required" : "Recorded card amount less refund, before processing fees"
+    : cardCaptured ? "Card capture recorded"
+    : ledger?.settlementType === "CASH_COLLECTED" ? "Collected directly in cash"
+    : "Final payment has not been confirmed";
 
   return (
     <main className="min-h-[calc(100vh-4rem)] bg-slate-50">
@@ -320,13 +339,13 @@ export default async function RideDetailPage({ params }: Props) {
 
             <div className="text-right">
               <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                {paymentConfirmed ? "Total charged" : "Current total"}
+                {summaryLabel}
               </p>
               <p className="text-lg font-semibold text-slate-900">
-                ${money(totalChargedCents)}
+                {displayMoney(summaryAmountCents)}
               </p>
               <p className="text-[11px] text-slate-500">
-                {paymentConfirmed ? "Payment recorded" : "Final payment has not been confirmed"}
+                {summaryNote}
               </p>
             </div>
           </div>
@@ -357,7 +376,7 @@ export default async function RideDetailPage({ params }: Props) {
           <div className="grid gap-2 text-sm text-slate-700 sm:grid-cols-5">
             <div>
               <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                Base fare
+                {switchedToCardFallback ? "Fallback card base fare" : "Base fare"}
               </p>
               <p className="mt-1 font-semibold">${money(baseCents)}</p>
             </div>
@@ -371,7 +390,7 @@ export default async function RideDetailPage({ params }: Props) {
 
             <div>
               <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                Discount
+                {switchedToCardFallback ? "Fallback card discount" : "Discount"}
               </p>
               <p className="mt-1 font-semibold">
                 {discountCents > 0 ? `-$${money(discountCents)}` : "$0.00"}
@@ -383,16 +402,16 @@ export default async function RideDetailPage({ params }: Props) {
                 Convenience fee
               </p>
               <p className="mt-1 font-semibold">
-                {convenienceFeeCents > 0 ? `$${money(convenienceFeeCents)}` : "$0.00"}
+                {convenienceFeeCents === null ? "Not confirmed" : displayMoney(convenienceFeeCents)}
               </p>
             </div>
 
             <div>
               <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                {paymentConfirmed ? "Driver earnings" : "Estimated driver earnings"}
+                {ledger?.settlementType === "UNKNOWN" ? "Ledger earnings (review)" : "Driver earnings after fees"}
               </p>
               <p className="mt-1 font-semibold">
-                ${money(effectiveDriverSplit.netAmountCents)}
+                {displayMoney(driverEarningsCents)}
               </p>
             </div>
           </div>
@@ -469,7 +488,7 @@ export default async function RideDetailPage({ params }: Props) {
               </div>
               <div>
                 <p className="text-xs text-amber-700">Fallback card charged amount</p>
-                <p className="mt-1 font-medium">${money(totalChargedCents)}</p>
+                <p className="mt-1 font-medium">{displayMoney(recordedCardAmountCents)}</p>
               </div>
               <div>
                 <p className="text-xs text-amber-700">Cash not paid at</p>
@@ -527,55 +546,63 @@ export default async function RideDetailPage({ params }: Props) {
             <div className="rounded-xl border border-emerald-200 bg-white/70 p-3">
               <div className="flex items-center justify-between">
                 <span>Original captured amount</span>
-                <span className="font-semibold">${money(totalChargedCents)}</span>
+                <span className="font-semibold">{displayMoney(recordedCardAmountCents)}</span>
               </div>
               <div className="mt-1 flex items-center justify-between">
                 <span>Refund after dispute</span>
                 <span className="font-semibold">-${money(refundAmountCents)}</span>
               </div>
               <div className="mt-2 flex items-center justify-between border-t border-emerald-200 pt-2">
-                <span className="font-semibold">Net card processor result</span>
-                <span className="font-semibold">${money(netCardProcessorResultCents)}</span>
+                <span className="font-semibold">Card amount after refund (before processing fees)</span>
+                <span className="font-semibold">{displayMoney(netCardAfterRefundCents)}</span>
               </div>
             </div>
 
-            <div className="rounded-xl border border-emerald-200 bg-white/70 p-3">
-              <p className="text-xs font-semibold uppercase tracking-wide text-emerald-800">
-                Driver payout effect
-              </p>
-              <div className="mt-2 space-y-1">
-                <div className="flex items-center justify-between">
-                  <span>Original driver earnings</span>
-                  <span className="font-semibold">
-                    ${money(originalDriverSplit.netAmountCents)}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span>
-                    {preservedCashAccounting
-                      ? "Effective driver earnings (cash preserved)"
-                      : "Effective driver earnings"}
-                  </span>
-                  <span className="font-semibold">
-                    ${money(effectiveDriverSplit.netAmountCents)}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span>
-                    {preservedCashAccounting ? "Platform fee preserved" : "Effective platform fee"}
-                  </span>
-                  <span className="font-semibold">
-                    ${money(effectivePlatformFeeCents)}
-                  </span>
-                </div>
-              </div>
+            {!refundMatchesLedger || netCardAfterRefundCents === null ? (
+              <p className="text-xs text-amber-900">Card charge/refund reconciliation is incomplete. Recorded amounts are not a live Stripe balance.</p>
+            ) : null}
+          </section>
+        ) : null}
 
-              <p className="mt-3 text-xs text-emerald-800">
-                {preservedCashAccounting
-                  ? "The fallback card charge was refunded, but the ride still remains cash-preserved for driver earnings and platform fee accounting."
-                  : "The refund changed the card-side result and the effective payout values."}
-              </p>
-            </div>
+        {ride.status === RideStatus.COMPLETED ? (
+          <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 text-sm text-slate-700 shadow-sm">
+            <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500">Driver accounting</h2>
+            {ledger ? (
+              <>
+                <div className="space-y-2 rounded-xl border border-slate-200 p-3">
+                  <div className="flex justify-between gap-3">
+                    <span>{preservedCashAccounting ? "Preserved cash fare" : "Ledger gross amount"}</span>
+                    <span className="font-semibold">{displayMoney(ledger.grossAmountCents)}</span>
+                  </div>
+                  <div className="flex justify-between gap-3">
+                    <span>Platform fee</span>
+                    <span>{displayMoney(-ledger.serviceFeeCents)}</span>
+                  </div>
+                  <div className="flex justify-between gap-3">
+                    <span>Earnings before dispute fee</span>
+                    <span>{displayMoney(ledger.netAmountCents)}</span>
+                  </div>
+                  <div className="flex justify-between gap-3">
+                    <span>Dispute processing fee</span>
+                    <span className={ledger.driverDisputeFeeCents > 0 ? "text-rose-700" : undefined}>{displayMoney(-ledger.driverDisputeFeeCents)}</span>
+                  </div>
+                  <div className="flex justify-between gap-3 border-t border-slate-200 pt-2 font-semibold">
+                    <span>{ledger.settlementType === "UNKNOWN" ? "Ledger earnings (review required)" : "Driver earnings after fees"}</span>
+                    <span>{displayMoney(driverEarningsCents)}</span>
+                  </div>
+                </div>
+                <p className="text-xs text-slate-600">
+                  {preservedCashAccounting ? "Cash preserved. No bank payout for this ride."
+                    : ledger.payoutEligible ? "Eligible in the current driver ledger; not a bank payout confirmation."
+                    : ledger.exclusionReason ?? "Not eligible for bank payout in the current driver ledger."}
+                </p>
+                {!ledger.payoutEligible && ledger.settlementType === "CARD_PAYOUT" ? (
+                  <p className="text-xs text-amber-900">Earnings are expected, not confirmed for bank payout.</p>
+                ) : null}
+              </>
+            ) : (
+              <p className="text-sm text-amber-900" role="status">A unique matching driver accounting entry is unavailable. Earnings require reconciliation; no estimated fare was substituted.</p>
+            )}
           </section>
         ) : null}
 

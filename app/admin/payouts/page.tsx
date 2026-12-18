@@ -89,6 +89,8 @@ type DriverPayoutWeek = {
 
   cashRideServiceFeeOffsetCents: number;
   finalTransferAmountCents: number;
+  cancellationCompensationCents: number;
+  payoutBlockedReason: string | null;
 };
 
 type BillingResponse =
@@ -395,6 +397,7 @@ export default function AdminPayoutsPage() {
         body: JSON.stringify({
           driverId: selectedDriverId,
           payoutWeekKey: selectedWeekKey,
+          expectedAmountCents: selectedWeek?.finalTransferAmountCents,
         }),
       });
 
@@ -433,6 +436,7 @@ export default function AdminPayoutsPage() {
       return;
     }
 
+    if (!window.confirm(`Send the recorded payout of ${money(selectedWeek.payoutAmountCents)}?`)) return;
     try {
       setExecuting(true);
       setError(null);
@@ -445,6 +449,8 @@ export default function AdminPayoutsPage() {
         },
         body: JSON.stringify({
           payoutId: selectedWeek.payoutId,
+          expectedAmountCents: selectedWeek.payoutAmountCents,
+          confirmed: true,
         }),
       });
 
@@ -492,6 +498,9 @@ export default function AdminPayoutsPage() {
 
   const canCreate =
     !!selectedWeek &&
+    !selectedWeek.payoutBlockedReason &&
+    !selectedWeek.payoutId &&
+    selectedWeek.finalTransferAmountCents > 0 &&
     (selectedWeek.payoutStatus === "NONE" || selectedWeek.payoutStatus === "FAILED") &&
     !creating &&
     !executing;
@@ -507,6 +516,7 @@ export default function AdminPayoutsPage() {
     selectedWeek.payoutStatus === "PENDING" &&
     !!selectedWeek.payoutId &&
     !hasPayoutAmountMismatch &&
+    !selectedWeek.payoutBlockedReason &&
     selectedWeek.finalTransferAmountCents > 0 &&
     isPayoutReady &&
     !creating &&
@@ -836,6 +846,8 @@ export default function AdminPayoutsPage() {
                     </div>
                 </div>
 
+                <div className="mt-3 text-sm text-slate-700">Cancellation compensation included: {money(selectedWeek.cancellationCompensationCents ?? 0)} (actual processing cost deducted; no platform fee).</div>
+                {selectedWeek.payoutBlockedReason && <p className="mt-3 rounded-xl bg-amber-50 p-3 text-sm text-amber-900">{selectedWeek.payoutBlockedReason}</p>}
                 <div className="mt-5 rounded-xl border border-slate-200 p-4 text-sm text-slate-700">
                   <div>Payout status: {selectedWeek.payoutStatus}</div>
                   {selectedWeek.payoutId &&

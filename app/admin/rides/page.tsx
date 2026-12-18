@@ -4,6 +4,8 @@ import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useSession } from "next-auth/react";
+import { adminPaymentStateLabels, type AdminRidePayment, type AdminPaymentState } from "@/lib/payments/adminRidePaymentView";
+import { isAwaitingDriverAuthorization, cancelledRideWithoutPaymentRecord } from "@/lib/payments/adminRidePaymentView";
 
 type RideRow = {
   id: string;
@@ -30,6 +32,9 @@ type RideRow = {
     email: string | null;
     publicId: string | null;
   } | null;
+
+  payments: AdminRidePayment[];
+  bookingCount: number;
 
   latestBooking:
     | (Record<string, any> & {
@@ -169,6 +174,9 @@ export default function AdminRidesPage() {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("ALL");
   const [paymentFilter, setPaymentFilter] = useState<PaymentFilter>("ALL");
   const [dateFilter, setDateFilter] = useState<DateFilter>("LAST_7_DAYS");
+  const [settlementFilter, setSettlementFilter] = useState<AdminPaymentState | "ALL" | "MISSING" | "NO_AUTHORIZATION">("ALL");
+  const [lookup, setLookup] = useState<{ query: string; rides: RideRow[]; error?: string } | null>(null);
+  const [lookupVersion, setLookupVersion] = useState(0);
 
   async function load() {
     try {
@@ -189,6 +197,7 @@ export default function AdminRidesPage() {
       }
 
       setRides(data.rides || []);
+      setLookupVersion(v => v + 1);
     } catch (e) {
       console.error(e);
       setError("Failed to load rides.");
@@ -217,9 +226,35 @@ export default function AdminRidesPage() {
   }, [status, session, role]);
 
   const needle = useMemo(() => normalize(q), [q]);
+  const exactQuery = q.trim();
+  const isIdentifier = /^(?:c[a-z0-9]{24}|(?:pi|ch)_[A-Za-z0-9_]+)$/i.test(exactQuery);
+
+  useEffect(() => {
+    if (status !== "authenticated" || role !== "ADMIN" || !isIdentifier) return;
+    const controller = new AbortController();
+    setLookup(null);
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/admin/rides?identifier=${encodeURIComponent(exactQuery)}`, {
+          cache: "no-store", signal: controller.signal,
+        });
+        const data = (await res.json()) as ApiResponse;
+        if (!res.ok || !data.ok) throw new Error("Exact identifier lookup failed.");
+        if (!controller.signal.aborted) setLookup({ query: exactQuery, rides: data.rides });
+      } catch (e) {
+        if (!controller.signal.aborted) setLookup({ query: exactQuery, rides: [], error: "Exact identifier lookup failed. Refresh to retry." });
+      }
+    }, 250);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [exactQuery, isIdentifier, status, role, lookupVersion]);
+
+  const exactMatches = isIdentifier && lookup?.query === exactQuery ? lookup.rides : null;
+  const exactPending = isIdentifier && lookup?.query !== exactQuery;
+  const exactError = isIdentifier && lookup?.query === exactQuery ? lookup.error : undefined;
 
   const jumpTarget = useMemo(() => {
     if (!needle) return null;
+    if (isIdentifier) return exactMatches?.length === 1 ? exactMatches[0].id : null;
 
     const exact = rides.find((r) => normalize(r.id) === needle);
     if (exact) return exact.id;
@@ -228,15 +263,28 @@ export default function AdminRidesPage() {
     if (prefixMatches.length === 1) return prefixMatches[0].id;
 
     return null;
-  }, [rides, needle]);
+  }, [rides, needle, isIdentifier, exactMatches]);
 
   const filtered = useMemo(() => {
+    if (isIdentifier) return exactMatches ?? [];
     const result = rides.filter((r) => {
       const rideStatus = String(r.status || "").toUpperCase();
       const paymentType = String(r.latestBooking?.paymentType || "UNKNOWN").toUpperCase();
 
       if (statusFilter !== "ALL" && rideStatus !== statusFilter) return false;
       if (paymentFilter !== "ALL" && paymentType !== paymentFilter) return false;
+      const cardPayments = (r.payments ?? []).filter(p => p.stripeCard);
+      if (
+        settlementFilter === "MISSING" &&
+        !(
+          paymentType === "CARD" &&
+          cardPayments.length === 0 &&
+          !isAwaitingDriverAuthorization(r) &&
+          cancelledRideWithoutPaymentRecord(r) !== "CARD"
+        )
+      ) return false;
+      if (settlementFilter === "NO_AUTHORIZATION" && cancelledRideWithoutPaymentRecord(r) !== "CARD") return false;
+      if (settlementFilter !== "ALL" && settlementFilter !== "MISSING" && settlementFilter !== "NO_AUTHORIZATION" && !cardPayments.some(p => p.state === settlementFilter)) return false;
 
       const requestedAt = r.createdAt || r.departureTime;
       if (!matchesDateFilter(requestedAt, dateFilter)) return false;
@@ -254,6 +302,8 @@ export default function AdminRidesPage() {
         r.driver?.name ?? "",
         r.driver?.publicId ?? "",
         r.latestBooking?.paymentType ?? "",
+        r.latestBooking?.id ?? "",
+        ...(r.payments ?? []).flatMap(p => [p.id, p.stripePaymentIntentId ?? "", p.stripeChargeId ?? "", adminPaymentStateLabels[p.state]]),
       ]
         .join(" ")
         .toLowerCase();
@@ -278,7 +328,7 @@ export default function AdminRidesPage() {
     });
 
     return result;
-  }, [rides, needle, statusFilter, paymentFilter, dateFilter]);
+  }, [rides, needle, statusFilter, paymentFilter, dateFilter, settlementFilter, isIdentifier, exactMatches]);
 
   function onJump() {
     if (!jumpTarget) return;
@@ -290,6 +340,7 @@ export default function AdminRidesPage() {
     setStatusFilter("ALL");
     setPaymentFilter("ALL");
     setDateFilter("LAST_7_DAYS");
+    setSettlementFilter("ALL");
   }
 
   return (
@@ -299,7 +350,7 @@ export default function AdminRidesPage() {
           <div>
             <h1 className="text-3xl font-semibold text-slate-900">Rides</h1>
             <p className="mt-1 text-sm text-slate-600">
-              All rides with latest booking, payment type, and ride timestamps.
+              Recent 300 updated rides. Exact ride, booking, payment, PaymentIntent and Charge IDs search the entire database.
             </p>
           </div>
 
@@ -322,7 +373,7 @@ export default function AdminRidesPage() {
         </header>
 
         <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-          <div className="grid gap-3 lg:grid-cols-[minmax(280px,1.8fr)_160px_160px_160px_auto_auto]">
+          <div className="grid gap-3 md:grid-cols-3 xl:grid-cols-[minmax(240px,1.8fr)_130px_120px_160px_140px_auto_auto]">
             <div>
               <label className="mb-1 block text-[11px] font-medium uppercase tracking-wide text-slate-500">
                 Search
@@ -333,7 +384,7 @@ export default function AdminRidesPage() {
                 onKeyDown={(e) => {
                   if (e.key === "Enter") onJump();
                 }}
-                placeholder="Ride id, city, status, rider/driver email, payment..."
+                placeholder="Ride, booking, payment, Stripe ID or address..."
                 className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-slate-200"
               />
             </div>
@@ -358,7 +409,7 @@ export default function AdminRidesPage() {
 
             <div>
               <label className="mb-1 block text-[11px] font-medium uppercase tracking-wide text-slate-500">
-                Payment
+                Method
               </label>
               <select
                 value={paymentFilter}
@@ -372,6 +423,15 @@ export default function AdminRidesPage() {
               </select>
             </div>
 
+            <div>
+              <label className="mb-1 block text-[11px] font-medium uppercase tracking-wide text-slate-500">Payment status</label>
+              <select value={settlementFilter} onChange={e => setSettlementFilter(e.target.value as AdminPaymentState | "ALL" | "MISSING" | "NO_AUTHORIZATION")} className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm">
+                <option value="ALL">All</option>
+                {Object.entries(adminPaymentStateLabels).filter(([key]) => key !== "OTHER").map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                <option value="NO_AUTHORIZATION">Cancelled; no authorization recorded</option>
+                <option value="MISSING">Missing card record</option>
+              </select>
+            </div>
             <div>
               <label className="mb-1 block text-[11px] font-medium uppercase tracking-wide text-slate-500">
                 Requested
@@ -417,6 +477,8 @@ export default function AdminRidesPage() {
           </div>
         </section>
 
+        {isIdentifier ? <p className="text-sm text-slate-600">{exactPending ? "Searching entire database..." : exactError ?? "Exact ID search ignores all list filters and the recent-ride limit."}</p> : null}
+        <p className="text-xs text-slate-500">Card amounts and statuses are recorded locally, not a live Stripe balance. Multiple attempts are shown separately, never summed. Payment status filters match recorded card attempts or the selected missing/no-authorization category.</p>
         {loading ? (
           <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
             <p className="text-sm text-slate-500">Loading…</p>
@@ -426,15 +488,18 @@ export default function AdminRidesPage() {
             <p className="text-sm font-medium">{error}</p>
           </div>
         ) : (
-          <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
-            <table className="w-full table-fixed text-left text-sm">
+          <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-sm">
+            <table className="w-full min-w-[1600px] text-left text-sm">
               <thead className="border-b border-slate-200 bg-slate-50">
                 <tr className="text-slate-700">
                   <th className="w-[96px] p-3">Ride</th>
                   <th className="w-[24%] p-3">Route</th>
                   <th className="w-[96px] p-3">Status</th>
                   <th className="w-[90px] p-3">Payment</th>
-                  <th className="w-[80px] p-3">Fare</th>
+                  <th className="w-[80px] p-3">Ride fare</th>
+                  <th className="min-w-[140px] p-3">Stripe pre-auth / amount</th>
+                  <th className="min-w-[120px] p-3">Captured (recorded)</th>
+                  <th className="min-w-[170px] p-3">Payment status</th>
                   <th className="w-[18%] p-3">Rider</th>
                   <th className="w-[18%] p-3">Driver</th>
                   <th className="w-[132px] p-3">Requested</th>
@@ -446,9 +511,18 @@ export default function AdminRidesPage() {
               <tbody>
                 {filtered.map((r) => {
                   const paymentType = String(r.latestBooking?.paymentType || "UNKNOWN").toUpperCase();
+                  const cardPayments = (r.payments ?? []).filter(p => p.stripeCard);
+                  const cancelledWithoutPayment = cancelledRideWithoutPaymentRecord(r);
+                  const requiresPaymentAttention = (r.status === "COMPLETED" && (
+                    (paymentType === "CARD" && cardPayments.length === 0) ||
+                    cardPayments.some(p => ["UNCAPTURED", "REVIEW", "FAILED", "CANCELED"].includes(p.state))
+                  )) || (r.status === "CANCELLED" && (
+                    (paymentType === "CARD" && cardPayments.length === 0 && cancelledWithoutPayment !== "CARD") ||
+                    cardPayments.some(p => p.state !== "CANCELED")
+                  ));
 
                   return (
-                    <tr key={r.id} className="border-b border-slate-100 align-top">
+                    <tr key={r.id} className={`border-b align-top ${requiresPaymentAttention ? "border-rose-200 bg-rose-50" : "border-slate-100"}`}>
                       <td className="p-3">
                         <Link
                           className="font-medium text-slate-900 underline"
@@ -470,6 +544,9 @@ export default function AdminRidesPage() {
 
                       <td className="p-3">
                         {pill(String(r.status || "-"), statusTone(r.status))}
+                        {requiresPaymentAttention ? (
+                          <div className="mt-2 text-xs font-semibold text-rose-700">Payment requires attention</div>
+                        ) : null}
                       </td>
 
                       <td className="p-3">
@@ -478,6 +555,30 @@ export default function AdminRidesPage() {
 
                       <td className="p-3 font-medium text-slate-900">
                         {money(r.totalPriceCents)}
+                      </td>
+                      <td className="p-3 text-slate-800">
+                        {cardPayments.length ? cardPayments.map((p, i) => <div key={p.id} className="mb-2"><div className="font-medium">{money(p.amountCents)} {p.currency.toUpperCase()}</div><div className="text-xs text-slate-500">#{i+1} {p.amountLabel}</div></div>) : "-"}
+                      </td>
+                      <td className="p-3 text-slate-800">
+                        {cardPayments.length ? cardPayments.map((p, i) => <div key={p.id} className="mb-2"><div className="font-medium">{money(p.capturedAmountCents)}</div><div className="text-xs text-slate-500">#{i+1} {p.state === "CANCELED" ? "No capture recorded" : p.capturedAmountCents === null ? "Unverified" : p.capturedAmountCents === 0 ? "Not confirmed" : "Local record"}</div></div>) : "-"}
+                      </td>
+                      <td className="p-3">
+                        {cardPayments.length ? cardPayments.map((p, i) => <div key={p.id} className="mb-2"><div className="text-xs text-slate-500">#{i+1}</div>{pill(adminPaymentStateLabels[p.state], p.state === "CAPTURED" ? "bg-emerald-50 text-emerald-700 ring-emerald-200" : ["UNCAPTURED", "REVIEW", "FAILED"].includes(p.state) ? "bg-rose-50 text-rose-700 ring-rose-200" : "bg-slate-50 text-slate-700 ring-slate-200")}{p.deadlineExpired && p.state === "UNCAPTURED" ? <div className="mt-1 text-xs text-rose-700">Tip deadline expired</div> : null}</div>) : isAwaitingDriverAuthorization(r)
+                          ? pill(
+                              "Awaiting driver acceptance",
+                              "bg-slate-50 text-slate-600 ring-slate-200"
+                            )
+                          : cancelledWithoutPayment
+                            ? pill(
+                                cancelledWithoutPayment === "CARD" ? "Cancelled; no authorization recorded" : "Cancelled; no payment recorded",
+                                "bg-slate-50 text-slate-600 ring-slate-200"
+                              )
+                          : paymentType === "CARD"
+                            ? pill(
+                                "Missing card record",
+                                "bg-rose-50 text-rose-700 ring-rose-200"
+                              )
+                            : "-"}
                       </td>
 
                       <td className="p-3">
@@ -514,8 +615,8 @@ export default function AdminRidesPage() {
 
                 {filtered.length === 0 ? (
                   <tr>
-                    <td className="p-4 text-slate-500" colSpan={10}>
-                      No rides match the current filters.
+                    <td className="p-4 text-slate-500" colSpan={13}>
+                      {exactPending ? "Searching..." : exactError ?? (isIdentifier ? "No exact identifier match." : "No rides match the current filters.")}
                     </td>
                   </tr>
                 ) : null}

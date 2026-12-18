@@ -3,9 +3,11 @@
 "use client";
 
 import { useParams, useRouter } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { RideCancellationDialog, canCancelRiderRide as canCancelTrip } from "@/components/rider/RideCancellationDialog";
+import type { RiderCancellationConfirmation } from "@/lib/rides/riderCancellationQuote";
 
-type BookingStatus = "PENDING" | "CONFIRMED" | "COMPLETED" | "CANCELLED" | "EXPIRED";
+type BookingStatus = "PENDING" | "CONFIRMED" | "ACCEPTED" | "COMPLETED" | "CANCELLED" | "EXPIRED";
 type PaymentType = "CARD" | "CASH";
 type TipStatus =
   | "NOT_OFFERED"
@@ -92,10 +94,13 @@ function normalizeCents(v: number | null | undefined): number {
   return typeof v === "number" && Number.isFinite(v) ? Math.max(0, Math.round(v)) : 0;
 }
 
+function isCancelledTrip(b: Booking): boolean {
+  return b.status === "CANCELLED" || b.rideStatus === "CANCELLED";
+}
+
 function isChatReadOnly(b: Booking): boolean {
   const completed = b.status === "COMPLETED" || b.rideStatus === "COMPLETED";
-  const cancelledLike = b.status === "CANCELLED" || b.status === "EXPIRED";
-  return completed || cancelledLike;
+  return completed || isCancelledTrip(b) || b.status === "EXPIRED";
 }
 
 function getBaseFareCents(b: Booking): number | null {
@@ -119,6 +124,15 @@ function getDisplayPaymentLabel(b: Booking): string {
 }
 
 function getRideStatusBanner(booking: Booking) {
+  if (isCancelledTrip(booking)) {
+    return {
+      bg: "#fef2f2",
+      border: "#fecaca",
+      text: "#991b1b",
+      label: "Trip cancelled.",
+    };
+  }
+
   if (booking.rideStatus === "ACCEPTED") {
     return {
       bg: "#eff6ff",
@@ -190,6 +204,18 @@ export default function RiderTripPage() {
     null
   );
 
+  const [cancelSubmitting, setCancelSubmitting] = useState(false);
+  const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
+
+  useEffect(() => {
+    if (cancelDialogOpen && (!booking || !canCancelTrip(booking))) {
+      setCancelDialogOpen(false);
+    }
+  }, [cancelDialogOpen, booking]);
+  const [cancelNotice, setCancelNotice] = useState<string | null>(null);
+  const [cancelError, setCancelError] = useState<string | null>(null);
+  const tripLoadEpoch = useRef(0);
+
   const [tipSubmitting, setTipSubmitting] = useState(false);
   const [selectedTipPercent, setSelectedTipPercent] = useState<number | null>(null);
   const [tipMessage, setTipMessage] = useState<string | null>(null);
@@ -203,6 +229,7 @@ export default function RiderTripPage() {
 
 
   async function loadTrip(targetRideId: string, opts?: { silent?: boolean }) {
+    const epoch = tripLoadEpoch.current;
     try {
       if (!opts?.silent) {
         setLoading(true);
@@ -222,13 +249,14 @@ export default function RiderTripPage() {
       }
 
       const match = data.bookings.find((b) => b.rideId === targetRideId) || null;
-      setBooking(match);
+      if (epoch === tripLoadEpoch.current) setBooking(match);
     } catch (e: unknown) {
+      if (epoch !== tripLoadEpoch.current) return;
       const msg = e instanceof Error ? e.message : "Failed to load trip";
       console.error(e);
       setError(msg);
     } finally {
-      if (!opts?.silent) {
+      if (!opts?.silent && epoch === tripLoadEpoch.current) {
         setLoading(false);
       }
     }
@@ -236,6 +264,10 @@ export default function RiderTripPage() {
 
   useEffect(() => {
     if (!rideId) return;
+    tripLoadEpoch.current += 1;
+    setCancelDialogOpen(false);
+    setCancelNotice(null);
+    setCancelError(null);
     void loadTrip(rideId);
   }, [rideId]);
 
@@ -478,6 +510,56 @@ export default function RiderTripPage() {
     );
   }
 
+  const tripCancelled = isCancelledTrip(booking);
+  const canCancel = canCancelTrip(booking);
+
+  async function handleCancelRide(confirmation: RiderCancellationConfirmation) {
+    if (!booking || !rideId || !canCancelTrip(booking) || cancelSubmitting) return;
+    const targetRideId = booking.rideId;
+    const bookingOrRideId = booking.bookingId || `ride-${targetRideId}`;
+
+    setCancelSubmitting(true);
+    setCancelError(null);
+    setCancelNotice(null);
+    try {
+      const res = await fetch("/api/rider/bookings/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ bookingId: bookingOrRideId, confirmation }),
+      });
+      const data: { ok?: boolean; status?: string; error?: string; paymentCancellation?: string } | null =
+        await res.json().catch(() => null);
+      if (!res.ok || !data?.ok || data.status !== "CANCELLED") {
+        if (res.status === 409) await loadTrip(targetRideId, { silent: true });
+        setCancelError(data?.error || "Ride cancellation was not confirmed. Check the current trip status.");
+        return;
+      }
+
+      // Do not allow an older in-flight polling response to undo the confirmed cancellation.
+      tripLoadEpoch.current += 1;
+      setBooking(current => current?.rideId === targetRideId ? {
+        ...current, status: "CANCELLED", rideStatus: "CANCELLED",
+      } : current);
+      setActiveChat(null);
+      setHasUnreadChat(false);
+      if (data.paymentCancellation === "FEE_CAPTURED") {
+        setCancelNotice("Ride cancelled. Your $3.00 cancellation fee was collected.");
+      } else if (data.paymentCancellation === "CANCELED" || data.paymentCancellation === "ALREADY_CANCELED") {
+        setCancelNotice("Ride cancelled. Stripe confirmed cancellation of the card authorization.");
+      } else if (data.paymentCancellation === "NO_AUTHORIZATION_RECORDED") {
+        setCancelNotice("Ride cancelled. No card authorization was recorded for this cancellation.");
+      } else if (data.paymentCancellation === "REVIEW_REQUIRED" || booking.paymentType !== "CASH") {
+        setCancelError("Ride cancelled. Payment processing needs review. If a cancellation fee is outstanding, resolve it before requesting another ride.");
+      } else {
+        setCancelNotice("Ride cancelled.");
+      }
+    } catch {
+      setCancelError("Cancellation could not be confirmed. Refresh the trip status before trying again.");
+    } finally {
+      setCancelSubmitting(false);
+    }
+  }
+
   const departure = safeDate(booking.departureTime) ?? new Date(booking.departureTime);
 
   const baseFareCents = getBaseFareCents(booking);
@@ -688,6 +770,17 @@ async function handleRequestDriverStopMeter() {
         </div>
       )}
 
+      {cancelNotice && (
+        <div role="status" style={{ marginBottom: 16, border: "1px solid #a7f3d0", borderRadius: 12, padding: 12, background: "#ecfdf5", color: "#065f46" }}>
+          {cancelNotice}
+        </div>
+      )}
+      {cancelError && (
+        <div role="alert" style={{ marginBottom: 16, border: "1px solid #fecaca", borderRadius: 12, padding: 12, background: "#fef2f2", color: "#991b1b" }}>
+          {cancelError}
+        </div>
+      )}
+
       {tipMessage && (
         <div
           style={{
@@ -744,7 +837,17 @@ async function handleRequestDriverStopMeter() {
         </button>
 
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "flex-end" }}>
-          {booking.bookingId && (
+          {canCancel && (
+            <button
+              type="button"
+              onClick={() => setCancelDialogOpen(true)}
+              disabled={cancelSubmitting}
+              style={{ padding: "8px 14px", borderRadius: 999, border: "1px solid #fecaca", background: "#fef2f2", color: "#991b1b", fontWeight: 700, cursor: cancelSubmitting ? "not-allowed" : "pointer", opacity: cancelSubmitting ? 0.6 : 1, whiteSpace: "nowrap" }}
+            >
+              {cancelSubmitting ? "Cancelling..." : "Cancel ride"}
+            </button>
+          )}
+          {!tripCancelled && booking.bookingId && (
             <button
               type="button"
               onClick={() => {
@@ -766,7 +869,7 @@ async function handleRequestDriverStopMeter() {
             </button>
           )}
 
-          {booking.bookingId && (
+          {!tripCancelled && booking.bookingId && (
             <button
               type="button"
               onClick={async () => {
@@ -878,7 +981,7 @@ async function handleRequestDriverStopMeter() {
 
       <p style={{ margin: 0, color: "#4b5563" }}>Departure: {departure.toLocaleString()}</p>
 
-      {(booking.rideStatus === "OPEN" || booking.rideStatus === "ACCEPTED") && (
+      {!tripCancelled && (booking.rideStatus === "OPEN" || booking.rideStatus === "ACCEPTED") && (
         <div
           style={{
             marginTop: 16,
@@ -1159,14 +1262,14 @@ async function handleRequestDriverStopMeter() {
 
           {liveDisplayDistanceMiles !== null && (
             <div>
-              <strong>Distance:</strong> {" "}
+              <strong>{tripCancelled ? "Recorded estimated distance:" : "Distance:"}</strong> {" "}
               {liveDisplayDistanceMiles.toFixed(2)} miles
             </div>
           )}
 
           {typeof baseFareCents === "number" && (
             <div>
-              <strong>Original booking fare:</strong>{" "}
+              <strong>{tripCancelled ? "Original booking estimate:" : "Original booking fare:"}</strong>{" "}
               <span style={{ fontWeight: 700 }}>${formatMoney(baseFareCents)}</span>
             </div>
           )}
@@ -1203,7 +1306,7 @@ async function handleRequestDriverStopMeter() {
 
           {!pendingTip && typeof totalChargedCents === "number" && (
             <div>
-              <strong>Total due:</strong>{" "}
+              <strong>{tripCancelled ? "Recorded estimated fare (not a charge):" : "Total due:"}</strong>{" "}
               <span style={{ fontWeight: 700 }}>${formatMoney(totalChargedCents)}</span>
             </div>
           )}
@@ -1329,10 +1432,22 @@ async function handleRequestDriverStopMeter() {
         </div>
       )}
 
+      {cancelDialogOpen && canCancel && !cancelSubmitting && (
+        <RideCancellationDialog
+          key={booking.rideId}
+          bookingId={booking.bookingId || `ride-${booking.rideId}`}
+          rideId={booking.rideId}
+          onKeepRide={() => setCancelDialogOpen(false)}
+          onConfirm={(confirmation) => {
+            setCancelDialogOpen(false);
+            void handleCancelRide(confirmation);
+          }}
+        />
+      )}
       {activeChat && (
         <ChatOverlay
           conversationId={activeChat.conversationId}
-          readOnly={activeChat.readOnly}
+          readOnly={activeChat.readOnly || readOnly}
           onClose={() => setActiveChat(null)}
         />
       )}
