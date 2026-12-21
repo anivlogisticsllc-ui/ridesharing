@@ -2,6 +2,8 @@
 
 "use client";
 
+import { LiveRideMap } from "@/components/LiveRideMap";
+
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useSession } from "next-auth/react";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -1166,6 +1168,8 @@ export default function DriverPortalInner() {
                     {ride.status === "IN_ROUTE" && ride.riderRequestedCompletion ? (
                       <RiderCompletionRequestBanner requestedAt={ride.riderRequestedCompletionAt} />
                     ) : null}
+
+                    <LiveRideMap rideId={ride.rideId} phase={ride.status} viewer="driver" />
 
                     <TripMeter
                       rideId={ride.rideId}

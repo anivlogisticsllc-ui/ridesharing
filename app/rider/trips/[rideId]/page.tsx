@@ -2,6 +2,8 @@
 
 "use client";
 
+import { LiveRideMap } from "@/components/LiveRideMap";
+
 import { useParams, useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { RideCancellationDialog, canCancelRiderRide as canCancelTrip } from "@/components/rider/RideCancellationDialog";
@@ -1232,6 +1234,10 @@ async function handleRequestDriverStopMeter() {
             </div>
           )}
         </div>
+      )}
+
+      {!tripCancelled && booking.status !== "EXPIRED" && booking.status !== "COMPLETED" && (
+        <LiveRideMap rideId={booking.rideId} phase={booking.rideStatus} viewer="rider" />
       )}
 
       <div
