@@ -199,6 +199,10 @@ model EmailVerificationToken {
 }
 
 model Ride {
+  usagePolicy         String?
+  deductCardFee       Boolean @default(false)
+  usageFareCents      Int?
+  usageFeeCents       Int?
   id                  String                @id @default(cuid())
   driverId            String?
   originCity          String
@@ -561,6 +565,11 @@ enum RideCancellationFeeStatus {
 }
 
 model RidePayment {
+  recoverySource FareRecovery?
+  cardFeeState          String?
+  cardFeeCents          Int?
+  cardBalanceTxnId      String? @unique
+  cardFeeVerifiedAt     DateTime?
   id                    String            @id @default(cuid())
   rideId                String
   riderId               String
@@ -896,4 +905,44 @@ enum TipStatus {
 enum LocationSource {
   RIDER
   VEHICLE
+}
+
+model UsageFeeVersion {
+  id           String   @id @default(cuid())
+  previousKey  String   @unique
+  effectiveAt  DateTime
+  createdAt    DateTime @default(now())
+  createdBy    String
+  bands        Json
+  overrideNote String?
+  removal      UsageFeeRemoval? @relation("RemovedVersion")
+  replaces     UsageFeeRemoval[] @relation("ReplacementVersion")
+
+  @@index([effectiveAt])
+}
+
+model UsageFeeRemoval {
+  versionId     String @id
+  removedBy     String
+  removedAt     DateTime @default(now())
+  reason        String
+  replacementId String?
+  version       UsageFeeVersion @relation("RemovedVersion", fields: [versionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  replacement   UsageFeeVersion? @relation("ReplacementVersion", fields: [replacementId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+}
+
+model FareRecovery {
+  source RidePayment @relation(fields:[sourceId], references:[id], onDelete:Restrict)
+  rideId String @id
+  riderId String
+  sourceId String @unique
+  fareCents Int
+  state String @default("OPEN")
+  paymentId String? @unique
+  approvedAt DateTime?
+  waivedBy String?
+  reason String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([riderId, state])
 }

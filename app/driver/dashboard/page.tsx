@@ -679,7 +679,7 @@ export default function DriverDashboardPage() {
                 {formatUsdFromCents(totals.totalEarningsCents + calculatedCancellationCents)}
               </p>
               <p className="mt-1 text-[11px] text-slate-500">
-                After platform and dispute fees; includes expected earnings pending payment confirmation.
+                After HDRIVEN usage fees and recorded processing deductions. Includes earnings awaiting confirmation.
                 <span className="block mt-1">Ride earnings: {formatUsdFromCents(totals.totalEarningsCents)}</span>
                 <span className="block">Cancellation earnings: {formatUsdFromCents(calculatedCancellationCents)}</span>
               </p>

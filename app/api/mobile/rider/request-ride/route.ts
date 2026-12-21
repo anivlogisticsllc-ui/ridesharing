@@ -1,3 +1,4 @@
+import { checkFare, FareDue } from "@/lib/payments/fareGate";
 // app/api/mobile/rider/request-ride/route.ts
 
 import { NextRequest, NextResponse } from "next/server";
@@ -572,13 +573,14 @@ export async function POST(req: NextRequest) {
       getBookingCancellationPolicy(), paymentType, body.cancellationConsent, new Date()
     );
 
-    const { ride, booking } = await prisma.$transaction((tx) =>
-      createOrReplayRiderRequest(tx, {
+    const { ride, booking } = await prisma.$transaction(async (tx) => {
+      await checkFare(tx, riderId, clientRequestId);
+      return createOrReplayRiderRequest(tx, {
         clientRequestId, riderId, originCity, originLat, originLng,
         destinationCity, destinationLat, destinationLng, departureTime,
         passengerCount, distanceMiles, totalPriceCents,
-      }, { paymentType, cashDiscountBps, ...receipt }, disclosure)
-    );
+      }, { paymentType, cashDiscountBps, ...receipt }, disclosure);
+    });
 
     return NextResponse.json(
       {
@@ -592,7 +594,7 @@ export async function POST(req: NextRequest) {
       }
     );
   } catch (err) {
-    if (err instanceof BookingCancellationConsentError || err instanceof RiderRequestConflict) {
+    if (err instanceof FareDue || err instanceof BookingCancellationConsentError || err instanceof RiderRequestConflict) {
       return NextResponse.json(
         { ok: false, error: err.message },
         { status: 409, headers: corsHeaders }

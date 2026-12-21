@@ -1,3 +1,4 @@
+import { checkFare, FareDue } from "@/lib/payments/fareGate";
 // pages/api/rides.ts
 import type { NextApiRequest, NextApiResponse } from "next";
 import { getServerSession } from "next-auth/next";
@@ -281,13 +282,14 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
         getBookingCancellationPolicy(), paymentType, body.cancellationConsent, new Date()
       );
 
-      const { ride, booking } = await prisma.$transaction((tx) =>
-        createOrReplayRiderRequest(tx, {
+      const { ride, booking } = await prisma.$transaction(async (tx) => {
+        await checkFare(tx, riderId, clientRequestId);
+        return createOrReplayRiderRequest(tx, {
           clientRequestId, riderId, originCity, originLat, originLng,
           destinationCity, destinationLat, destinationLng, departureTime,
           passengerCount, distanceMiles, totalPriceCents,
-        }, { paymentType, cashDiscountBps, ...receipt }, disclosure)
-      );
+        }, { paymentType, cashDiscountBps, ...receipt }, disclosure);
+      });
 
       return res.status(201).json({ ok: true, ride, booking });
     }
@@ -295,7 +297,7 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
     res.setHeader("Allow", "GET, POST");
     return res.status(405).json({ ok: false, error: "Method not allowed" });
   } catch (err: any) {
-    if (err instanceof BookingCancellationConsentError || err instanceof RiderRequestConflict) {
+    if (err instanceof FareDue || err instanceof BookingCancellationConsentError || err instanceof RiderRequestConflict) {
       return res.status(409).json({ ok: false, error: err.message });
     }
     console.error("[api/rides] unhandled error:", err);

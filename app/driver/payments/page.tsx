@@ -30,6 +30,11 @@ type DriverTransaction = {
   createdAt: string;
   status: string;
 
+  tipIncludedCents?: number;
+  cardDeductedCents: number;
+  cardFeeHold: boolean;
+  rideProcessingCents?: number | null;
+  rideProcessingStatus?: string | null;
   grossAmountCents: number;
   serviceFeeCents: number;
   netAmountCents: number;
@@ -441,6 +446,11 @@ export default function DriverPaymentsPage() {
       .reduce((sum, t) => sum + t.netAmountCents, 0);
 
     return {
+      tips: transactions.reduce((sum, t) => sum + (t.tipIncludedCents ?? 0), 0),
+      cardFees: transactions.reduce((sum, t) => sum + t.cardDeductedCents, 0),
+      held: transactions.filter(t => t.cardFeeHold).length,
+      verifiedFees: transactions.filter(t => !t.cardDeductedCents && !t.cardFeeHold).reduce((sum, t) => sum + (t.rideProcessingCents ?? 0), 0),
+      verifiedCount: transactions.filter(t => !t.cardDeductedCents && !t.cardFeeHold && t.rideProcessingCents != null).length,
       rideCount: transactions.length,
       grossAmountCents,
       serviceFeeCents,
@@ -465,7 +475,7 @@ export default function DriverPaymentsPage() {
 
   return (
     <main className="min-h-[calc(100vh-4rem)] bg-slate-50 px-4 py-10">
-      <div className="mx-auto w-full max-w-7xl space-y-6">
+      <div className="mx-auto w-full max-w-[1600px] space-y-6">
         <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
           <h1 className="text-xl font-semibold text-slate-900">Driver payments</h1>
           <p className="mt-2 text-sm text-slate-600">
@@ -594,6 +604,7 @@ export default function DriverPaymentsPage() {
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
             <div className="text-xs font-medium uppercase tracking-wide text-slate-500">Gross</div>
             <div className="mt-2 text-2xl font-semibold text-slate-900">{money(summary.grossAmountCents + cancellationTotals.grossCents)}</div>
+            <p className="mt-1 text-xs text-slate-600">Tips included: {money(summary.tips)}</p>
           </div>
 
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
@@ -602,12 +613,17 @@ export default function DriverPaymentsPage() {
           </div>
 
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-            <div className="text-xs font-medium uppercase tracking-wide text-slate-500">Stripe processing</div>
+            <div className="text-xs font-medium uppercase tracking-wide text-slate-500">Processing deducted</div>
             <div className="mt-2 text-2xl font-semibold text-slate-900">
-              {money(cancellationTotals.processingCents + summary.driverDisputeFeeCents)}
+              {money(cancellationTotals.processingCents + summary.driverDisputeFeeCents + summary.cardFees)}
             </div>
+            <p className="mt-1 text-xs text-slate-600">CARD rides: {money(summary.cardFees)}</p>
+            {summary.held > 0 && <p className="text-xs text-amber-800">Fees awaiting review: {summary.held}. Earnings are provisional.</p>}
             <p className="mt-1 text-xs text-slate-600">Cancellations: {money(cancellationTotals.processingCents)}</p>
             <p className="text-xs text-slate-600">Refunds: {money(summary.driverDisputeFeeCents)}</p>
+            <p className="mt-2 border-t pt-2 text-xs text-slate-600">
+              Verified CARD costs (not deducted): {summary.verifiedCount ? money(summary.verifiedFees) : "None verified"}
+            </p>
           </div>
 
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
@@ -644,7 +660,8 @@ export default function DriverPaymentsPage() {
         <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
           <h2 className="text-sm font-semibold text-slate-900">Ride and cancellation earnings</h2>
           <p className="mt-1 text-xs text-slate-500">
-            This page shows earnings accounting, including expected earnings pending payment confirmation. Completed cash rides count in earnings but do not transfer to bank payout. Stripe processing shows recorded driver deductions for cancellations and refunds. A dash means no separate deduction is shown. Costs are already reflected in total earnings.
+            Gross includes tips. Earnings include expected amounts pending confirmation. CASH fares stay with the driver.
+            Verified CARD deductions are included in earnings. Older costs marked “Not deducted” are informational. Cancellation and refund processing deductions are already reflected in earnings.
           </p>
 
           {earningsHistory.length === 0 ? (
@@ -652,7 +669,7 @@ export default function DriverPaymentsPage() {
           ) : (
             <div className="mt-4 overflow-hidden rounded-xl border border-slate-200">
               <div className="overflow-auto">
-                <table className="min-w-full text-sm">
+                <table className="w-full min-w-[1050px] text-sm [&_td]:px-2 [&_th]:px-2 [&_td:last-child]:sticky [&_td:last-child]:right-0 [&_td:last-child]:bg-white [&_th:last-child]:sticky [&_th:last-child]:right-0 [&_th:last-child]:bg-slate-50">
                   <thead className="bg-slate-50 text-xs uppercase text-slate-500">
                     <tr>
                       <th className="px-4 py-2 text-left">Date</th>
@@ -661,11 +678,12 @@ export default function DriverPaymentsPage() {
                       <th className="px-4 py-2 text-left">Settlement</th>
                       <th className="px-4 py-2 text-left">Bank payout</th>
                       <th className="px-4 py-2 text-left">Reason</th>
+                      <th className="px-4 py-2 text-right">Tip</th>
                       <th className="px-4 py-2 text-right">Gross</th>
                       <th className="px-4 py-2 text-right">HDRIVEN usage fee</th>
                       <th className="px-4 py-2 text-right">Stripe processing</th>
                       <th className="px-4 py-2 text-right">
-                        Driver earnings / adjustment
+                        Earnings / adjustment
                       </th>
                     </tr>
                   </thead>
@@ -725,6 +743,7 @@ export default function DriverPaymentsPage() {
                               <td className="px-4 py-2 text-slate-600">
                                 Fallback charge reversed
                               </td>
+                              <td className="px-4 py-2 text-right text-slate-500">—</td>
 
                               <td className="px-4 py-2 text-right text-slate-500">
                                 —
@@ -825,6 +844,9 @@ export default function DriverPaymentsPage() {
                             </td>
 
                             <td className="px-4 py-2 text-right font-medium text-slate-900">
+                              {t.tipIncludedCents == null ? "—" : money(t.tipIncludedCents)}
+                            </td>
+                            <td className="px-4 py-2 text-right font-medium text-slate-900">
                               {money(t.grossAmountCents)}
                             </td>
 
@@ -832,7 +854,13 @@ export default function DriverPaymentsPage() {
                               {money(t.serviceFeeCents)}
                             </td>
                             <td className="px-4 py-2 text-right text-slate-700">
-                              {!splitCashRefund && t.driverDisputeFeeCents > 0 ? money(t.driverDisputeFeeCents) : "—"}
+                              {!splitCashRefund && t.driverDisputeFeeCents > 0 ? money(t.driverDisputeFeeCents)
+                                : t.cardFeeHold ? t.rideProcessingStatus : t.rideProcessingCents != null ? (
+                                  <>
+                                    {money(t.rideProcessingCents)}
+                                    <div className="text-xs text-slate-500">{t.cardDeductedCents ? "Deducted" : "Not deducted"}</div>
+                                  </>
+                                ) : t.rideProcessingStatus ?? "—"}
                             </td>
 
                             <td className="px-4 py-2 text-right font-medium text-slate-900">

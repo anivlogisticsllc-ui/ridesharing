@@ -1,4 +1,7 @@
+import { schedulePayment } from "@/lib/payments/rideQueue";
+import { tipWindowMs, usesShortWindow } from "@/lib/payments/rideTimeout";
 // pages/api/driver/complete-ride.ts
+import { useSandboxPricing, priceAtCompletion } from "@/lib/payments/activeUsage";
 import type { NextApiRequest, NextApiResponse } from "next";
 import { getDriverRouteUser, prepareDriverRoute } from "@/lib/mobile/driverRouteAuth";
 import {
@@ -42,7 +45,6 @@ type CompleteRideBody = {
   note?: string | null;
 };
 
-const PLATFORM_FEE_BPS = 1000;
 const TIP_WINDOW_MS = 24 * 60 * 60 * 1000;
 function asMessage(err: unknown) {
   if (err instanceof Error) return err.message;
@@ -63,9 +65,8 @@ function computeReceipt(baseCents: number, cashDiscountBps: number) {
     finalAmountCents,
   };
 }
-function computeDriverSplit(collectedAmountCents: number) {
+function computeDriverSplit(collectedAmountCents: number, serviceFeeCents: number) {
   const grossAmountCents = Math.max(0, Math.round(collectedAmountCents));
-  const serviceFeeCents = Math.round(grossAmountCents * (PLATFORM_FEE_BPS / 10000));
   const netAmountCents = Math.max(0, grossAmountCents - serviceFeeCents);
   return {
     grossAmountCents,
@@ -80,9 +81,10 @@ async function upsertCashPaymentAndTransaction(args: {
   baseAmountCents: number;
   discountCents: number;
   finalAmountCents: number;
+  usageFeeCents: number;
 }) {
   const paymentKey = `cash_complete:${args.rideId}:${args.riderId}`;
-  const split = computeDriverSplit(args.finalAmountCents);
+  const split = computeDriverSplit(args.finalAmountCents, args.usageFeeCents);
   const now = new Date();
   const existingPayment = await prisma.ridePayment.findFirst({
     where: { idempotencyKey: paymentKey },
@@ -314,6 +316,8 @@ export default async function handler(
           isCash ? booking.cashDiscountBps ?? 0 : 0
         );
 
+        const pricing = await priceAtCompletion(tx, completionTime, receipt.finalAmountCents);
+
         // Keep meter, ride, booking, and location cleanup atomic.
         await tx.rideMeter.update({
           where: { rideId },
@@ -329,6 +333,9 @@ export default async function handler(
           where: { id: rideId },
           data: {
             status: RideStatus.COMPLETED,
+            ...pricing,
+            deductCardFee: paymentType === PaymentType.CARD && useSandboxPricing(completionTime) &&
+              process.env.HDRIVEN_CARD_FEE_SANDBOX === "true",
             tripCompletedAt: completionTime,
             distanceMiles: finalMeter.distanceMiles,
             totalPriceCents: receipt.finalAmountCents,
@@ -395,7 +402,7 @@ export default async function handler(
                 tipChargedAt: null,
                 tipSkippedAt: null,
                 stripeTipChargeId: null,
-                tipEligibleUntil: new Date(completionTime.getTime() + TIP_WINDOW_MS),
+                tipEligibleUntil: new Date(completionTime.getTime() + (usesShortWindow(completionTime) ? tipWindowMs : TIP_WINDOW_MS)),
               } as any,
             });
           }
@@ -409,7 +416,9 @@ export default async function handler(
           alreadyCompleted: false as const,
           paymentType,
           receipt,
+          usageFeeCents: pricing.usageFeeCents,
           riderId: booking.riderId,
+          completionTime,
           authorizedId,
         };
       },
@@ -439,6 +448,7 @@ export default async function handler(
         rideId,
         riderId: result.riderId,
         driverId,
+        usageFeeCents: result.usageFeeCents,
         baseAmountCents: result.receipt.baseAmountCents,
         discountCents: result.receipt.discountCents,
         finalAmountCents: result.receipt.finalAmountCents,
@@ -461,6 +471,7 @@ export default async function handler(
       });
     }
 
+    if (result.authorizedId) await schedulePayment(result.authorizedId, result.completionTime);
     mark("card completed");
     return res.status(200).json({
       ok: true,

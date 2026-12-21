@@ -51,6 +51,7 @@ type RiderBillingRow = {
 
   ride: {
     id: string;
+    tripCompletedAt?: string | null;
     departureTime: string | null;
     originCity: string | null;
     destinationCity: string | null;
@@ -68,6 +69,7 @@ type RiderBillingRow = {
 };
 
 type RiderBillingResponse =
+  | { ok: true; completedNet: Record<string, { cents: number; review: boolean; known: boolean }>; limited: boolean }
   | {
       ok: true;
       payments: RiderBillingRow[];
@@ -172,13 +174,15 @@ export default async function handler(
     });
     const feeChargeByRide = new Map(cancellationFees.filter(f => f.stripeChargeId).map(f => [f.rideId, f.stripeChargeId]));
     const ridePayments = await prisma.ridePayment.findMany({
-      where: { riderId: userId, status: { not: RidePaymentStatus.CANCELLATION_FEE_CAPTURED } },
+      where: { riderId: userId, status: { not: RidePaymentStatus.CANCELLATION_FEE_CAPTURED },
+        OR:[{recoverySource:null},{recoverySource:{paymentId:null}}] },
       orderBy: { createdAt: "desc" },
       take,
       include: {
         ride: {
           select: {
             id: true,
+            tripCompletedAt: true,
             departureTime: true,
             originCity: true,
             destinationCity: true,
@@ -225,6 +229,7 @@ export default async function handler(
         ride: {
           select: {
             id: true,
+            tripCompletedAt: true,
             departureTime: true,
             originCity: true,
             destinationCity: true,
@@ -248,6 +253,7 @@ export default async function handler(
         updatedAt: Date;
         ride: {
           id: string;
+          tripCompletedAt: Date | null;
           departureTime: Date | null;
           originCity: string | null;
           destinationCity: string | null;
@@ -271,6 +277,7 @@ export default async function handler(
           ride: b.ride
             ? {
                 id: b.ride.id,
+                tripCompletedAt: b.ride.tripCompletedAt,
                 departureTime: b.ride.departureTime,
                 originCity: b.ride.originCity,
                 destinationCity: b.ride.destinationCity,
@@ -625,6 +632,12 @@ export default async function handler(
 
       let accountingReviewReason: string | null = null;
 
+      if (p.ride?.status === RideStatus.COMPLETED && paymentType === "CARD" &&
+          p.status === RidePaymentStatus.AUTHORIZED &&
+          (!p.tipEligibleUntil || p.tipEligibleUntil.getTime() <= Date.now())) {
+        accountingReviewReason = "Card authorization unresolved after ride completion. Capture is unconfirmed.";
+      }
+
       if (isSettledPayment && recordedChargeCents <= 0) {
         accountingReviewReason =
           "Recorded payment amount requires reconciliation.";
@@ -708,6 +721,7 @@ export default async function handler(
       if (accountingReviewReason) netAmountCents = null;
 
       const status =
+        recordedCancellation && p.ride?.status === RideStatus.COMPLETED ? "UNCOLLECTED" :
         fullyRefunded
           ? "REFUNDED"
           : partiallyRefunded
@@ -757,6 +771,7 @@ export default async function handler(
         ride: p.ride
           ? {
               id: p.ride.id,
+              tripCompletedAt: toIso(p.ride.tripCompletedAt),
               departureTime: toIso(p.ride.departureTime),
               originCity: p.ride.originCity,
               destinationCity: p.ride.destinationCity,
@@ -765,6 +780,7 @@ export default async function handler(
           : booking?.ride
           ? {
               id: booking.ride.id,
+              tripCompletedAt: toIso(booking.ride.tripCompletedAt),
               departureTime: toIso(booking.ride.departureTime),
               originCity: booking.ride.originCity,
               destinationCity: booking.ride.destinationCity,
@@ -792,6 +808,19 @@ export default async function handler(
     mappedPayments.push(...cancellationFees.map(f => cancellationHistoryRow(f, chargeExceptions.has(f.rideId))));
     mappedPayments.sort((a, b) => new Date(b.authorizationCanceledAt || b.createdAt).getTime() -
       new Date(a.authorizationCanceledAt || a.createdAt).getTime());
+
+    if (req.query.view === "completed-net") {
+      const totals = new Map<string, { cents: number; review: boolean; known: boolean }>();
+      for (const row of mappedPayments) {
+        if (!row.ride || row.ride.status !== "COMPLETED" || row.cancellationFeeState) continue;
+        const total = totals.get(row.ride.id) ?? { cents: 0, review: false, known: false };
+        if (row.netAmountCents == null || row.accountingReviewReason) total.review = true;
+        else { total.cents += row.netAmountCents; total.known = true; }
+        totals.set(row.ride.id, total);
+      }
+      res.setHeader("Cache-Control", "private, no-store");
+      return res.status(200).json({ ok: true, completedNet: Object.fromEntries(totals), limited: ridePayments.length >= take });
+    }
 
     const summary = {
       count: new Set(

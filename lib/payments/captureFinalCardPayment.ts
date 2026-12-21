@@ -13,7 +13,8 @@ import type Stripe from "stripe";
 import { prisma } from "@/lib/prisma";
 import { stripe } from "@/lib/stripe";
 
-const PLATFORM_FEE_BPS = 1000;
+import { recordRideCardFee } from "@/lib/payments/recordRideCardFee";
+import { legacyUsageFee } from "@/lib/payments/rideUsageSnapshot";
 
 export type CaptureFinalSuccess = {
   ok: true;
@@ -49,15 +50,14 @@ function safeNonNegativeInt(value: unknown): number {
 }
 
 function computeDriverSplit(args: {
+  recordedFee: number | null;
   baseFareCents: number;
   tipAmountCents: number;
 }) {
   const baseFareCents = Math.max(0, Math.round(args.baseFareCents));
   const tipAmountCents = Math.max(0, Math.round(args.tipAmountCents));
 
-  const serviceFeeCents = Math.round(
-    baseFareCents * (PLATFORM_FEE_BPS / 10000)
-  );
+  const serviceFeeCents = args.recordedFee ?? legacyUsageFee(baseFareCents);
 
   const grossAmountCents = baseFareCents + tipAmountCents;
   const netAmountCents = Math.max(
@@ -77,11 +77,13 @@ async function upsertTransactionForRide(
   args: {
     rideId: string;
     driverId: string;
+    recordedFee: number | null;
     baseFareCents: number;
     tipAmountCents: number;
   }
 ) {
   const split = computeDriverSplit({
+    recordedFee: args.recordedFee,
     baseFareCents: args.baseFareCents,
     tipAmountCents: args.tipAmountCents,
   });
@@ -167,7 +169,7 @@ export async function reconcileSucceededCardPayment(
         tipAmountCents: true,
         tipStatus: true,
         refunds: { take: 1, select: { id: true } },
-        ride: { select: { driverId: true, status: true } },
+        ride: { select: { driverId: true, status: true, usagePolicy: true, usageFareCents: true, usageFeeCents: true } },
       },
     });
 
@@ -249,6 +251,11 @@ export async function reconcileSucceededCardPayment(
       return conflict("Stripe amount does not match the stored final fare and tip.");
     }
 
+    if (payment.ride.usagePolicy?.startsWith("bands:") &&
+        (payment.ride.usageFareCents !== finalFareCents || payment.ride.usageFeeCents == null)) {
+      return conflict("The captured fare differs from the saved pricing snapshot. Review required.");
+    }
+
     const success: CaptureFinalSuccess = {
       ok: true,
       capturedAmountCents: totalAmountCents,
@@ -316,6 +323,9 @@ export async function reconcileSucceededCardPayment(
       data: {
         status: RidePaymentStatus.SUCCEEDED,
         capturedAt,
+        ...(payment.ride.usagePolicy ? {
+          cardFeeState: payment.ride.usageFareCents === finalFareCents ? "PENDING" : "REVIEW",
+        } : {}),
         finalAmountCents: totalAmountCents,
         tipStatus: finalTipStatus,
         tipChargedAt: tipped ? capturedAt : null,
@@ -352,9 +362,18 @@ export async function reconcileSucceededCardPayment(
       throw new Error("Payment state changed during Stripe reconciliation.");
     }
 
+    if (pi.metadata?.kind === "fare_recovery") {
+      const resolved = await tx.fareRecovery.updateMany({
+        where:{rideId:payment.rideId, riderId:payment.riderId, paymentId:payment.id,
+          state:"PAYING", fareCents:finalFareCents, sourceId:pi.metadata.sourceId},
+        data:{state:"PAID"},
+      });
+      if (!resolved.count || tipAmountCents || pi.livemode) throw Error("Recovery conflict");
+    }
     await upsertTransactionForRide(tx, {
       rideId: payment.rideId,
       driverId,
+      recordedFee: payment.ride.usageFareCents === finalFareCents ? payment.ride.usageFeeCents : null,
       baseFareCents: finalFareCents,
       tipAmountCents,
     });
@@ -367,6 +386,7 @@ export async function captureFinalCardPayment(args: {
   riderId: string;
   rideId: string;
   paymentId: string;
+  expectedIntentId?: string;
 }): Promise<CaptureFinalResult> {
   const riderId = args.riderId.trim();
   const rideId = args.rideId.trim();
@@ -404,7 +424,7 @@ export async function captureFinalCardPayment(args: {
         riderId,
         paymentType: PaymentType.CARD,
         provider: "STRIPE",
-        stripePaymentIntentId: { not: null },
+        stripePaymentIntentId: args.expectedIntentId ?? { not: null },
         capturedAt: null,
         status: {
           in: [
@@ -626,6 +646,12 @@ export async function captureFinalCardPayment(args: {
         };
       }
 
+      // Fee lookup is independent of a successful capture. Webhooks can finish it later.
+      try {
+        await recordRideCardFee(pi.id);
+      } catch {
+        console.warn("[captureFinalCardPayment] Fee lookup pending", payment.id);
+      }
       return result;
     } catch (error) {
       console.error(

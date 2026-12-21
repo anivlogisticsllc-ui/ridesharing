@@ -154,6 +154,7 @@ export default function AdminDashboardPage() {
             <TabLink href="/admin/disputes">Disputes</TabLink>
             <TabLink href="/admin/payouts">Payouts</TabLink>
             <TabLink href="/admin/metrics">Metrics</TabLink>
+            <TabLink href="/admin/fare-recovery">Fare recovery</TabLink>
             <TabLink href="/admin/rides">Rides</TabLink>
 
             <button

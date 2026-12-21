@@ -223,8 +223,11 @@ export default async function RideDetailPage({ params }: Props) {
   const refreshPayment = ride.status === RideStatus.COMPLETED && booking?.paymentType === PaymentType.CARD &&
     !refundedAfterDispute && !cardCaptured &&
     (latestRidePayment?.status === RidePaymentStatus.AUTHORIZED || latestRidePayment?.status === RidePaymentStatus.PENDING);
-  const convenienceFeeCents = recordedCardAmountCents !== null
-    ? Math.max(0, recordedCardAmountCents - Math.max(0, baseCents - discountCents) - tipCents) : null;
+  const stripeLabel = !ledger ? "Not available" : ledger.cardFeeHold
+    ? ledger.rideProcessingStatus ?? "Review required"
+    : ledger.cardDeductedCents > 0 ? displayMoney(ledger.cardDeductedCents)
+    : ledger.rideProcessingCents != null ? displayMoney(ledger.rideProcessingCents) + " (not deducted)"
+    : ledger.rideProcessingStatus ?? "—";
 
   const originalSelectionLabel = originallyCash
     ? "CASH"
@@ -399,16 +402,16 @@ export default async function RideDetailPage({ params }: Props) {
 
             <div>
               <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                Convenience fee
+                Stripe processing fee
               </p>
               <p className="mt-1 font-semibold">
-                {convenienceFeeCents === null ? "Not confirmed" : displayMoney(convenienceFeeCents)}
+                {stripeLabel}
               </p>
             </div>
 
             <div>
               <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                {ledger?.settlementType === "UNKNOWN" ? "Ledger earnings (review)" : "Driver earnings after fees"}
+                {ledger?.cardFeeHold ? "Provisional earnings" : ledger?.settlementType === "UNKNOWN" ? "Ledger earnings (review)" : "Driver earnings after fees"}
               </p>
               <p className="mt-1 font-semibold">
                 {displayMoney(driverEarningsCents)}
@@ -575,19 +578,23 @@ export default async function RideDetailPage({ params }: Props) {
                     <span className="font-semibold">{displayMoney(ledger.grossAmountCents)}</span>
                   </div>
                   <div className="flex justify-between gap-3">
-                    <span>Platform fee</span>
+                    <span>HDRIVEN usage fee</span>
                     <span>{displayMoney(-ledger.serviceFeeCents)}</span>
                   </div>
                   <div className="flex justify-between gap-3">
-                    <span>Earnings before dispute fee</span>
+                    <span>Stripe processing fee (CARD)</span>
+                    <span>{ledger.cardDeductedCents > 0 ? displayMoney(-ledger.cardDeductedCents) : stripeLabel}</span>
+                  </div>
+                  <div className="flex justify-between gap-3">
+                    <span>Earnings before refund adjustment</span>
                     <span>{displayMoney(ledger.netAmountCents)}</span>
                   </div>
                   <div className="flex justify-between gap-3">
-                    <span>Dispute processing fee</span>
+                    <span>Refund processing adjustment</span>
                     <span className={ledger.driverDisputeFeeCents > 0 ? "text-rose-700" : undefined}>{displayMoney(-ledger.driverDisputeFeeCents)}</span>
                   </div>
                   <div className="flex justify-between gap-3 border-t border-slate-200 pt-2 font-semibold">
-                    <span>{ledger.settlementType === "UNKNOWN" ? "Ledger earnings (review required)" : "Driver earnings after fees"}</span>
+                    <span>{ledger.cardFeeHold ? "Provisional earnings" : ledger.settlementType === "UNKNOWN" ? "Ledger earnings (review required)" : "Driver earnings after fees"}</span>
                     <span>{displayMoney(driverEarningsCents)}</span>
                   </div>
                 </div>

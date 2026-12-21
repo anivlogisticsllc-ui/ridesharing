@@ -15,19 +15,7 @@ type ApiResponse =
   | { ok: true }
   | { ok: false; error: string };
 
-function getBaseUrl(req: NextApiRequest): string {
-  const protoHeader = req.headers["x-forwarded-proto"];
-  const proto = Array.isArray(protoHeader) ? protoHeader[0] : protoHeader || "http";
-
-  const hostHeader = req.headers["x-forwarded-host"] || req.headers.host;
-  const host = Array.isArray(hostHeader) ? hostHeader[0] : hostHeader;
-
-  if (!host) {
-    return "http://localhost:3000";
-  }
-
-  return `${proto}://${host}`;
-}
+import { captureFinalCardPayment } from "@/lib/payments/captureFinalCardPayment";
 
 export default async function handler(
   req: NextApiRequest,
@@ -119,33 +107,9 @@ export default async function handler(
       });
     }
 
-    const baseUrl = getBaseUrl(req);
-
-    const captureRes = await fetch(`${baseUrl}/api/rider/capture-final`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        cookie: req.headers.cookie ?? "",
-      },
-      body: JSON.stringify({
-        rideId,
-        paymentId: payment.id,
-      }),
-    });
-
-    const captureJson = (await captureRes.json().catch(() => null)) as
-      | { ok: true }
-      | { ok: false; error: string }
-      | null;
-
-    if (!captureRes.ok || !captureJson?.ok) {
-      return res.status(400).json({
-        ok: false,
-        error:
-          captureJson?.ok === false
-            ? captureJson.error
-            : "Tip skipped, but final capture failed",
-      });
+    const capture = await captureFinalCardPayment({ rideId, riderId, paymentId: payment.id });
+    if (!capture.ok) {
+      return res.status(capture.status).json({ ok: false, error: capture.error });
     }
 
     return res.status(200).json({ ok: true });

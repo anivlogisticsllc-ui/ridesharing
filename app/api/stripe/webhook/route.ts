@@ -6,6 +6,7 @@ import Stripe from "stripe";
 
 import { stripe } from "@/lib/stripe";
 import { prisma } from "@/lib/prisma";
+import { recordRideCardFee } from "@/lib/payments/recordRideCardFee";
 import { reconcileSucceededCardPayment } from "@/lib/payments/captureFinalCardPayment";
 import { reconcileCardCancellationEvent } from "@/lib/payments/collectCardCancellationFee";
 import {
@@ -576,6 +577,7 @@ export async function POST(req: Request) {
 
         const result = await reconcileSucceededCardPayment(currentIntent);
 
+        if (result?.ok) await recordRideCardFee(intent.id);
         if (result && !result.ok) {
           // Deterministic mismatches are not repaired automatically.
           // Database/API failures throw and are retried by Stripe.
@@ -589,6 +591,13 @@ export async function POST(req: Request) {
         break;
       }
 
+      case "charge.updated": {
+        if (event.account) break;
+        const charge = event.data.object as Stripe.Charge;
+        const piId = typeof charge.payment_intent === "string" ? charge.payment_intent : charge.payment_intent?.id;
+        if (piId && charge.captured) await recordRideCardFee(piId);
+        break;
+      }
       case "payment_intent.payment_failed":
       case "payment_intent.canceled": {
         if (!event.account) await reconcileCardCancellationEvent((event.data.object as Stripe.PaymentIntent).id);

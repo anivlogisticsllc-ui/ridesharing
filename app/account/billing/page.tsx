@@ -52,6 +52,7 @@ type RiderPayment = {
   recordedCancellationCaptureCents?: number | null;
   ride?: {
     id: string;
+    tripCompletedAt?: string | null;
     departureTime: string | null;
     originCity: string | null;
     destinationCity: string | null;
@@ -81,6 +82,8 @@ type DriverTransaction = {
   createdAt: string;
   status: string;
   grossAmountCents: number;
+  tipIncludedCents?: number;
+  cardDeductedCents: number;
   serviceFeeCents: number;
   netAmountCents: number;
   paymentType: "CARD" | "CASH" | "UNKNOWN";
@@ -280,6 +283,7 @@ function isCancelledRiderRide(p: RiderPayment) {
 }
 
 function riderBillingDate(p: RiderPayment) {
+  if (p.ride?.status === "COMPLETED") return p.ride.tripCompletedAt || p.ride.departureTime || p.createdAt;
   return p.authorizationCanceledAt || p.createdAt;
 }
 
@@ -311,6 +315,10 @@ function finalPaymentLabel(
   }
 
   if (p.cancellationState === "AUTHORIZATION_CANCELED") {
+    if (p.ride?.status === "COMPLETED") return <div>
+      <div className="font-medium text-amber-800">Completed ride · card payment not collected</div>
+      <div className="text-xs text-slate-600">Authorization cancelled without capture.</div>
+    </div>;
     return <div><div className="font-medium text-slate-700">Authorization cancelled</div>
       <div className="text-xs text-slate-500">No capture recorded. Card hold release timing depends on your card issuer.</div></div>;
   }
@@ -406,7 +414,7 @@ function driverRouteLabel(t: DriverTransaction) {
 function statusPill(status: string) {
   const s = String(status || "").toUpperCase();
   const isGood = ["SUCCEEDED", "PAID", "COMPLETED", "ACTIVE"].includes(s);
-  const isBad = ["FAILED", "CANCELED", "CANCELLED", "REFUNDED", "EXPIRED"].includes(s);
+  const isBad = ["FAILED", "CANCELED", "CANCELLED", "REFUNDED", "EXPIRED", "UNCOLLECTED"].includes(s);
 
   const cls = isGood
     ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200"
@@ -537,7 +545,7 @@ function matchesRiderStatus(p: RiderPayment, filter: RiderStatusFilter) {
   if (filter === "cancelled") return isCancelledRiderRide(p) || s === "CANCELED" || s === "CANCELLED";
   if (filter === "all") return true;
   if (filter === "succeeded") return s === "SUCCEEDED";
-  if (filter === "completed") return s === "COMPLETED";
+  if (filter === "completed") return p.ride?.status === "COMPLETED" || s === "COMPLETED";
   if (filter === "failed") return s === "FAILED";
   if (filter === "refunded") {
   return (
@@ -606,7 +614,7 @@ function buildRiderPaymentGroups(payments: RiderPayment[]): RiderPaymentGroup[] 
     .sort((a, b) => b.sortAt - a.sortAt);
 }
 
-const feeKinds = ["HDRIVEN usage fee", "Stripe processing (cancellation)", "Stripe processing (refund)"] as const;
+const feeKinds = ["HDRIVEN usage fee", "Stripe processing (cancellation)", "Stripe processing (refund)", "Stripe processing (CARD)"] as const;
 const treatments = ["Offset against eligible payout earnings", "Deducted from cancellation fee",
   "Pending confirmation", "Requires review"] as const;
 
@@ -634,6 +642,8 @@ function driverFees(transactions: DriverTransaction[], cancellations: Cancellati
         ? treatments[0] : treatments[3];
     const usage = safeCents(t.serviceFeeCents);
     const dispute = safeCents(t.driverDisputeFeeCents);
+    if (t.cardDeductedCents > 0) rows.push({ ...base, key: "card:" + t.id, kind: feeKinds[3],
+      cents: t.cardDeductedCents, treatment: treatments[0] });
     if (usage) rows.push({ ...base, key: "usage:" + t.id, kind: feeKinds[0], cents: usage, treatment });
     if (dispute) rows.push({ ...base, key: "dispute:" + t.id, kind: feeKinds[2], cents: dispute,
       treatment: treatments[0] });
@@ -664,9 +674,11 @@ function FeeDetails({ fee }: { fee: Fee }) {
   } else {
     fields.push(
       ["Gross earnings", amount(source.grossAmountCents)],
+      ["Tip (included in gross)", amount(source.tipIncludedCents)],
       ["HDRIVEN usage fee", amount(source.serviceFeeCents)],
+      ["Stripe processing (CARD deducted)", amount(source.cardDeductedCents)],
       ["Stripe processing (refund)", amount(source.driverDisputeFeeCents)],
-      ["Net after refund processing", amount(source.netAfterDisputeFeeCents)],
+      ["Driver earnings after fees", amount(source.netAfterDisputeFeeCents)],
       ["Transaction status", source.status]
     );
     if (source.refundIssued) fields.push(["Refund amount", amount(source.refundAmountCents)]);
@@ -693,11 +705,49 @@ function FeeDetails({ fee }: { fee: Fee }) {
   );
 }
 
+function riderReview(p: RiderPayment) {
+  return p.accountingReviewReason ||
+    (p.cancellationState === "REVIEW_REQUIRED" || p.cancellationFeeState === "REVIEW_REQUIRED"
+      ? "Cancellation requires review" : p.netAmountCents == null ? "Net amount unavailable" : "");
+}
+
+function riderCsv(rows: RiderPayment[]) {
+  const cell = (value: string) => {
+    const safe = /^[\s]*[=+@-]/.test(value) ? "'" + value : value;
+    return '"' + safe.replace(/"/g, '""') + '"';
+  };
+  const amount = (v?: number | null) => v == null ? "" : (safeCents(v) / 100).toFixed(2);
+  const lines = [["Billing date (UTC)", "Ride ID", "Record ID", "Origin", "Destination", "Ride status",
+    "Payment status", "Method", "Currency", "Base fare", "Tip", "Discount", "Convenience fee",
+    "Refund", "Cancellation fee", "Cancellation status", "Net included in total", "Review reason"].join(",")];
+  for (const p of rows) {
+    lines.push([
+      ...[new Date(riderBillingDate(p)).toISOString(), p.ride?.id ?? "", p.id,
+        p.ride?.originCity ?? "", p.ride?.destinationCity ?? "", p.ride?.status ?? "",
+        p.status, p.paymentType, p.currency].map(cell),
+      amount(p.baseFareCents), amount(p.tipCents), amount(p.discountCents), amount(p.convenienceFeeCents),
+      amount(p.refundAmountCents), amount(p.cancellationFeeCents), cell(p.cancellationFeeState ?? ""),
+      amount(p.netAmountCents), cell(riderReview(p)),
+    ].join(","));
+  }
+  return lines.join("\r\n");
+}
+
+function exportRiderPayments(rows: RiderPayment[]) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob(["\uFEFF", riderCsv(rows)], { type: "text/csv;charset=utf-8" }));
+  link.download = "HDRIVEN-rider-payments.csv";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
 function exportFees(rows: Fee[]) {
-  const cells = [["Ride date (UTC)", "Ride ID", "Route", "Ride method", "Fee", "Treatment", "Amount (USD)"],
-    ...rows.map(f => [f.date.toISOString(), f.rideId, f.route, f.method, f.kind, f.treatment, (f.cents / 100).toFixed(2)])];
+  const cells = [["Ride date (UTC)", "Ride ID", "Route", "Ride method", "Fee category", "Treatment", "HDRIVEN usage fee (USD)", "Stripe processing fee (USD)"],
+    ...rows.map(f => [f.date.toISOString(), f.rideId, f.route, f.method, f.kind, f.treatment,
+      f.kind === feeKinds[0] ? (f.cents / 100).toFixed(2) : "",
+      f.kind === feeKinds[0] ? "" : (f.cents / 100).toFixed(2)])];
   const csv = cells.map(row => row.map((v, i) => {
-    const value = i !== 6 && /^\s*[=+@-]/.test(v) ? "'" + v : v;
+    const value = i < 6 && /^\s*[=+@-]/.test(v) ? "'" + v : v;
     return '"' + value.replace(/"/g, '""') + '"';
   }).join(",")).join("\r\n");
   const link = document.createElement("a");
@@ -843,19 +893,17 @@ export default function AccountBillingPage() {
     const cancelledRideCount = new Set(visibleRiderPayments.filter(isCancelledRiderRide).map(p => p.ride!.id)).size;
     const nonCancelledTotalCents = nonCancelledPayments.reduce((sum, p) => sum + riderTotalCharged(p), 0);
 
-    const reviewCount = visibleRiderPayments.filter(
-      (p) =>
-        Boolean(p.accountingReviewReason) ||
-        p.cancellationState === "REVIEW_REQUIRED" ||
-        p.netAmountCents == null
-    ).length;
+    const reviewRows = visibleRiderPayments.filter(p => riderReview(p));
 
     return {
       count: uniqueRideIds.size,
       cancelledRideCount,
+      completedCents: nonCancelledPayments.reduce((sum,p) =>
+        p.ride?.status === "COMPLETED" ? sum + riderTotalCharged(p) : sum, 0),
       nonCancelledTotalCents,
       totalAmountCents,
-      reviewCount,
+      reviewRows,
+      reviewCount: reviewRows.length,
     };
   }, [visibleRiderPayments]);
 
@@ -949,8 +997,13 @@ export default function AccountBillingPage() {
             {(showRider || showBothSections) && (
               <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
                 <div>
-                  <h2 className="text-sm font-semibold text-slate-900">Ride payments</h2>
-                  <p className="text-xs text-slate-500">Recorded ride payments, cancellation fees and card authorizations. Cancellation entries use the recorded cancellation date. Total includes verified cancellation charges once. Rides without payment records are available in the <Link href="/rider/portal" className="underline">Rider portal</Link>.</p>
+                  <div className="flex items-center justify-between gap-3">
+                    <h2 className="text-sm font-semibold text-slate-900">Ride payments</h2>
+                    <button type="button" disabled={!visibleRiderPayments.length}
+                      className="text-sm underline disabled:opacity-50"
+                      onClick={() => exportRiderPayments(visibleRiderPayments)}>Export CSV</button>
+                  </div>
+                  <p className="text-xs text-slate-500">Recorded ride payments, cancellation fees and card authorizations. Completed rides use the completion date or scheduled date. Cancellations use the recorded cancellation date. Total includes verified cancellation charges once. Rides without payment records are available in the <Link href="/rider/portal" className="underline">Rider portal</Link>.</p>
                 </div>
 
                 <div className="grid gap-3 lg:grid-cols-4">
@@ -966,11 +1019,28 @@ export default function AccountBillingPage() {
 
                   <div className="rounded-xl border border-slate-200 bg-slate-50 p-4">
                     <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                      Total amount
+                      Recorded net payments
                     </p>
                     <p className="mt-2 text-xl font-semibold text-slate-900">
                       {money(riderSummary.totalAmountCents, "USD")}
                     </p>
+                    <p className="mt-1 text-xs text-slate-600">
+                      Completed rides {money(riderSummary.completedCents, "USD")} ·
+                      {riderSummary.nonCancelledTotalCents !== riderSummary.completedCents &&
+                        <> Other payments {money(riderSummary.nonCancelledTotalCents - riderSummary.completedCents, "USD")} · </>}
+                      Cancellations {money(riderSummary.totalAmountCents - riderSummary.nonCancelledTotalCents, "USD")}
+                    </p>
+                    {riderSummary.reviewCount > 0 && (
+                      <details className="mt-2 text-xs text-amber-800">
+                        <summary className="cursor-pointer underline">View records needing review</summary>
+                        {riderSummary.reviewRows.map(p => (
+                          <p key={p.id} className="mt-2 break-words">
+                            {new Date(riderBillingDate(p)).toLocaleDateString()} · {p.ride?.id || p.id}
+                            <br />{riderReview(p)}
+                          </p>
+                        ))}
+                      </details>
+                    )}
                     {riderSummary.reviewCount > 0 ? (
                       <p className="mt-2 text-xs text-amber-700">
                         {riderSummary.reviewCount} payment record(s)
@@ -1156,7 +1226,7 @@ export default function AccountBillingPage() {
                                 >
                                   <td className="px-4 py-2 text-slate-700">
                                     {new Date(riderBillingDate(p)).toLocaleDateString()}
-                                    {p.authorizationCanceledAt || p.cancellationFeeState ? <div className="text-xs text-slate-500">Cancellation date</div> : null}
+                                    {p.ride?.status !== "COMPLETED" && (p.authorizationCanceledAt || p.cancellationFeeState) ? <div className="text-xs text-slate-500">Cancellation date</div> : null}
                                   </td>
                                   <td className="px-4 py-2 text-slate-700">
                                     <div>{riderRouteLabel(p)}</div>
@@ -1248,7 +1318,7 @@ export default function AccountBillingPage() {
                   </div>
                   <p className="text-sm text-slate-600">
                     HDRIVEN platform usage fees reduce eligible payout earnings for both CARD and CASH rides.
-                    CARD earnings already include the deduction. CASH fees reduce the weekly transfer.
+                    CARD earnings include any listed Stripe processing deduction and usage fee. CASH fees reduce the weekly transfer.
                     Check Payouts for settlement details.
                   </p>
                   <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-5">
@@ -1343,7 +1413,7 @@ export default function AccountBillingPage() {
                     </div>
                   ) : null}
 
-                  <dl className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                  <dl className="grid grid-cols-2 gap-3 lg:grid-cols-5">
                     {[...feeKinds, "Total fees"].map(label => (
                       <div key={label} className="rounded-xl bg-slate-50 p-3">
                         <dt className="text-xs text-slate-600">{label}</dt>
@@ -1361,8 +1431,8 @@ export default function AccountBillingPage() {
                     <div className="overflow-x-auto rounded-xl border border-slate-200">
                       <table className="w-full text-left text-sm">
                         <thead className="bg-slate-50 text-xs text-slate-600">
-                          <tr>{["Ride date", "Route", "Ride method", "Fee", "Treatment", "Amount", "Details"].map(h =>
-                            <th key={h} className={h === "Amount" ? "p-3 text-right" : "p-3"}>{h}</th>)}</tr>
+                          <tr>{["Ride date", "Route", "Ride method", "Fee category", "Treatment", "HDRIVEN usage fee", "Stripe processing fee", "Details"].map(h =>
+                            <th key={h} className={h === "HDRIVEN usage fee" || h === "Stripe processing fee" ? "p-3 text-right" : "p-3"}>{h}</th>)}</tr>
                         </thead>
                         <tbody>{fees.map(f => {
                           const open = expandedFee === f.key;
@@ -1375,7 +1445,8 @@ export default function AccountBillingPage() {
                                 <td className="p-3">{f.method}</td>
                                 <td className="p-3">{f.kind}</td>
                                 <td className="p-3 text-xs text-slate-600">{f.treatment}</td>
-                                <td className="p-3 text-right font-medium tabular-nums">{money(f.cents, "USD")}</td>
+                                <td className="p-3 text-right font-medium tabular-nums">{f.kind === feeKinds[0] ? money(f.cents, "USD") : "—"}</td>
+                                <td className="p-3 text-right font-medium tabular-nums">{f.kind === feeKinds[0] ? "—" : money(f.cents, "USD")}</td>
                                 <td className="p-3">
                                   <button type="button" aria-expanded={open}
                                     aria-controls={open ? panelId : undefined}
@@ -1388,7 +1459,7 @@ export default function AccountBillingPage() {
                               </tr>
                               {open && (
                                 <tr id={panelId}>
-                                  <td colSpan={7} className="px-3 pb-3"><FeeDetails fee={f} /></td>
+                                  <td colSpan={8} className="px-3 pb-3"><FeeDetails fee={f} /></td>
                                 </tr>
                               )}
                             </React.Fragment>

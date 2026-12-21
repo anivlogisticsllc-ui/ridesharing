@@ -1,6 +1,7 @@
 // app/rider/portal/page.tsx
 
 "use client";
+import FareBalances from "../../FareBalances";
 
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -44,6 +45,7 @@ type Booking = {
   effectiveTotalPriceCents?: number | null;
   totalPriceCents?: number | null;
 
+  tipEligibleUntil?: string | null;
   tipStatus?: "ELIGIBLE" | "SUCCEEDED" | "SKIPPED" | "FAILED" | "NOT_OFFERED" | null;
   tipAmountCents?: number | null;
   tipPercent?: number | null;
@@ -221,7 +223,10 @@ function matchesRideFilters(b: Booking, tab: RideTab, filters: RideFilters, now:
     boundary.setDate(boundary.getDate() + days);
     return date >= now && date <= boundary;
   }
-  boundary.setDate(boundary.getDate() - days);
+  if (tab === "COMPLETED") {
+    boundary.setHours(0, 0, 0, 0);
+    boundary.setDate(boundary.getDate() - days + 1);
+  } else boundary.setDate(boundary.getDate() - days);
   return date >= boundary && date <= now;
 }
 
@@ -263,6 +268,7 @@ function isWithinPostTripReviewWindow(booking: Booking) {
     return false;
   }
 
+  if (booking.tipEligibleUntil) return Date.now() < Date.parse(booking.tipEligibleUntil);
   const completedAt = safeDate(booking.tripCompletedAt);
   if (!completedAt) {
     return false;
@@ -340,6 +346,7 @@ function PaymentBadge(props: { booking: Booking }) {
 }
 
 export default function RiderPortalPage() {
+  const [fareBlocked,setFareBlocked] = useState(false);
   const router = useRouter();
 
   const [bookings, setBookings] = useState<Booking[]>([]);
@@ -646,6 +653,16 @@ export default function RiderPortalPage() {
 
 
 
+  const [deadlineTick, setDeadlineTick] = useState(0);
+  useEffect(() => {
+    const now = Date.now();
+    const next = completed.filter(b => b.tipStatus === "ELIGIBLE" && b.tipEligibleUntil)
+      .map(b => Date.parse(b.tipEligibleUntil!)).filter(t => t > now).sort((a,b) => a-b)[0];
+    if (!next) return;
+    const timer = window.setTimeout(() => setDeadlineTick(v => v+1), next-now+50);
+    return () => window.clearTimeout(timer);
+  }, [completed, deadlineTick]);
+
   const postTripReviewRides = useMemo(() => {
     return completed
       .filter(
@@ -658,7 +675,7 @@ export default function RiderPortalPage() {
         const db = safeDate(b.tripCompletedAt)?.getTime() ?? 0;
         return db - da;
       });
-  }, [completed, dismissedTipReviewByRideId]);
+  }, [completed, dismissedTipReviewByRideId, deadlineTick]);
 
   const postTripReviewRideIds = useMemo(
     () => new Set(postTripReviewRides.map((b) => b.rideId)),
@@ -681,10 +698,27 @@ export default function RiderPortalPage() {
   const totalCompletedShown = filteredCompleted.length;
   const totalMiles = filteredCompleted.reduce((sum, b) => sum + (b.distanceMiles ?? 0), 0);
 
-  const totalFareCents = filteredCompleted.reduce((sum, b) => {
-    const cents = getDisplayFareCents(b);
-    return sum + (cents ?? 0);
-  }, 0);
+  type RecordedNet = { completedNet: Record<string, { cents: number; review: boolean; known: boolean }>; limited: boolean };
+  const [billing, setBilling] = useState<RecordedNet | "error" | null>(null);
+  const historyKey = JSON.stringify(completedHistory.map(b =>
+    [b.rideId, b.tipStatus, b.refundIssuedAt, getDisplayFareCents(b)]));
+  useEffect(() => {
+    if (activeTab !== "COMPLETED") return;
+    const controller = new AbortController();
+    setBilling(null);
+    fetch("/api/account/billing/rider?take=1000&view=completed-net", {
+      cache: "no-store", signal: controller.signal,
+    }).then(async res => {
+      const result = await res.json();
+      if (!res.ok || !result.ok || !result.completedNet) throw Error("Billing unavailable");
+      if (!controller.signal.aborted) setBilling(result);
+    }).catch(() => { if (!controller.signal.aborted) setBilling("error"); });
+    return () => controller.abort();
+  }, [activeTab, historyKey]);
+  const recorded = billing && billing !== "error" ? billing.completedNet : null;
+  const reviewCount = filteredCompleted.filter(b => !recorded?.[b.rideId] || recorded[b.rideId].review).length;
+  const recordedCents = filteredCompleted.reduce((sum,b) => sum + (recorded?.[b.rideId]?.cents ?? 0), 0);
+  const incomplete = reviewCount > 0 || (billing && billing !== "error" && billing.limited);
 
   const avgMiles = totalCompletedShown ? totalMiles / totalCompletedShown : 0;
 
@@ -925,6 +959,8 @@ export default function RiderPortalPage() {
         "Distance (miles)",
         "Payment",
         "Displayed fare",
+        "Recorded net (USD)",
+        "Billing review",
         "Base fare",
         "Processor fare",
         "Passengers",
@@ -947,6 +983,8 @@ export default function RiderPortalPage() {
           b.distanceMiles != null ? b.distanceMiles.toFixed(2) : "",
           getDisplayPaymentLabel(b),
           display,
+          recorded?.[b.rideId]?.known ? formatMoney(recorded[b.rideId].cents) : "",
+          !recorded?.[b.rideId] ? "Unavailable" : recorded[b.rideId].review ? "Review required" : "",
           base,
           processor,
           b.passengerCount != null ? String(b.passengerCount) : "",
@@ -983,26 +1021,12 @@ export default function RiderPortalPage() {
           </p>
         </div>
 
-        <Link href="/">
-          <button
-            type="button"
-            style={{
-              padding: "12px 20px",
-              borderRadius: 999,
-              border: "none",
-              background: "#4f46e5",
-              color: "#fff",
-              fontSize: 14,
-              fontWeight: 600,
-              cursor: "pointer",
-              whiteSpace: "nowrap",
-              boxShadow: "0 8px 20px rgba(79,70,229,0.18)",
-            }}
-          >
+        {fareBlocked ? <a href="#fare-balance" className="font-semibold text-indigo-700 underline">Resolve balance to book</a> :
+          <Link href="/" className="rounded-full bg-indigo-600 px-5 py-3 text-sm font-semibold text-white shadow-md hover:bg-indigo-700">
             Request a new ride
-          </button>
-        </Link>
+          </Link>}
       </header>
+      <FareBalances blockedAction={setFareBlocked} settledAction={()=>void refreshBookings({silent:true})} />
 
       <section
         style={{
@@ -1303,10 +1327,17 @@ export default function RiderPortalPage() {
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 12, marginBottom: 8, fontSize: 12 }}>
                   <MiniStat label="Rides shown" value={String(totalCompletedShown)} />
                   <MiniStat label="Total miles" value={totalMiles ? totalMiles.toFixed(2) : "0.00"} />
-                  <MiniStat label="Total spent" value={totalFareCents ? `$${formatMoney(totalFareCents)}` : "$0.00"} />
+                  <MiniStat label={recorded && incomplete ? "Recorded net (partial)" : "Recorded net"}
+                    value={!billing ? "Loading…" : billing === "error" ? "Unavailable" : `$${formatMoney(recordedCents)}`} />
                   <MiniStat label="Avg. miles / ride" value={avgMiles ? avgMiles.toFixed(2) : "0.00"} />
                 </div>
 
+                <p className="mb-2 text-xs text-slate-600">
+                  Recorded net includes confirmed payments after refunds for the completed rides shown. Cancellation fees are separate.{" "}
+                  {billing === "error" ? "Could not load payments. " : recorded && incomplete
+                    ? "Some records are missing, under review or outside the payment history limit. " : ""}
+                  <Link href="/account/billing" className="underline">Account billing</Link>
+                </p>
                 <RideFilterControls
                   tab="COMPLETED"
                   filters={rideFilters.COMPLETED}
@@ -1544,7 +1575,7 @@ function PostTripReviewList(props: {
                     opacity: isBusy ? 0.65 : 1,
                   }}
                 >
-                  {isBusy ? "Please wait..." : "Skip for now"}
+                  {isBusy ? "Please wait..." : "Skip tip and pay"}
                 </button>
               </div>
             </div>

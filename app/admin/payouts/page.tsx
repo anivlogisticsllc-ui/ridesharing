@@ -70,6 +70,7 @@ type DriverPayoutWeek = {
 
   cardPayableGrossAmountCents: number;
   cardPayableServiceFeeCents: number;
+  cardProcessingCents: number;
   cardPayableNetAmountCents: number;
 
   cashCollectedGrossAmountCents: number;
@@ -89,6 +90,7 @@ type DriverPayoutWeek = {
 
   cashRideServiceFeeOffsetCents: number;
   finalTransferAmountCents: number;
+  cancellationProcessingCents: number;
   cancellationCompensationCents: number;
   payoutBlockedReason: string | null;
 };
@@ -582,6 +584,12 @@ export default function AdminPayoutsPage() {
 
           <div className="flex flex-wrap items-center gap-2">
             <Link
+              href="/admin/usage-fees"
+              className="rounded-full bg-slate-900 px-4 py-2 text-sm font-medium text-white"
+            >
+              Usage fees
+            </Link>
+            <Link
               href="/admin"
               className="rounded-full border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50"
             >
@@ -810,12 +818,13 @@ export default function AdminPayoutsPage() {
                     </div>
                     <div className="mt-2 text-xl font-semibold text-slate-900">
                       {money(selectedWeek.cardPayableNetAmountCents)}
+                      <p className="text-xs font-normal text-slate-600">Stripe processing already deducted · {money(selectedWeek.cardProcessingCents)}</p>
                     </div>
                   </div>
 
                   <div className="rounded-xl border border-slate-200 p-4">
                     <div className="text-xs uppercase tracking-wide text-slate-500">
-                      Cash fee offset
+                      HDRIVEN usage fees (CASH offset)
                     </div>
                     <div className="mt-2 text-xl font-semibold text-slate-900">
                       {money(selectedWeek.cashRideServiceFeeOffsetCents)}
@@ -824,7 +833,7 @@ export default function AdminPayoutsPage() {
 
                   <div className="rounded-xl border border-slate-200 p-4">
                     <div className="text-xs uppercase tracking-wide text-slate-500">
-                      Driver dispute fee
+                      Refund processing adjustment
                     </div>
                     <div className="mt-2 text-xl font-semibold text-slate-900">
                       {money(selectedWeek.driverDisputeFeeCents)}
@@ -846,7 +855,10 @@ export default function AdminPayoutsPage() {
                     </div>
                 </div>
 
-                <div className="mt-3 text-sm text-slate-700">Cancellation compensation included: {money(selectedWeek.cancellationCompensationCents ?? 0)} (actual processing cost deducted; no platform fee).</div>
+                <div className="mt-3 space-y-1 text-sm text-slate-700">
+                  <p>Eligible CARD gross {money(selectedWeek.cardPayableGrossAmountCents)} less HDRIVEN usage fees {money(selectedWeek.cardPayableServiceFeeCents)}</p>
+                  <p>Cancellation fees {money(selectedWeek.cancellationCompensationCents + selectedWeek.cancellationProcessingCents)} less Stripe processing {money(selectedWeek.cancellationProcessingCents)} = {money(selectedWeek.cancellationCompensationCents)} net</p>
+                </div>
                 {selectedWeek.payoutBlockedReason && <p className="mt-3 rounded-xl bg-amber-50 p-3 text-sm text-amber-900">{selectedWeek.payoutBlockedReason}</p>}
                 <div className="mt-5 rounded-xl border border-slate-200 p-4 text-sm text-slate-700">
                   <div>Payout status: {selectedWeek.payoutStatus}</div>

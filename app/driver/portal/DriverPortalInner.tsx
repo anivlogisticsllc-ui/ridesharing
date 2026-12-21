@@ -835,7 +835,13 @@ export default function DriverPortalInner() {
           ? rideId
           : null;
 
-      if (data.billing && data.billing.outstandingAmountCents > 0) {
+      if (data.payment?.stripeStatus === "awaiting_tip_selection_or_timeout") {
+        setRideActionBanner({
+          tone: "good",
+          title: "Ride completed. Card payment pending.",
+          body: "Waiting for the rider’s tip decision or the end of the tipping window.",
+        });
+      } else if (data.billing && data.billing.outstandingAmountCents > 0) {
         setRideActionBanner({
           tone: "warning",
           title: "Ride completed. Billing follow-up is still needed.",

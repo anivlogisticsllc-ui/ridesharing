@@ -597,7 +597,7 @@ export default function RiderTripPage() {
 
 const tipWindowExpired =
   !!booking.tipEligibleUntil &&
-  new Date(booking.tipEligibleUntil).getTime() < Date.now();
+  new Date(booking.tipEligibleUntil).getTime() <= Date.now();
 
 const tipEligible =
   booking.rideStatus === "COMPLETED" &&
@@ -1432,7 +1432,7 @@ async function handleRequestDriverStopMeter() {
                 opacity: tipSubmitting ? 0.6 : 1,
               }}
             >
-              Skip for now
+              Skip tip and pay
             </button>
           </div>
         </div>

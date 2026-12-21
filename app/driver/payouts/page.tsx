@@ -27,6 +27,7 @@ type DriverBillingRow = {
   status: string;
 
   grossAmountCents: number;
+  cardDeductedCents: number;
   serviceFeeCents: number;
   netAmountCents: number;
 
@@ -86,10 +87,14 @@ type DriverPayoutWeek = {
   includedRideCount: number;
   excludedRideCount: number;
 
+  cardPayableGrossAmountCents: number;
+  cardPayableServiceFeeCents: number;
+  cardProcessingCents: number;
   cardPayableNetAmountCents: number;
   cashRideServiceFeeOffsetCents: number;
   driverDisputeFeeCents: number;
   finalTransferAmountCents: number;
+  cancellationProcessingCents: number;
   cancellationCompensationCents: number;
   payoutBlockedReason: string | null;
 
@@ -535,6 +540,18 @@ export default function DriverPayoutsPage() {
 
                   <div className="mt-4 space-y-3 text-sm">
                     <div className="flex justify-between gap-4">
+                      <span>Eligible CARD gross</span>
+                      <span>{money(selectedWeek.cardPayableGrossAmountCents)}</span>
+                    </div>
+                    <div className="flex justify-between gap-4">
+                      <span>HDRIVEN usage fees (CARD)</span>
+                      <span className="text-rose-700">{money(-selectedWeek.cardPayableServiceFeeCents)}</span>
+                    </div>
+                    <div className="flex justify-between gap-4">
+                      <span>Stripe processing (CARD rides)</span>
+                      <span className="text-rose-700">{money(-selectedWeek.cardProcessingCents)}</span>
+                    </div>
+                    <div className="flex justify-between gap-4 border-t pt-2 font-medium">
                       <span>Card payable net</span>
                       <span className="font-medium">
                         {money(selectedWeek.cardPayableNetAmountCents)}
@@ -542,19 +559,27 @@ export default function DriverPayoutsPage() {
                     </div>
 
                     <div className="flex justify-between gap-4">
-                      <span>Cancellation earnings</span>
+                      <span>Cancellation fees collected</span>
+                      <span>{money(selectedWeek.cancellationCompensationCents + selectedWeek.cancellationProcessingCents)}</span>
+                    </div>
+                    <div className="flex justify-between gap-4">
+                      <span>Stripe processing (cancellations)</span>
+                      <span className="text-rose-700">{money(-selectedWeek.cancellationProcessingCents)}</span>
+                    </div>
+                    <div className="flex justify-between gap-4 border-t pt-2 font-medium">
+                      <span>Net cancellation earnings</span>
                       <span className="font-medium">{money(selectedWeek.cancellationCompensationCents ?? 0)}</span>
                     </div>
                     {selectedWeek.payoutBlockedReason && <p className="rounded-lg bg-amber-50 p-3 text-xs text-amber-800">{selectedWeek.payoutBlockedReason}</p>}
                     <div className="flex justify-between gap-4">
-                      <span>Cash ride platform fee offsets</span>
+                      <span>HDRIVEN usage fees (CASH offset)</span>
                       <span className="text-rose-700">
                         {money(-selectedWeek.cashRideServiceFeeOffsetCents)}
                       </span>
                     </div>
 
                     <div className="flex justify-between gap-4">
-                      <span>Dispute processing fees</span>
+                      <span>Refund processing adjustments</span>
                       <span className="text-rose-700">
                         {money(-selectedWeek.driverDisputeFeeCents)}
                       </span>
@@ -594,7 +619,7 @@ export default function DriverPayoutsPage() {
                   </h2>
 
                   <p className="mt-1 text-xs text-slate-500">
-                    Fallback card charges, refunds, and dispute fees associated
+                    Fallback card charges, refunds, and refund processing adjustments associated
                     with rides in the selected payout week. These amounts are
                     informational and are already reflected in the applicable
                     payout calculations.
@@ -602,7 +627,7 @@ export default function DriverPayoutsPage() {
 
                   {fallbackAndRefundRides.length === 0 ? (
                     <p className="mt-4 text-sm text-slate-500">
-                      No fallback charges, refunds, or dispute fees for this week.
+                      No fallback charges, refunds, or refund processing adjustments for this week.
                     </p>
                   ) : (
                     <div className="mt-4 overflow-hidden rounded-xl border border-slate-200">
@@ -621,7 +646,7 @@ export default function DriverPayoutsPage() {
                               </th>
 
                               <th className="px-4 py-3 text-right">
-                                Dispute fee
+                                Refund processing
                               </th>
 
                               <th className="px-4 py-3 text-left">
@@ -720,7 +745,8 @@ export default function DriverPayoutsPage() {
                               <th className="px-4 py-2 text-left">Settlement</th>
                               <th className="px-4 py-2 text-left">Status</th>
                               <th className="px-4 py-2 text-right">Gross</th>
-                              <th className="px-4 py-2 text-right">Fee</th>
+                              <th className="px-4 py-2 text-right">HDRIVEN</th>
+                              <th className="px-4 py-2 text-right">Stripe</th>
                               <th className="px-4 py-2 text-right">Net</th>
                             </tr>
                           </thead>
@@ -753,6 +779,8 @@ export default function DriverPayoutsPage() {
                                 <td className="px-4 py-2 text-right text-slate-700">
                                   {money(tx.serviceFeeCents)}
                                 </td>
+                                <td className="px-4 py-2 text-right">{money(tx.cardDeductedCents)}
+                                </td>
                                 <td className="px-4 py-2 text-right font-medium text-slate-900">
                                   {money(tx.netAmountCents)}
                                 </td>
@@ -768,6 +796,8 @@ export default function DriverPayoutsPage() {
                               </td>
                               <td className="px-4 py-3 text-right font-semibold text-slate-900">
                                 {money(selectedWeek.includedServiceFeeCents)}
+                                </td>
+                                <td className="px-4 py-2 text-right">{money(selectedWeek.cardProcessingCents)}
                               </td>
                               <td className="px-4 py-3 text-right font-semibold text-slate-900">
                                 {money(selectedWeek.includedNetAmountCents)}

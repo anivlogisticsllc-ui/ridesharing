@@ -12,6 +12,7 @@ export default function CancellationEarningsRow({ fee, layout }: { fee: Cancella
     {layout === "billing" && <td className="px-4 py-2">CARD</td>}
     <td className="px-4 py-2 text-slate-700">Cancellation earnings{layout === "billing" && <div className="text-xs text-slate-500">{payoutLabel}</div>}</td>
     {layout === "payments" && <><td className="px-4 py-2 text-xs text-slate-700">{payoutLabel}</td><td className="px-4 py-2 text-xs text-slate-600">{cancellationCompensationLabel(fee.state)}</td></>}
+    {layout === "payments" && <td className="px-4 py-2 text-right text-slate-500">—</td>}
     <td className="px-4 py-2 text-right">{confirmed ? money(fee.feeAmountCents) : "-"}{!confirmed && <div className="text-xs text-slate-500">Fee: {money(fee.feeAmountCents)}</div>}</td>
     {layout === "payments" && <td className="px-4 py-2 text-right">{confirmed ? money(0) : "—"}</td>}
     <td className="px-4 py-2 text-right">{confirmed ? money(fee.processorFeeCents) : "-"}{confirmed && layout === "billing" && <div className="text-xs text-slate-500">Processing only</div>}</td>

@@ -1,6 +1,9 @@
 // OATH: Clean replacement file
 // FILE: lib/payouts/buildDriverPayoutView.ts
 
+import { cardDeduction } from "@/lib/payments/cardDeduction";
+import { feeFor, parseBands, type Band } from "@/lib/payments/usageBands";
+import { legacyUsageFee } from "@/lib/payments/rideUsageSnapshot";
 import { prisma } from "@/lib/prisma";
 import type { Prisma } from "@prisma/client";
 import { cancellationPayoutEnabled, readCancellationPayoutPlan } from "./cancellationPayoutPlan";
@@ -29,6 +32,11 @@ export type DriverBillingRow = {
   createdAt: string;
   status: string;
 
+  tipIncludedCents?: number;
+  cardDeductedCents: number;
+  cardFeeHold: boolean;
+  rideProcessingCents?: number | null;
+  rideProcessingStatus?: string | null;
   grossAmountCents: number;
   serviceFeeCents: number;
   netAmountCents: number;
@@ -95,6 +103,7 @@ export type DriverPayoutWeek = {
 
   cardPayableGrossAmountCents: number;
   cardPayableServiceFeeCents: number;
+  cardProcessingCents: number;
   cardPayableNetAmountCents: number;
 
   cashCollectedGrossAmountCents: number;
@@ -114,6 +123,7 @@ export type DriverPayoutWeek = {
 
   cashRideServiceFeeOffsetCents: number;
   finalTransferAmountCents: number;
+  cancellationProcessingCents: number;
   cancellationCompensationCents: number;
   cancellationCompensationRideIds: string[];
   payoutBlockedReason: string | null;
@@ -197,7 +207,6 @@ export type DriverBillingView = {
   }[];
 };
 
-const PLATFORM_FEE_BPS = 1000;
 
 function toIso(d: Date | null | undefined) {
   return d ? d.toISOString() : null;
@@ -211,6 +220,7 @@ function asNonNegativeCents(v: unknown): number {
 
 function computeDriverSplit(args: {
   fareAmountCents: number;
+  recordedFeeCents?: number;
   tipAmountCents?: number;
 }) {
   const fareAmountCents = asNonNegativeCents(args.fareAmountCents);
@@ -219,9 +229,7 @@ function computeDriverSplit(args: {
   const grossAmountCents = fareAmountCents + tipAmountCents;
 
   // Platform fee applies to ride fare only. Tip passes through to driver.
-  const serviceFeeCents = Math.round(
-    fareAmountCents * (PLATFORM_FEE_BPS / 10000)
-  );
+  const serviceFeeCents = args.recordedFeeCents ?? legacyUsageFee(fareAmountCents);
 
   const netAmountCents = Math.max(
     0,
@@ -338,6 +346,7 @@ function deriveFareAmountCents(args: {
 }
 
 function computeRefundAdjustedSplit(args: {
+  bands?: Band[];
   bookingFinalAmountCents: number;
   refundAmountCents: number;
   tipAmountCents: number;
@@ -358,6 +367,7 @@ function computeRefundAdjustedSplit(args: {
   );
 
   return computeDriverSplit({
+    recordedFeeCents: args.bands ? feeFor(args.bands, adjustedFareAmountCents) : undefined,
     fareAmountCents: adjustedFareAmountCents,
     tipAmountCents: adjustedTipAmountCents,
   });
@@ -550,6 +560,7 @@ function emptyWeekTotals(args: {
 
     cardPayableGrossAmountCents: 0,
     cardPayableServiceFeeCents: 0,
+    cardProcessingCents: 0,
     cardPayableNetAmountCents: 0,
 
     cashCollectedGrossAmountCents: 0,
@@ -569,6 +580,7 @@ function emptyWeekTotals(args: {
 
     cashRideServiceFeeOffsetCents: 0,
     finalTransferAmountCents: 0,
+    cancellationProcessingCents: 0,
     cancellationCompensationCents: 0,
     cancellationCompensationRideIds: [],
     payoutBlockedReason: null,
@@ -654,6 +666,10 @@ export async function buildDriverPayoutView(
           id: true,
           departureTime: true,
           tripCompletedAt: true,
+          usagePolicy: true,
+          deductCardFee: true,
+          usageFeeCents: true,
+          usageFareCents: true,
           originCity: true,
           destinationCity: true,
           status: true,
@@ -672,6 +688,18 @@ export async function buildDriverPayoutView(
   }
 
   const uniqueBookings = Array.from(latestBookingByRideId.values());
+  const versionIds = new Set<string>();
+  for (const b of uniqueBookings) {
+    const policy = b.ride?.usagePolicy;
+    if (policy?.startsWith("bands:")) versionIds.add(policy.slice(6));
+  }
+  const schedules = new Map<string, Band[]>();
+  if (versionIds.size) {
+    const versions = await db.usageFeeVersion.findMany({
+      where: { id: { in: Array.from(versionIds) } }, select: { id: true, bands: true },
+    });
+    for (const v of versions) schedules.set("bands:" + v.id, parseBands(v.bands));
+  }
   const rideIds = uniqueBookings.map((booking) => booking.rideId);
 
   const ridePayments = rideIds.length
@@ -703,6 +731,10 @@ export async function buildDriverPayoutView(
           baseAmountCents: true,
           discountCents: true,
           finalAmountCents: true,
+          cardFeeState: true,
+          cardFeeCents: true,
+          cardFeeVerifiedAt: true,
+          cardBalanceTxnId: true,
           tipAmountCents: true,
           tipPercent: true,
           tipStatus: true,
@@ -971,7 +1003,14 @@ export async function buildDriverPayoutView(
     const refundAmountCents = Math.min(recordedRefundAmountCents, bookingFinalAmountCents);
     const refundIssued = recordedRefundAmountCents > 0;
 
+    const bands = schedules.get(ride.usagePolicy);
+    if (ride.usagePolicy?.startsWith("bands:") &&
+        (!bands || ride.usageFeeCents !== feeFor(bands, ride.usageFareCents))) {
+      throw Error("Saved pricing requires review for ride " + booking.rideId);
+    }
     const originalSplit = computeDriverSplit({
+      recordedFeeCents: ride.usageFareCents === fareAmountCents ? ride.usageFeeCents ?? undefined
+        : bands ? feeFor(bands, fareAmountCents) : undefined,
       fareAmountCents,
       tipAmountCents,
     });
@@ -986,6 +1025,7 @@ export async function buildDriverPayoutView(
       displayNetAmountCents = originalSplit.netAmountCents;
     } else if (refundIssued && !isFallbackSettlement) {
       const adjustedSplit = computeRefundAdjustedSplit({
+        bands,
         bookingFinalAmountCents,
         refundAmountCents,
         tipAmountCents,
@@ -1038,13 +1078,32 @@ export async function buildDriverPayoutView(
       }
     }
 
+    const ordinaryCard = paymentType === "CARD" && !refundIssued && !isFallbackSettlement;
+    const verifiedCost = ordinaryCard && hasConfirmedCardCapture &&
+      latestPayment?.cardFeeState === "VERIFIED" && latestPayment.cardFeeVerifiedAt &&
+      latestPayment.cardBalanceTxnId && Number.isSafeInteger(latestPayment.cardFeeCents) &&
+      latestPayment.cardFeeCents >= 0 && latestPayment.finalAmountCents === displayGrossAmountCents;
+    const chargeDriver = ordinaryCard && ride.deductCardFee === true;
+    const deduction = cardDeduction(chargeDriver,
+      Boolean(verifiedCost && latestPayment.provider === "STRIPE" &&
+        ride.usageFareCents === fareAmountCents && !latestPayment.refunds?.length),
+      latestPayment?.cardFeeCents, displayNetAmountCents);
+    const cardFeeHold = deduction.hold && Boolean(hasConfirmedCardCapture || latestPayment?.capturedAt);
+    displayNetAmountCents = deduction.net;
+    const rideProcessingStatus = cardFeeHold
+      ? latestPayment?.cardFeeState === "PENDING" ? "Fee pending" : "Fee review"
+      : !ordinaryCard ? null : verifiedCost ? "Verified"
+      : latestPayment?.cardFeeState === "PENDING" ? "Pending"
+      : latestPayment?.cardFeeState ? "Review" : "Not recorded";
+
     const payoutEligible =
-      settlementType === "CARD_PAYOUT" &&
+      !cardFeeHold && settlementType === "CARD_PAYOUT" &&
       hasConfirmedCardCapture &&
       !fallbackReviewReason &&
       asNonNegativeCents(displayNetAmountCents) > 0;
 
     const exclusionReason =
+      (cardFeeHold ? "Stripe fee awaiting verification or review" : null) ??
       fallbackReviewReason ??
       (
         settlementType === "CARD_PAYOUT" &&
@@ -1105,7 +1164,14 @@ export async function buildDriverPayoutView(
         ? getPacificWeekMeta(ride.tripCompletedAt)
         : getWeekMeta(ride.departureTime);
 
+    // Mirror computeRefundAdjustedSplit when a refund reduces the displayed gross.
+    const tipIncludedCents = displayGrossAmountCents >= tipAmountCents ? tipAmountCents : 0;
     allTransactions.push({
+      tipIncludedCents,
+      cardDeductedCents: deduction.cents,
+      cardFeeHold,
+      rideProcessingCents: verifiedCost ? latestPayment.cardFeeCents : null,
+      rideProcessingStatus,
       id: booking.id,
       bookingId: booking.id,
       rideId: booking.rideId,
@@ -1260,6 +1326,7 @@ export async function buildDriverPayoutView(
         if (tx.payoutEligible) {
           week.cardPayableGrossAmountCents += tx.grossAmountCents;
           week.cardPayableServiceFeeCents += tx.serviceFeeCents;
+          week.cardProcessingCents += tx.cardDeductedCents;
           week.cardPayableNetAmountCents += tx.netAmountCents;
         }
         break;
@@ -1348,6 +1415,7 @@ export async function buildDriverPayoutView(
       weekStart: a.payout.payoutWeekStart.toISOString(), weekEnd: a.payout.payoutWeekEnd.toISOString(),
       label: formatPacificWeekLabel(a.payout.payoutWeekStart, a.payout.payoutWeekEnd) }));
     const week = weeklyMap.get(key)!;
+    week.cancellationProcessingCents += a.processorFeeCents;
     week.cancellationCompensationCents += a.netAmountCents;
     week.cancellationCompensationRideIds.push(a.fee.rideId);
   }
@@ -1361,6 +1429,7 @@ export async function buildDriverPayoutView(
       if (!weeklyMap.has(meta.weekKey)) weeklyMap.set(meta.weekKey, emptyWeekTotals({ key: meta.weekKey,
         weekStart: meta.weekStart.toISOString(), weekEnd: meta.weekEnd.toISOString(), label: meta.label }));
       const week = weeklyMap.get(meta.weekKey)!;
+      week.cancellationProcessingCents += r.processorFeeCents!;
       week.cancellationCompensationCents += r.netAmountCents!;
       week.cancellationCompensationRideIds.push(r.rideId);
       r.payoutWeekKey = meta.weekKey;
@@ -1379,7 +1448,8 @@ export async function buildDriverPayoutView(
           week.driverDisputeFeeCents
       );
 
-      week.payoutBlockedReason = cancellationPlan.blockedReason ??
+      week.payoutBlockedReason = (week.rides.some(r => r.cardFeeHold)
+        ? "Payout held until captured CARD processing costs are reconciled." : null) ?? cancellationPlan.blockedReason ??
         (week.cancellationCompensationCents > 0 && !cancellationPayoutEnabled() ? "Cancellation payout integration is disabled." : null) ??
         (week.cancellationCompensationCents > 0 && new Date(week.weekStart) > new Date() ? "Cancellation payout week has not started." : null) ??
         (week.cancellationCompensationRideIds.length > 20 ? "Large cancellation allocation requires manual review." : null);

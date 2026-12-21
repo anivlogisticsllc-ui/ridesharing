@@ -15,6 +15,8 @@ import {
 type FinalizeExpiredRidePaymentArgs = {
   paymentId: string;
   activationCutoff: Date;
+  expectedIntentId?: string;
+  expectedUpdatedAt?: Date;
 };
 
 export async function finalizeExpiredRidePayment(
@@ -42,7 +44,8 @@ export async function finalizeExpiredRidePayment(
       id: paymentId,
       provider: "STRIPE",
       paymentType: PaymentType.CARD,
-      stripePaymentIntentId: { not: null },
+      stripePaymentIntentId: args.expectedIntentId ?? { not: null },
+      updatedAt: args.expectedUpdatedAt,
       capturedAt: null,
 
       status: {
@@ -157,7 +160,8 @@ export async function finalizeExpiredRidePayment(
         paymentType: PaymentType.CARD,
 
         capturedAt: null,
-        stripePaymentIntentId: { not: null },
+        stripePaymentIntentId: args.expectedIntentId ?? { not: null },
+        updatedAt: args.expectedUpdatedAt,
 
         status: {
           in: [
@@ -210,6 +214,7 @@ export async function finalizeExpiredRidePayment(
   // All Stripe capture and accounting logic remains
   // in the existing shared capture function.
   const capture = await captureFinalCardPayment({
+    expectedIntentId: args.expectedIntentId,
     riderId: payment.riderId,
     rideId: payment.rideId,
     paymentId: payment.id,
