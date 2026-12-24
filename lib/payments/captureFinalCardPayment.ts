@@ -10,6 +10,7 @@ import {
 import type { Prisma } from "@prisma/client";
 import type Stripe from "stripe";
 
+import { replaceFinalAuthorization } from "./finalAuthorization";
 import { prisma } from "@/lib/prisma";
 import { stripe } from "@/lib/stripe";
 
@@ -362,6 +363,10 @@ export async function reconcileSucceededCardPayment(
       throw new Error("Payment state changed during Stripe reconciliation.");
     }
 
+    if (pi.metadata?.replaces && pi.metadata.paymentId === payment.id) {
+      await tx.booking.updateMany({where:{rideId:payment.rideId,riderId:payment.riderId,
+        stripePaymentIntentId:pi.id},data:{stripePaymentIntentStatus:"succeeded"}});
+    }
     if (pi.metadata?.kind === "fare_recovery") {
       const resolved = await tx.fareRecovery.updateMany({
         where:{rideId:payment.rideId, riderId:payment.riderId, paymentId:payment.id,
@@ -518,20 +523,6 @@ export async function captureFinalCardPayment(args: {
       };
     }
 
-    if (totalAmountCents > payment.amountCents) {
-      return {
-        ok: false,
-        status: 409,
-        error: "Final total exceeds authorized amount.",
-        needsFallbackCharge: true,
-        authorizedAmountCents: payment.amountCents,
-        finalFareCents,
-        tipAmountCents,
-        totalAmountCents,
-        shortfallCents: totalAmountCents - payment.amountCents,
-      };
-    }
-
     const otherCaptured = await prisma.ridePayment.findFirst({
       where: {
         rideId,
@@ -548,6 +539,23 @@ export async function captureFinalCardPayment(args: {
         status: 409,
         error: "Another captured payment exists for this ride. Manual review is required.",
       };
+    }
+
+    if (totalAmountCents > payment.amountCents) {
+      try {
+        const next = await replaceFinalAuthorization({
+          id:payment.id, original:payment.stripePaymentIntentId, rideId, riderId,
+          fare:finalFareCents, tip:tipAmountCents, held:payment.amountCents,
+        });
+        // Re-read the linked payment and use the usual idempotent capture and ledger.
+        return await captureFinalCardPayment({paymentId:payment.id,rideId,riderId,expectedIntentId:next});
+      } catch {
+        console.warn("FINAL_AUTHORIZATION_REVIEW", payment.id);
+        return {ok:false,status:409,
+          error:"Payment is unconfirmed. Your fare and tip selection are saved for review.",
+          authorizedAmountCents:payment.amountCents, finalFareCents,tipAmountCents,totalAmountCents,
+          shortfallCents:totalAmountCents-payment.amountCents};
+      }
     }
 
     // Stripe is external to the database transaction. Never hold a database

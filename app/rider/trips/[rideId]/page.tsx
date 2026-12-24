@@ -1317,11 +1317,8 @@ async function handleRequestDriverStopMeter() {
             </div>
           )}
 
-          {pendingTip && typeof totalChargedCents === "number" && (
-            <div>
-              <strong>Charged so far:</strong>{" "}
-              <span style={{ fontWeight: 700 }}>${formatMoney(totalChargedCents)}</span>
-            </div>
+          {pendingTip && (
+            <div role="status">Card payment has not been confirmed. Your tip selection is saved.</div>
           )}
         </div>
       </div>

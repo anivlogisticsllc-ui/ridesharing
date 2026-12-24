@@ -1,3 +1,4 @@
+import { replacementEnabled } from "./finalAuthorization";
 import { prisma } from "@/lib/prisma";
 import { stripe } from "@/lib/stripe";
 import { finalizeExpiredRidePayment } from "./finalizeExpiredRidePayment";
@@ -71,6 +72,14 @@ export async function processOne(id: string, cutoff: Date, apply: boolean, close
   if (pi.status === "processing") return "PROCESSING";
   if (ch.captured || ch.amount_captured !== 0 || pi.amount_received !== 0) return "REVIEW_CAPTURE";
   if (pi.status === "canceled") {
+    // If we released this intent as part of a swap, never open a second debt.
+    const swap = await prisma.finalAuthorization.findUnique({where:{paymentId:id}});
+    if (swap?.originalId === pi.id) {
+      if (!swap.releaseStartedAt || swap.linkedAt || !replacementEnabled(at)) return "REVIEW_AUTHORIZATION";
+      if (!apply) return "WOULD_RESUME_REPLACEMENT";
+      return (await finalizeExpiredRidePayment({paymentId:id,activationCutoff:cutoff,
+        expectedIntentId:pi.id,expectedUpdatedAt:p.updatedAt})).outcome;
+    }
     if (!recoveryEnabled) return "REVIEW_CANCELED";
     if (!pi.canceled_at || pi.amount_capturable !== 0 || p.tipChargedAt || p.stripeTipChargeId ||
         p.tipStatus === "SUCCEEDED") return "REVIEW_CANCELED";
@@ -101,27 +110,14 @@ export async function processOne(id: string, cutoff: Date, apply: boolean, close
         !p.tipAmountCents || p.tipAmountCents !== Math.round(p.finalAmountCents * p.tipPercent / 100))
       return "REVIEW_TIP";
   } else if (p.tipAmountCents || p.tipSelectedAt || p.tipPercent) return "REVIEW_TIP";
-  // Only drop a selected tip if the original authorization could NEVER cover it.
-  // The shared capture function rejects that total before calling Stripe.
-  if (pi.status === "requires_capture" && p.tipStatus === "PENDING" &&
-      p.tipAmountCents && p.tipAmountCents > 0 && !p.tipChargedAt && !p.stripeTipChargeId &&
-      pi.amount_capturable === pi.amount && pi.amount >= p.finalAmountCents &&
-      pi.amount < p.finalAmountCents + p.tipAmountCents) {
-    if (!apply) return "WOULD_CAPTURE_FARE_ONLY";
-    const claim = await prisma.ridePayment.updateMany({
-      where: {id, updatedAt:p.updatedAt, stripePaymentIntentId:pi.id, status:p.status,
-        capturedAt:null, canceledAt:null, tipStatus:"PENDING", tipAmountCents:p.tipAmountCents,
-        refunds:{none:{}}, disputes:{none:{}}, cancellationFee:null},
-      data: {tipStatus:"SKIPPED", tipAmountCents:0, tipPercent:null, tipSelectedAt:null, tipSkippedAt:new Date()},
-    });
-    if (!claim.count) return "SKIPPED";
-    console.info("RIDE_TIP_EXCEEDS_HOLD", id, p.tipAmountCents);
-    return processOne(id, cutoff, true);
-  }
-  if (pi.status !== "requires_capture" || pi.amount_capturable < p.finalAmountCents + (p.tipAmountCents ?? 0) ||
+  // Resolve only an undecided tip. Keep a rider-selected tip intact across retries.
+  const over = p.finalAmountCents + (p.tipAmountCents ?? 0) > pi.amount;
+  if (pi.status !== "requires_capture" ||
+      (over ? pi.amount_capturable !== pi.amount || !replacementEnabled(at)
+            : pi.amount_capturable < p.finalAmountCents + (p.tipAmountCents ?? 0)) ||
       (p.tipStatus === "ELIGIBLE" && (p.tipAmountCents || p.tipSelectedAt)) ||
       p.tipChargedAt || p.stripeTipChargeId) return "REVIEW_AUTHORIZATION";
-  if (!apply) return "WOULD_FINALIZE";
+  if (!apply) return over ? "WOULD_REPLACE_AUTHORIZATION" : "WOULD_FINALIZE";
   const result = await finalizeExpiredRidePayment({ paymentId:id, activationCutoff:cutoff, expectedIntentId: pi.id, expectedUpdatedAt: p.updatedAt });
   return result.outcome;
 }

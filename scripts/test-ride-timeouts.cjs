@@ -30,7 +30,7 @@ function reset() {
     amount_capturable:1500, amount_received:0, metadata:{kind:"ride_authorization",rideId:"r",riderId:"u",bookingId:"b"},
     latest_charge:{id:"ch", payment_intent:"pi", amount_captured:0}};
 }
-const prisma = { rideCancellationFee:{count:()=>0}, ridePayment:{
+const prisma = { finalAuthorization:{findUnique:()=>null}, rideCancellationFee:{count:()=>0}, ridePayment:{
   findMany:()=>[{id:"p"}], findUnique:()=>p, count:()=>1,
   findFirst:({where})=>where.id==="p"?p:null,
   updateMany:({data})=>{
@@ -43,7 +43,7 @@ const prisma = { rideCancellationFee:{count:()=>0}, ridePayment:{
 let balance;
 Object.assign(prisma, { $transaction:fn=>fn(prisma), $queryRaw:()=>[], transaction:{count:()=>0},
   fareRecovery:{findUnique:()=>balance,create:({data})=>{balance=data;}} });
-const deps = {"@prisma/client":enums, "@/lib/prisma":{prisma},
+const deps = { "./finalAuthorization":{replacementEnabled:()=>true},"@prisma/client":enums, "@/lib/prisma":{prisma},
   "@/lib/stripe":{stripe:{paymentIntents:{retrieve:()=>pi}}},
   "@/lib/payments/captureFinalCardPayment":{captureFinalCardPayment:args=>{
     assert.equal(args.expectedIntentId,"pi");
@@ -113,8 +113,13 @@ async function check(expected,apply=true) {
   reset(); pi.status="processing"; await check("PROCESSING");
   reset(); Object.assign(p,{tipStatus:"PENDING",tipSelectedAt:new Date(),tipPercent:15,tipAmountCents:150});
   pi.amount=pi.amount_capturable=p.amountCents=1100;
-  await check("WOULD_CAPTURE_FARE_ONLY",false);
+  await check("WOULD_REPLACE_AUTHORIZATION",false);
   await check("CAPTURED");
-  assert.deepEqual(captures,[1000,1150,1000,1000]);
+  assert.equal(p.tipAmountCents,150);
+  assert.equal(p.tipStatus,"PENDING");
+  reset(); pi.amount=pi.amount_capturable=p.amountCents=900;
+  await check("WOULD_REPLACE_AUTHORIZATION",false);
+  await check("CAPTURED");
+  assert.deepEqual(captures,[1000,1150,1000,1150,1000]);
   console.log("PASS: sandbox gates, preview, deadline, identity, CASH, race, retry, tip, skip, expiration, released holds and refund guards");
 })().catch(e=>{console.error(e);process.exitCode=1});

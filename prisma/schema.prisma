@@ -946,3 +946,17 @@ model FareRecovery {
   updatedAt DateTime @updatedAt
   @@index([riderId, state])
 }
+
+// Retain both authorization references even after RidePayment moves to the new intent.
+model FinalAuthorization {
+  paymentId String @id
+  rideId String @unique
+  originalId String @unique
+  replacementId String @unique
+  originalCents Int
+  fareCents Int
+  tipCents Int
+  releaseStartedAt DateTime?
+  linkedAt DateTime?
+  createdAt DateTime @default(now())
+}
