@@ -33,6 +33,7 @@ type ApiBooking = {
 
   isRideOnly: boolean;
 
+  quotedMiles?:number|null; quotedSeconds?:number|null; quotedTotalCents?:number|null;
   distanceMiles?: number | null;
   passengerCount?: number | null;
   tripStartedAt?: string | null;
@@ -167,6 +168,7 @@ export default async function handler(
               select: { userId: true, createdAt: true },
             },
             status: true,
+            quotedMiles:true, quotedSeconds:true, quotedTotalCents:true,
             distanceMiles: true,
             totalPriceCents: true,
             passengerCount: true,
@@ -357,6 +359,7 @@ export default async function handler(
 
         isRideOnly: false,
 
+        quotedMiles:b.ride.quotedMiles, quotedSeconds:b.ride.quotedSeconds, quotedTotalCents:b.ride.quotedTotalCents,
         distanceMiles: b.ride.distanceMiles,
         passengerCount: b.ride.passengerCount,
         tripStartedAt: b.ride.tripStartedAt
@@ -468,6 +471,7 @@ export default async function handler(
 
         isRideOnly: true,
 
+        quotedMiles:r.quotedMiles, quotedSeconds:r.quotedSeconds, quotedTotalCents:r.quotedTotalCents,
         distanceMiles: r.distanceMiles,
         passengerCount: r.passengerCount,
         tripStartedAt: r.tripStartedAt ? r.tripStartedAt.toISOString() : null,

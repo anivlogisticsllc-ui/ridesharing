@@ -1,6 +1,7 @@
 // app/rider/page.tsx
 "use client";
 
+import { bookingEstimateCents } from "@/lib/meter/calculateFare";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { BookingCancellationNotice, bookingCancellationConsent, useBookingCancellationPolicy } from "@/components/rider/BookingCancellationNotice";
@@ -19,6 +20,7 @@ type AddressSuggestion = {
 
 type DistanceEstimateResponse = {
   ok: boolean;
+  seconds?:number;
   distanceMiles?: number | null;
   error?: string;
 };
@@ -112,6 +114,7 @@ export function RiderRequestFormHome() {
   const [dropoffSuggestions, setDropoffSuggestions] = useState<AddressSuggestion[]>([]);
 
   const [isEstimating, setIsEstimating] = useState(false);
+  const [seconds,setSeconds]=useState(0);
   const [distanceMiles, setDistanceMiles] = useState<number | null>(null);
   const [estimateError, setEstimateError] = useState<string | null>(null);
 
@@ -254,11 +257,12 @@ export function RiderRequestFormHome() {
 
       const data: DistanceEstimateResponse = await res.json();
 
-      if (!data.ok || !data.distanceMiles) {
+      if (!data.ok || !data.distanceMiles || !data.seconds) {
         setEstimateError(data.error || "Could not estimate distance.");
         return;
       }
 
+      setSeconds(data.seconds);
       setDistanceMiles(data.distanceMiles);
     } catch (err) {
       console.error("Estimate distance error:", err);
@@ -276,15 +280,10 @@ export function RiderRequestFormHome() {
   const estimatedPrice = useMemo(() => {
     if (!distanceMiles || distanceMiles <= 0) return null;
 
-    // Keep it aligned with API pricing: base $3 + $2/mile (ignore passenger multiplier for now)
-    const baseFare = 3;
-    const perMile = 2;
-    const raw = baseFare + distanceMiles * perMile;
-
-    // If CASH selected, show the discount preview (10% -> 1000 bps)
-    const discounted = paymentType === "CASH" ? raw * 0.9 : raw;
-    return Math.max(discounted, baseFare);
-  }, [distanceMiles, paymentType]);
+    const cents = bookingEstimateCents(distanceMiles,seconds);
+    const discount = paymentType === "CASH" ? Math.round(cents * 0.1) : 0;
+    return (cents - discount) / 100;
+  }, [distanceMiles, paymentType, seconds]);
 
   async function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -503,7 +502,7 @@ export function RiderRequestFormHome() {
         {!isEstimating && distanceMiles && (
           <>
             <p>Distance: {distanceMiles.toFixed(2)} miles</p>
-            {estimatedPrice != null && <p>Estimated price: ${estimatedPrice.toFixed(2)}</p>}
+            {estimatedPrice != null && <p>Standard estimate ({Math.ceil(seconds/60)} min): ${estimatedPrice.toFixed(2)}</p>}
           </>
         )}
         {estimateError && <p className="mt-1 text-xs text-red-600">{estimateError}</p>}

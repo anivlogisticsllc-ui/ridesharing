@@ -8,6 +8,8 @@ import { Prisma } from "@prisma/client";
 type PortalRide = {
   rideId: string;
   originCity: string;
+  originLat?: number; originLng?: number;
+  destinationLat?: number; destinationLng?: number;
   destinationCity: string;
   departureTime: string;
   status: string;
@@ -201,6 +203,10 @@ export async function GET() {
       return {
         rideId: ride.id,
         originCity: ride.originCity,
+        ...((ride.status==="ACCEPTED" || ride.status==="IN_ROUTE") ? {
+          originLat:ride.originLat,originLng:ride.originLng,
+          destinationLat:ride.destinationLat,destinationLng:ride.destinationLng,
+        } : {}),
         destinationCity: ride.destinationCity,
         departureTime: ride.departureTime.toISOString(),
         status: ride.status,

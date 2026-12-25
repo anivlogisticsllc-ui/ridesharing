@@ -1,3 +1,4 @@
+import { routeQuote } from "@/lib/meter/routeQuote";
 // app/api/mobile/geo/estimate-distance/route.ts
 
 import { NextRequest, NextResponse } from "next/server";
@@ -12,7 +13,7 @@ type Coord = {
 type ApiResponse =
   | {
       ok: true;
-      miles: number;
+      miles: number; seconds: number; baseCents: number; distanceMiles: number;
       origin: Coord;
       destination: Coord;
     }
@@ -126,47 +127,10 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    const coords =
-      `${origin.lng},${origin.lat};` +
-      `${destination.lng},${destination.lat}`;
-
-    const url =
-      `https://api.mapbox.com/directions/v5/mapbox/driving/${coords}` +
-      `?access_token=${MAPBOX_ACCESS_TOKEN}` +
-      `&alternatives=false&overview=false&geometries=geojson`;
-
-    const res = await fetch(url);
-
-    if (!res.ok) {
-      console.error(
-        "[mobile/geo/estimate-distance] directions error:",
-        await res.text()
-      );
-
-      return withCors(502, {
-        ok: false,
-        error: "Mapbox directions request failed",
-      });
-    }
-
-    const data = await res.json();
-    const route = data.routes?.[0];
-
-    if (!route || typeof route.distance !== "number") {
-      return withCors(400, {
-        ok: false,
-        error: "No route found between these addresses",
-      });
-    }
-
-    const miles = route.distance / 1609.34;
-
-    return withCors(200, {
-      ok: true,
-      miles,
-      origin,
-      destination,
-    });
+    const quote = await routeQuote(origin,destination);
+    if (!quote) return withCors(502, {ok:false,error:"Driving route unavailable. Check both addresses and retry."});
+    const payload = {ok:true as const,...quote,distanceMiles:quote.miles,origin,destination};
+    return withCors(200,payload);
   } catch (err) {
     console.error("[mobile/geo/estimate-distance] error:", err);
 

@@ -199,6 +199,10 @@ model EmailVerificationToken {
 }
 
 model Ride {
+  quotedMiles Float?
+  quotedSeconds Int?
+  quotedBaseCents Int?
+  quotedTotalCents Int?
   usagePolicy         String?
   deductCardFee       Boolean @default(false)
   usageFareCents      Int?

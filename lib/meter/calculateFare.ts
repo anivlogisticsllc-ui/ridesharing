@@ -81,3 +81,9 @@ export function calculateFare(
     fareCents,
   };
 }
+
+// Quotes use standard rates even in sandbox mode. Only recorded movement bills the trip.
+export function bookingEstimateCents(miles:number, seconds:number) {
+  return calculateFare({distanceMiles:miles,startedAt:new Date(0),
+    asOf:new Date(seconds*1000),rates:DEFAULT_METER_RATES}).fareCents;
+}

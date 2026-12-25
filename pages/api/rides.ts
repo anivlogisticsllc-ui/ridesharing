@@ -1,3 +1,4 @@
+import { bookingQuote } from "@/lib/meter/bookingQuote";
 import { checkFare, FareDue } from "@/lib/payments/fareGate";
 // pages/api/rides.ts
 import type { NextApiRequest, NextApiResponse } from "next";
@@ -50,7 +51,7 @@ function applyCashDiscount(totalCents: number, cashDiscountBps: number) {
   if (!Number.isFinite(totalCents) || totalCents < 0) return totalCents;
   if (!Number.isFinite(cashDiscountBps) || cashDiscountBps <= 0) return totalCents;
   const bps = Math.max(0, Math.min(5000, Math.round(cashDiscountBps)));
-  const discounted = Math.round(totalCents * (1 - bps / 10000));
+  const discounted = totalCents - Math.round(totalCents * (bps / 10000));
   return Math.max(0, discounted);
 }
 
@@ -268,7 +269,9 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
       }
 
       // Canonical pricing
-      const totalPriceCents = Math.round((3 + 2 * distanceMiles) * 100);
+      const quote = await bookingQuote(clientRequestId,riderId,originLat,originLng,destinationLat,destinationLng);
+      if (!quote) return res.status(503).json({ok:false,error:"Cannot confirm the route estimate. Check your trips before retrying."});
+      const totalPriceCents = quote.baseCents;
 
       // 10% discount for CASH
       const cashDiscountBps = paymentType === PaymentType.CASH ? 1000 : 0;
@@ -284,11 +287,17 @@ export default async function handler(req: NextApiRequest, res: NextApiResponse<
 
       const { ride, booking } = await prisma.$transaction(async (tx) => {
         await checkFare(tx, riderId, clientRequestId);
-        return createOrReplayRiderRequest(tx, {
+        const created = await createOrReplayRiderRequest(tx, {
           clientRequestId, riderId, originCity, originLat, originLng,
           destinationCity, destinationLat, destinationLng, departureTime,
-          passengerCount, distanceMiles, totalPriceCents,
+          passengerCount, distanceMiles:quote.miles, totalPriceCents,
         }, { paymentType, cashDiscountBps, ...receipt }, disclosure);
+        await tx.ride.updateMany({
+          where:{clientRequestId,riderId,quotedBaseCents:null},
+          data:{quotedBaseCents:quote.baseCents,quotedTotalCents:receipt.finalAmountCents,
+            quotedMiles:quote.miles,quotedSeconds:quote.seconds}
+        });
+        return created;
       });
 
       return res.status(201).json({ ok: true, ride, booking });

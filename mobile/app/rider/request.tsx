@@ -44,7 +44,7 @@ type SuggestResponse =
 type EstimateResponse =
   | {
       ok: true;
-      miles: number;
+      seconds:number; baseCents:number; miles: number;
       origin: {
         lat: number;
         lng: number;
@@ -91,7 +91,7 @@ type RideRequestResponse =
     };
 
 type EstimatedTrip = {
-  miles: number;
+  seconds:number; baseCents:number; miles: number;
   origin: {
     lat: number;
     lng: number;
@@ -137,9 +137,9 @@ function buildAddress(parts: {
   return `${street}, ${cityState} ${zip}`;
 }
 
-function formatFare(distanceMiles: number, paymentType: PaymentType) {
-  const base = 3 + 2 * distanceMiles;
-  const final = paymentType === "CASH" ? base * 0.9 : base;
+function formatFare(cents: number, paymentType: PaymentType) {
+  const base = cents/100;
+  const final = paymentType === "CASH" ? (cents-Math.round(cents*0.1))/100 : base;
 
   return {
     base,
@@ -231,7 +231,7 @@ export default function RiderRequestScreen() {
   const fare = useMemo(
     () =>
       estimatedTrip
-        ? formatFare(estimatedTrip.miles, paymentType)
+        ? formatFare(estimatedTrip.baseCents, paymentType)
         : null,
     [estimatedTrip, paymentType]
   );
@@ -320,8 +320,12 @@ export default function RiderRequestScreen() {
         return null;
       }
 
+      if (!Number.isSafeInteger(data.baseCents) || !data.seconds) {
+        setError("This server does not support route pricing yet.");
+        return null;
+      }
       const trip: EstimatedTrip = {
-        miles: data.miles,
+        seconds:data.seconds,baseCents:data.baseCents,miles: data.miles,
         origin: data.origin,
         destination: data.destination,
       };
@@ -958,8 +962,8 @@ function TripSummary(props: {
         }}
       >
         <EstimateItem
-          label="Distance"
-          value={`${props.estimatedTrip.miles.toFixed(1)} mi`}
+          label="Estimated route"
+          value={`${props.estimatedTrip.miles.toFixed(2)} mi · ${Math.ceil(props.estimatedTrip.seconds/60)} min`}
         />
 
         <EstimateItem

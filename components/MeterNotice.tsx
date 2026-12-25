@@ -1,28 +1,52 @@
 "use client";
 import { useSession } from "next-auth/react";
+import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
+
+type Notice = {kind?:string; rate:number; standard:number; ms:number};
+const price = (n:number) => "$"+(n/100).toFixed(2)+"/min";
+
+function describe(info:Notice) {
+  if (!info.kind) return "";
+  const rate = price(info.rate);
+  const time = Math.ceil(info.ms/60000)+" min left to start a test meter.";
+  switch(info.kind) {
+    case "test": return "Test ride in progress · "+rate+" until this meter stops.";
+    case "standard": return "Standard ride in progress · "+rate+" until this meter stops.";
+    case "regularPair": return "Standard pricing applies · "+rate+" · Both accounts must be designated for Test Mode.";
+    case "eligible": return "Test ride eligible · "+rate+" if Test Mode is active at meter start · "+time;
+    case "multiple": return "Accepted rides have different rates · "+rate+" for designated pairs, "+price(info.standard)+" otherwise · "+time;
+    case "available": return "Test Mode · "+rate+" when both rider and driver are designated test accounts · "+time;
+    default: return "";
+  }
+}
 
 export default function MeterNotice() {
   const {data} = useSession();
-  const [message,setMessage] = useState("");
+  const path = usePathname();
+  const [notice,setNotice] = useState<Notice|null>(null);
   useEffect(()=>{
-    setMessage("");
+    setNotice(null);
     if (!data?.user) return;
     const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
     async function refresh() {
       try {
         const res = await fetch("/api/meter-notice",{cache:"no-store",signal:controller.signal});
-        if (!res.ok) return;
-        const info = await res.json();
-        if (!controller.signal.aborted) setMessage(info.running ?
-          "Test ride in progress · $" + (info.running/100).toFixed(2) + "/min until this meter stops." :
-          info.ms > 0 ? "Test Mode · $5/min for two designated test accounts only · " +
-            Math.ceil(info.ms/60000) + " min left to start a test meter." : "");
-      } catch { /* Retain the warning during temporary connection loss. */ }
+        if (!res.ok) throw Error();
+        const info:Notice = await res.json();
+        if (!controller.signal.aborted) setNotice(info);
+      } catch {
+        if (!controller.signal.aborted) setNotice(null);
+      } finally {
+        if (!controller.signal.aborted) timer=setTimeout(refresh,10000);
+      }
     }
     void refresh();
-    const timer = setInterval(refresh,15000);
-    return ()=>{controller.abort();clearInterval(timer)};
-  },[data?.user]);
-  return message ? <aside role="status" className="bg-orange-100 p-3 text-center font-semibold text-orange-950">{message}</aside> : null;
+    return ()=>{controller.abort();clearTimeout(timer)};
+  },[data?.user,path]);
+  if (!notice?.kind) return null;
+  const standard = notice.kind==="standard" || notice.kind==="regularPair";
+  const tone = standard ? "bg-emerald-100 text-emerald-950" : "bg-orange-100 text-orange-950";
+  return <aside role="status" className={tone+" p-3 text-center font-semibold"}>{describe(notice)}</aside>;
 }

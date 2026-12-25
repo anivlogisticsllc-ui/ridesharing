@@ -36,6 +36,8 @@ type DriverRide = {
   rideId: string;
   bookingId: string | null;
   originCity: string;
+  originLat?: number; originLng?: number;
+  destinationLat?: number; destinationLng?: number;
   destinationCity: string;
   departureTime: string;
   status: RideStatusUI;
@@ -1175,7 +1177,7 @@ export default function DriverPortalInner() {
                       <RiderCompletionRequestBanner requestedAt={ride.riderRequestedCompletionAt} />
                     ) : null}
 
-                    <LiveRideMap rideId={ride.rideId} phase={ride.status} viewer="driver" />
+                    <LiveRideMap rideId={ride.rideId} phase={ride.status} viewer="driver" routeStops={ride} />
 
                     <TripMeter
                       rideId={ride.rideId}
@@ -1541,6 +1543,7 @@ function VehicleLocationPublisher({
         for (const rideId of ids) {
           if (disposed) break;
           if (rejected.has(rideId)) continue;
+          window.dispatchEvent(new CustomEvent("hdriven:route-fix", {detail:{rideId,latitude,longitude,accuracy,at:position.timestamp}}));
 
           const response = await fetch("/api/mobile/location/update", {
             method: "POST",

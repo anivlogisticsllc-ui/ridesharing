@@ -1,3 +1,4 @@
+import { bookingQuote } from "@/lib/meter/bookingQuote";
 import { checkFare, FareDue } from "@/lib/payments/fareGate";
 // app/api/mobile/rider/request-ride/route.ts
 
@@ -547,10 +548,9 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const totalPriceCents =
-      Math.round(
-        (3 + 2 * distanceMiles) * 100
-      );
+    const quote = await bookingQuote(clientRequestId,riderId,originLat,originLng,destinationLat,destinationLng);
+    if (!quote) return NextResponse.json({ok:false,error:"Cannot confirm the route estimate. Check your trips before retrying."},{status:503,headers:corsHeaders});
+    const totalPriceCents = quote.baseCents;
 
     const cashDiscountBps =
       paymentType === PaymentType.CASH
@@ -575,11 +575,17 @@ export async function POST(req: NextRequest) {
 
     const { ride, booking } = await prisma.$transaction(async (tx) => {
       await checkFare(tx, riderId, clientRequestId);
-      return createOrReplayRiderRequest(tx, {
+      const created = await createOrReplayRiderRequest(tx, {
         clientRequestId, riderId, originCity, originLat, originLng,
         destinationCity, destinationLat, destinationLng, departureTime,
-        passengerCount, distanceMiles, totalPriceCents,
+        passengerCount, distanceMiles:quote.miles, totalPriceCents,
       }, { paymentType, cashDiscountBps, ...receipt }, disclosure);
+      await tx.ride.updateMany({
+        where:{clientRequestId,riderId,quotedBaseCents:null},
+        data:{quotedBaseCents:quote.baseCents,quotedTotalCents:receipt.finalAmountCents,
+          quotedMiles:quote.miles,quotedSeconds:quote.seconds}
+      });
+      return created;
     });
 
     return NextResponse.json(

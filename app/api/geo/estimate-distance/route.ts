@@ -1,3 +1,4 @@
+import { routeQuote } from "@/lib/meter/routeQuote";
 import { NextRequest, NextResponse } from "next/server";
 
 const MAPBOX_ACCESS_TOKEN = process.env.MAPBOX_ACCESS_TOKEN;
@@ -10,7 +11,7 @@ type Coord = { lat: number; lng: number };
 
 type SuccessResponse = {
   ok: true;
-  miles: number;
+  miles: number; seconds: number; baseCents: number; distanceMiles: number;
   origin: Coord;
   destination: Coord;
 };
@@ -50,6 +51,13 @@ export async function POST(req: NextRequest) {
 
   try {
     const body = await req.json();
+    if (body.pickupLat != null && body.dropoffLat != null) {
+      const origin={lat:body.pickupLat,lng:body.pickupLng};
+      const destination={lat:body.dropoffLat,lng:body.dropoffLng};
+      const quote=await routeQuote(origin,destination);
+      return quote ? NextResponse.json({ok:true,...quote,distanceMiles:quote.miles,origin,destination})
+        : NextResponse.json({ok:false,error:"Driving route unavailable."},{status:502});
+    }
     const originAddress = (body.originAddress || "").trim();
     const destinationAddress = (body.destinationAddress || "").trim();
 
@@ -79,39 +87,10 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    const coords = `${origin.lng},${origin.lat};${destination.lng},${destination.lat}`;
-    const url = `https://api.mapbox.com/directions/v5/mapbox/driving/${coords}?access_token=${MAPBOX_ACCESS_TOKEN}&alternatives=false&overview=false&geometries=geojson`;
-
-    const res = await fetch(url);
-    if (!res.ok) {
-      console.error("[/api/geo/estimate-distance] directions error:", await res.text());
-      return NextResponse.json<ErrorResponse>(
-        { ok: false, error: "Mapbox directions request failed" },
-        { status: 502 }
-      );
-    }
-
-    const data = await res.json();
-    const route = data.routes?.[0];
-
-    if (!route || typeof route.distance !== "number") {
-      return NextResponse.json<ErrorResponse>({
-        ok: false,
-        error: "No route found between these addresses",
-      });
-    }
-
-    const distanceMeters: number = route.distance;
-    const miles = distanceMeters / 1609.34;
-
-    const payload: SuccessResponse = {
-      ok: true,
-      miles,
-      origin,
-      destination,
-    };
-
-    return NextResponse.json(payload);
+    const quote = await routeQuote(origin,destination);
+    if (!quote) return NextResponse.json({ok:false,error:"Driving route unavailable. Check both addresses and retry."},{status:502});
+    const payload = {ok:true as const,...quote,distanceMiles:quote.miles,origin,destination};
+    return NextResponse.json<SuccessResponse>(payload);
   } catch (err) {
     console.error("[/api/geo/estimate-distance] error:", err);
     return NextResponse.json<ErrorResponse>(

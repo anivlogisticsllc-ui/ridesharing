@@ -40,6 +40,7 @@ type Booking = {
 
   paymentType?: PaymentType | null;
   cashDiscountBps?: number | null;
+  quotedMiles?:number|null; quotedSeconds?:number|null; quotedTotalCents?:number|null;
   baseTotalPriceCents?: number | null;
   effectiveTotalPriceCents?: number | null;
   totalPriceCents?: number | null;
@@ -1273,9 +1274,15 @@ async function handleRequestDriverStopMeter() {
             </div>
           )}
 
-          {typeof baseFareCents === "number" && (
+          {booking.quotedTotalCents != null && (
+            <div><strong>Original booking estimate:</strong> ${formatMoney(booking.quotedTotalCents)}
+              {booking.quotedMiles != null && booking.quotedSeconds != null &&
+                <span> · {booking.quotedMiles.toFixed(2)} mi · {Math.ceil(booking.quotedSeconds/60)} min</span>}
+            </div>
+          )}
+          {typeof baseFareCents === "number" && (booking.rideStatus==="COMPLETED" || booking.quotedTotalCents==null) && (
             <div>
-              <strong>{tripCancelled ? "Original booking estimate:" : "Original booking fare:"}</strong>{" "}
+              <strong>{booking.rideStatus==="COMPLETED" ? "Metered fare before discounts and tip:" : "Booking fare:"}</strong>{" "}
               <span style={{ fontWeight: 700 }}>${formatMoney(baseFareCents)}</span>
             </div>
           )}

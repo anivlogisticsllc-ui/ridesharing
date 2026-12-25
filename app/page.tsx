@@ -279,7 +279,7 @@ export default async function Home() {
         {session && role === "RIDER" && (
           <div id="ride-actions" className="scroll-mt-20">
             <p className="mb-4 text-sm text-slate-600">
-              The booking estimate uses distance only. Your final fare depends on actual distance and time.
+              The estimate uses driving distance and current traffic at standard rates. Your final fare depends on actual distance and time.
             </p>
             <RiderRequestFormHome />
           </div>

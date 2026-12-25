@@ -21,6 +21,7 @@ type AddressSuggestion = {
 };
 
 type DistanceResult = {
+  seconds:number; baseCents:number;
   miles: number;
   originLat: number;
   originLng: number;
@@ -30,6 +31,7 @@ type DistanceResult = {
 
 type GeoEstimateSuccess = {
   ok: true;
+  seconds:number; baseCents:number;
   miles: number;
   origin: { lat: number; lng: number };
   destination: { lat: number; lng: number };
@@ -127,7 +129,7 @@ export function RiderRequestFormHome() {
 
   const [departureMode, setDepartureMode] = useState<DepartureMode>("ASAP");
   const [departureTime, setDepartureTime] = useState("");
-  const [distanceMiles, setDistanceMiles] = useState<number | "">("");
+  const [estimate,setEstimate] = useState<DistanceResult|null>(null);
   const [passengerCount, setPassengerCount] = useState<number | "">(1);
 
   const [paymentType, setPaymentType] = useState<PaymentType>("CASH");
@@ -159,6 +161,8 @@ export function RiderRequestFormHome() {
       }),
     [destStreetNumber, destStreetName, destCity, destStateVal, destZip]
   );
+
+  useEffect(()=>{setEstimate(null)},[originAddress,destinationAddress]);
 
   async function loadPaymentMethodStatus(opts?: { silent?: boolean }) {
     if (!session) return;
@@ -242,6 +246,7 @@ export function RiderRequestFormHome() {
       }
 
       return {
+        seconds:data.seconds,baseCents:data.baseCents,
         miles: data.miles,
         originLat: data.origin.lat,
         originLng: data.origin.lng,
@@ -251,7 +256,7 @@ export function RiderRequestFormHome() {
     } catch (err) {
       console.error("[estimateDistanceOnce] error", err);
       if (opts?.showUserError) {
-        setError("Failed to estimate distance. Try again or enter it manually.");
+        setError("Failed to estimate distance. Please retry.");
       }
       return null;
     } finally {
@@ -277,7 +282,7 @@ export function RiderRequestFormHome() {
 
     setDepartureMode("ASAP");
     setDepartureTime("");
-    setDistanceMiles("");
+    setEstimate(null);
     setPassengerCount(1);
 
     setClientRequestId(safeUuid());
@@ -335,18 +340,7 @@ export function RiderRequestFormHome() {
       return;
     }
 
-    let distanceToSend =
-      typeof distanceMiles === "number"
-        ? distanceMiles
-        : distanceMiles === ""
-        ? null
-        : Number(distanceMiles);
-
-    if (distanceToSend != null && Number.isNaN(distanceToSend)) {
-      distanceToSend = null;
-    }
-
-    const geo = await estimateDistanceOnce({ showUserError: true });
+    const geo = estimate ?? await estimateDistanceOnce({ showUserError: true });
     if (!geo) return;
 
     const originLat = geo.originLat;
@@ -354,15 +348,8 @@ export function RiderRequestFormHome() {
     const destLat = geo.destLat;
     const destLng = geo.destLng;
 
-    if (distanceToSend == null) {
-      distanceToSend = geo.miles;
-      setDistanceMiles(Number(geo.miles.toFixed(1)));
-    }
-
-    if (!distanceToSend || Number.isNaN(distanceToSend) || distanceToSend <= 0) {
-      setError("Please provide a valid distance in miles.");
-      return;
-    }
+    const distanceToSend = geo.miles;
+    setEstimate(geo);
 
     let departureToSend: string;
     if (departureMode === "ASAP") {
@@ -758,30 +745,25 @@ export function RiderRequestFormHome() {
         <div className="grid gap-3 md:grid-cols-2">
           <div>
             <label className="mb-1 block text-sm font-medium text-slate-800">
-              Distance (miles)
+              Estimated fare at standard rates
             </label>
-            <input
-              type="number"
-              min={1}
-              value={distanceMiles}
-              onChange={(e) =>
-                setDistanceMiles(e.target.value === "" ? "" : Number(e.target.value))
-              }
-              placeholder="Leave blank to auto-estimate"
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
-            />
+            {estimate && <div className="font-medium">
+              {estimate.miles.toFixed(2)} mi · {Math.ceil(estimate.seconds/60)} min · ${((estimate.baseCents -
+                (paymentType==="CASH" ? Math.round(estimate.baseCents*0.1) : 0))/100).toFixed(2)}
+              {paymentType==="CASH" && " with eligible cash discount"}
+            </div>}
             <button
               type="button"
               onClick={() => {
                 setError(null);
                 estimateDistanceOnce({ showUserError: true }).then((result) => {
-                  if (result) setDistanceMiles(Number(result.miles.toFixed(1)));
+                  setEstimate(result);
                 });
               }}
               disabled={estimating}
               className="mt-1 text-xs text-indigo-700 hover:underline disabled:opacity-60"
             >
-              {estimating ? "Estimating…" : "Estimate distance from addresses"}
+              {estimating ? "Estimating…" : "Estimate route and fare"}
             </button>
           </div>
 

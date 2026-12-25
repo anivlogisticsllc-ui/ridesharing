@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { RoutePreview, type Stops } from "./driver/RoutePreview";
 import "mapbox-gl/dist/mapbox-gl.css";
 
 type Point = {
@@ -9,7 +10,7 @@ type Point = {
   recordedAt: string;
   source: "RIDER" | "VEHICLE";
 };
-type Props = { rideId: string; phase: string; viewer: "driver" | "rider" };
+type Props = { routeStops?:Stops; rideId: string; phase: string; viewer: "driver" | "rider" };
 const token = process.env.NEXT_PUBLIC_MAPBOX_ACCESS_TOKEN?.trim();
 
 export function LiveRideMap(props: Props) {
@@ -17,7 +18,8 @@ export function LiveRideMap(props: Props) {
   return <Tracking key={props.rideId + props.phase + props.viewer} {...props} />;
 }
 
-function Tracking({ rideId, phase, viewer }: Props) {
+function Tracking({ rideId, phase, viewer, routeStops }: Props) {
+  const [map,setMap] = useState<import("mapbox-gl").Map|null>(null);
   const [point, setPoint] = useState<Point | null>(null);
   const [notice, setNotice] = useState("Checking GPS…");
   const [sharing, setSharing] = useState("");
@@ -121,12 +123,13 @@ function Tracking({ rideId, phase, viewer }: Props) {
       </div>
       {pickup && <p>{sharing}</p>}
       {notice && <p role="status">{notice}</p>}
-      {point && <StreetMap key={retry} point={point} />}
+      {point && <StreetMap key={retry} point={point} onReady={setMap} />}
+      {viewer==="driver" && routeStops && <RoutePreview rideId={rideId} stops={routeStops} pickup={showRider} map={point?map:null} />}
     </section>
   );
 }
 
-function StreetMap({ point }: { point: Point }) {
+function StreetMap({ point,onReady }: { point: Point; onReady:(m:import("mapbox-gl").Map|null)=>void }) {
   const container = useRef<HTMLDivElement>(null);
   const latest = useRef(point);
   const move = useRef<((p: Point) => void) | null>(null);
@@ -154,17 +157,18 @@ function StreetMap({ point }: { point: Point }) {
       });
       map = instance;
       instance.on("error", failed);
-      instance.on("load", () => { if (!disposed) setError(""); });
+      instance.on("load", () => { if (!disposed) {setError("");onReady(instance);} });
       instance.addControl(new gl.NavigationControl());
       const marker = new gl.Marker({ color: "#2563eb" })
         .setLngLat([latest.current.longitude, latest.current.latitude]).addTo(instance);
       move.current = p => {
         marker.setLngLat([p.longitude, p.latitude]);
-        instance.setCenter([p.longitude, p.latitude]);
+        if (!instance.isStyleLoaded() && !instance.loaded()) return;
+        if (!instance.getLayer("hdriven-directions")) instance.setCenter([p.longitude, p.latitude]);
       };
     }).catch(failed);
-    return () => { disposed = true; move.current = null; map?.remove(); };
-  }, []);
+    return () => { disposed = true; move.current = null; onReady(null); map?.remove(); };
+  }, [onReady]);
   return <>
     <p>Last GPS update {new Date(point.recordedAt).toLocaleTimeString()}</p>
     {error && <p role="status">{error}</p>}
