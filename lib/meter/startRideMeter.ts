@@ -13,6 +13,7 @@ import {
 import { prisma } from "@/lib/prisma";
 import { stripe } from "@/lib/stripe";
 import { guardMembership } from "@/lib/guardMembership";
+import { pricingEvent, testMinute } from "@/lib/meter/testMode";
 import { DEFAULT_METER_RATES } from "@/lib/meter/calculateFare";
 
 export type StartRideMeterResult =
@@ -423,6 +424,7 @@ if (acceptedBookings.length > 1) {
         );
       }
 
+      const testEventId = await pricingEvent(tx, ride.riderId, driverId);
       const now = new Date();
 
       const updated = await tx.ride.updateMany({
@@ -454,12 +456,12 @@ if (acceptedBookings.length > 1) {
        */
       await tx.rideMeter.create({
         data: {
-          rideId,
+          rideId, testEventId,
 
           baseFareCents:
             DEFAULT_METER_RATES.baseFareCents,
           perMinuteCents:
-            DEFAULT_METER_RATES.perMinuteCents,
+            testEventId ? testMinute : DEFAULT_METER_RATES.perMinuteCents,
           perMileCents:
             DEFAULT_METER_RATES.perMileCents,
 

@@ -248,13 +248,16 @@ model Ride {
 }
 
 model RideMeter {
+  testEventId Int?
+  testEvent MeterModeEvent? @relation(fields: [testEventId], references: [id], onDelete: Restrict)
+  @@index([testEventId])
   id     String @id @default(cuid())
   rideId String @unique
 
   // Pricing snapshot, in cents
   baseFareCents  Int @default(300)
-  perMinuteCents Int @default(50)
-  perMileCents   Int @default(120)
+  perMinuteCents Int @default(20)
+  perMileCents   Int @default(180)
 
   // Authoritative meter readings
   distanceMiles  Float @default(0)
@@ -959,4 +962,17 @@ model FinalAuthorization {
   releaseStartedAt DateTime?
   linkedAt DateTime?
   createdAt DateTime @default(now())
+}
+
+model MeterModeEvent {
+  id Int @id @default(autoincrement())
+  scope String
+  previousId Int
+  actorId String
+  createdAt DateTime @default(now())
+  expiresAt DateTime?
+  meters RideMeter[]
+
+  @@unique([scope, previousId])
+  @@index([scope, id])
 }

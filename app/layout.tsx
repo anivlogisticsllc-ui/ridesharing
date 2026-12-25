@@ -1,3 +1,4 @@
+import MeterNotice from "@/components/MeterNotice";
 // app/layout.tsx
 import type { Metadata } from "next";
 import { Inter } from "next/font/google";
@@ -25,6 +26,7 @@ export default function RootLayout({
             <HideIfEmbedded>
               <Header />
             </HideIfEmbedded>
+            <MeterNotice />
 
             <main className="mx-auto max-w-6xl px-4 py-8">{children}</main>
           </div>

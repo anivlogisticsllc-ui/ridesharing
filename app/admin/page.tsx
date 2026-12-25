@@ -173,7 +173,8 @@ export default function AdminDashboardPage() {
               ["/admin/usage-fees","Platform usage fees","Review current rates and manage scheduled pricing changes."],
               ["/admin/cancellation-fees","Cancellation fees","Browse cancellation fees and open the related ride for review."],
               ["/admin/payouts","Driver payouts","Review weekly eligibility and payout records."],
-              ["/admin/disputes","Disputes","Review claims, reports and decisions."]
+              ["/admin/disputes","Disputes","Review claims, reports and decisions."],
+              ["/admin/ride-pricing","Ride pricing","View meter rates and switch between Live Mode and Test Mode."]
             ].map(([href,title,detail])=>(
               <Link key={href} href={href} className="rounded-xl border border-slate-200 p-4 hover:border-indigo-400 hover:bg-indigo-50 focus-visible:outline-indigo-600">
                 <span className="flex justify-between gap-2 font-semibold text-indigo-800">{title}<span aria-hidden="true">→</span></span>

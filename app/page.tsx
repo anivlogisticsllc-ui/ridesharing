@@ -1,4 +1,5 @@
 // app/page.tsx
+import { calculateFare, DEFAULT_METER_RATES } from "@/lib/meter/calculateFare";
 import Link from "next/link";
 import DriverRideAutoRefresh from "@/components/driver/DriverRideAutoRefresh";
 import { prisma } from "@/lib/prisma";
@@ -27,15 +28,23 @@ function computeDisplayedTotalCents(args: {
   return rideTotal;
 }
 
-function DriverExample() {
-  // Illustrative amounts in cents, including the usage tier after the discount.
-  const fare = 10500;
-  const discount = Math.round(fare * 0.10);
+const usd = (n: number) => (n < 0 ? "−" : "") + "$" + (Math.abs(n) / 100).toFixed(2);
+
+// Illustrative usage bands in cents. Actual fees follow the active schedule.
+function exampleFee(cents: number) {
+  if (cents >= 10000) return 500;
+  if (cents >= 7000) return 400;
+  if (cents >= 3500) return 300;
+  if (cents >= 2000) return 200;
+  if (cents >= 1000) return 100;
+  return cents >= 500 ? 50 : 0;
+}
+
+function DriverExample({ fare, discount }: { fare: number; discount: number }) {
   const cash = fare - discount;
   const processing = Math.round(fare * 29 / 1000) + 30;
-  const cardFee = 500;
-  const cashFee = 400;
-  const usd = (n: number) => (n < 0 ? "−" : "") + "$" + (Math.abs(n) / 100).toFixed(2);
+  const cardFee = exampleFee(fare);
+  const cashFee = exampleFee(cash);
   const rows: [string, number, number][] = [
     ["Metered fare", fare, fare],
     ["Cash discount (10%)", 0, -discount],
@@ -87,7 +96,7 @@ function AdminHome() {
         {[
           ["/admin/rides", "Rides", "Find a trip and review its payment history."],
           ["/admin/users", "Users", "Review accounts and membership status."],
-          ["/admin/fare-recovery", "Ride fare recovery", "Check flagged payments and recovered fares."],
+          ["/admin#fees", "Fees and Payments", "Review ride pricing, fees, payouts and disputes."],
           ["/admin/cancellation-fees", "Cancellation fees", "Review charges and recovery attempts."],
           ["/admin/payouts", "Driver payouts", "Check weekly eligibility and payout records."],
           ["/admin/disputes", "Disputes", "Review claims and decisions."],
@@ -102,8 +111,39 @@ function AdminHome() {
   );
 }
 
+function MeterRates() {
+  const { baseFareCents, perMileCents, perMinuteCents } = DEFAULT_METER_RATES;
+  const rates = [
+    { label: "Booking fee", cents: baseFareCents },
+    { label: "Per mile", cents: perMileCents },
+    { label: "Per minute", cents: perMinuteCents },
+  ];
+  return (
+    <div className="my-4">
+      <h3 className="text-xs font-semibold uppercase tracking-wide">Meter rates</h3>
+      <dl className="mt-2 grid grid-cols-3 gap-1 text-center sm:gap-2">
+        {rates.map(({ label, cents }) => (
+          <div key={label} className="rounded-xl bg-white px-1 py-2 text-slate-900 shadow-sm">
+            <dt className="text-xs text-slate-600">{label}</dt>
+            <dd className="mt-1 font-bold tabular-nums text-indigo-700">${(cents / 100).toFixed(2)}</dd>
+          </div>
+        ))}
+      </dl>
+    </div>
+  );
+}
+
 function TripExample({ driver, guest }: { driver: boolean; guest: boolean }) {
-  const rows = [["Estimated fare", "$12.50"], ["Eligible cash discount (10%)", "−$1.25"]];
+  const miles = driver ? 51 : 2.5;
+  const minutes = driver ? 45 : 13;
+  const { fareCents: fare } = calculateFare({
+    startedAt: new Date(0),
+    asOf: new Date(minutes * 60000),
+    distanceMiles: miles,
+    rates: DEFAULT_METER_RATES,
+  });
+  const discount = Math.round(fare * 0.10);
+  const rows = [["Estimated fare", usd(fare)], ["Eligible cash discount (10%)", usd(-discount)]];
   return (
     <article className={`flex min-w-0 flex-col rounded-3xl border p-5 shadow-sm sm:p-7 ${driver ? "border-slate-900 bg-slate-950 text-white" : "border-indigo-100 bg-white text-slate-900"}`}>
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -121,22 +161,24 @@ function TripExample({ driver, guest }: { driver: boolean; guest: boolean }) {
       <div className={`my-5 flex flex-1 flex-col rounded-2xl p-4 sm:p-5 ${driver ? "bg-slate-900" : "bg-indigo-50"}`}>
         <p className="text-xs font-semibold uppercase tracking-wider">{driver ? "Example trip · Card and cash" : "Example cash trip · San Francisco"}</p>
         <p className="mt-2 text-sm font-semibold">{driver ? "San Francisco → San Jose" : "Union Square → Fisherman’s Wharf"}</p>
-        {driver ? <DriverExample /> : (
+        <p className="mt-1 text-xs">Example · {miles} miles · {minutes} min{driver ? " · No traffic assumed" : ""}</p>
+        {driver ? <DriverExample fare={fare} discount={discount} /> : (
           <>
+            <MeterRates />
             <dl className="my-4 space-y-2 text-sm tabular-nums">
               {rows.map(([label, value]) => (
                 <div key={label} className="flex justify-between gap-2"><dt>{label}</dt><dd>{value}</dd></div>
               ))}
             </dl>
             <div className="mt-auto border-t border-indigo-200 pt-4">
-              <p className="text-4xl font-bold tracking-tight text-indigo-700">$11.25</p>
+              <p className="text-4xl font-bold tracking-tight text-indigo-700">{usd(fare - discount)}</p>
               <p className="mt-1 text-sm font-semibold">Estimated cash fare</p>
             </div>
           </>
         )}
       </div>
       <p className={`text-xs leading-5 ${driver ? "text-slate-300" : "text-slate-600"}`}>
-        {driver ? "Fees may vary. Earnings exclude membership, vehicle costs and taxes." : "The meter adds elapsed time and GPS distance to the base fare. Traffic can change the total."}
+        {driver ? "Illustrative fees. Earnings exclude membership, vehicle costs and taxes." : "The booking fee is included once. The meter adds GPS distance and elapsed time, including stops in traffic."}
       </p>
       {guest && <p className="mt-4 text-sm">After 30 days <strong className="ml-1 text-lg">{driver ? "$9.99" : "$2.99"}/month</strong></p>}
     </article>
@@ -157,6 +199,7 @@ function HomeIntro({ guest, driver }: { guest: boolean; driver: boolean }) {
           <p className="mt-3 max-w-md leading-7 text-slate-600">
             {driver ? "Accept a request, find the pickup on the map and start the meter when the rider is ready." : "Enter your pickup and destination to see an estimate. Chat with your driver before pickup."}
           </p>
+          {driver && <MeterRates />}
           <a href="#ride-actions" className="mt-5 inline-flex rounded-full bg-indigo-600 px-5 py-3 text-sm font-semibold text-white hover:bg-indigo-700">
             {driver ? "See available rides" : "Request a ride"} ↓
           </a>
@@ -233,7 +276,14 @@ export default async function Home() {
           <HomeIntro guest={!session} driver={role === "DRIVER"} />
         )}
 
-        {session && role === "RIDER" && <div id="ride-actions" className="scroll-mt-20"><RiderRequestFormHome /></div>}
+        {session && role === "RIDER" && (
+          <div id="ride-actions" className="scroll-mt-20">
+            <p className="mb-4 text-sm text-slate-600">
+              The booking estimate uses distance only. Your final fare depends on actual distance and time.
+            </p>
+            <RiderRequestFormHome />
+          </div>
+        )}
 
         {showAvailableRidesSection && (
           <section id="ride-actions" className="scroll-mt-20 space-y-3">

@@ -73,7 +73,7 @@ export function MembershipSelector() {
             <li>Browse and book rides</li>
             <li>See driver ratings and verification</li>
             <li>In-app chat after booking</li>
-            <li>Transparent pricing: $3 booking + $2/mile</li>
+            <li>Metered pricing based on the booking fee, GPS distance and time</li>
           </ul>
           <button
             type="button"

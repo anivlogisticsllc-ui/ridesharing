@@ -20,8 +20,8 @@ export type MeterCalculationResult = {
 
 export const DEFAULT_METER_RATES: MeterRates = {
   baseFareCents: 300,
-  perMinuteCents: 50,
-  perMileCents: 120,
+  perMinuteCents: 20,
+  perMileCents: 180,
 };
 
 export function calculateFare(
