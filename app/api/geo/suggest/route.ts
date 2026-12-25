@@ -1,3 +1,4 @@
+import { places } from "@/lib/placeSearch";
 // app/api/geo/suggest/route.ts
 import { NextRequest, NextResponse } from "next/server";
 
@@ -95,6 +96,11 @@ export async function GET(req: NextRequest) {
   if (!Number.isFinite(nearLat)) nearLat = DEFAULT_NEAR_LAT;
   if (!Number.isFinite(nearLng)) nearLng = DEFAULT_NEAR_LNG;
 
+  const matches = searchParams.get("places")==="1" ? await places(q,token,nearLat,nearLng,
+    makeBoundingBox(nearLat,nearLng,MAX_RADIUS_MILES)) : [];
+  const respond = (rows: Suggestion[]) => NextResponse.json({ok:true,suggestions:rows},
+    {headers:{"Cache-Control":"private, no-store"}});
+  if (matches.some(m=>!m.preview)) return respond(matches);
   try {
     const url = new URL(
       `https://api.mapbox.com/geocoding/v5/mapbox.places/${encodeURIComponent(
@@ -114,6 +120,7 @@ export async function GET(req: NextRequest) {
 
     const resp = await fetch(url.toString());
     if (!resp.ok) {
+      if(matches.length) return respond(matches);
       const text = await resp.text();
       console.error("[geo/suggest] Bad response:", resp.status, text);
       return NextResponse.json<ApiResponse>(
@@ -184,11 +191,9 @@ export async function GET(req: NextRequest) {
 
     suggestions.sort((a, b) => distanceFor(a) - distanceFor(b));
 
-    return NextResponse.json<ApiResponse>({
-      ok: true,
-      suggestions,
-    });
+    return respond([...matches,...suggestions]);
   } catch (err) {
+    if(matches.length) return respond(matches);
     console.error("[geo/suggest] Error:", err);
     return NextResponse.json<ApiResponse>(
       { ok: false, error: "Unexpected Mapbox error" },

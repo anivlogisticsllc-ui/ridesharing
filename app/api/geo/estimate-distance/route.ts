@@ -69,8 +69,8 @@ export async function POST(req: NextRequest) {
     }
 
     const [origin, destination] = await Promise.all([
-      geocodeAddress(originAddress),
-      geocodeAddress(destinationAddress),
+      body.originPoint ?? geocodeAddress(originAddress),
+      body.destinationPoint ?? geocodeAddress(destinationAddress),
     ]);
 
     if (!origin) {

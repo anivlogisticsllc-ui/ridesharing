@@ -1,14 +1,16 @@
 "use client";
 
+import { searchNear } from "@/lib/searchNear";
 import { useSession } from "next-auth/react";
 import { useRouter } from "next/navigation";
 import { BookingCancellationNotice, bookingCancellationConsent, useBookingCancellationPolicy } from "@/components/rider/BookingCancellationNotice";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 type DepartureMode = "ASAP" | "SCHEDULED";
 type PaymentType = "CARD" | "CASH";
 
 type AddressSuggestion = {
+  venue?:string; detail?:string; preview?:boolean;
   id: string;
   label: string;
   streetNumber: string;
@@ -112,6 +114,9 @@ export function RiderRequestFormHome() {
   const [hasCardOnFile, setHasCardOnFile] = useState(false);
   const [pmChecked, setPmChecked] = useState(false);
 
+  const [fromPin,setFromPin]=useState<AddressSuggestion|null>(null);
+  const [toPin,setToPin]=useState<AddressSuggestion|null>(null);
+  const quoteRevision=useRef(0);
   const [originQuery, setOriginQuery] = useState("");
   const [destQuery, setDestQuery] = useState("");
 
@@ -138,6 +143,10 @@ export function RiderRequestFormHome() {
   const [estimating, setEstimating] = useState(false);
   const [clientRequestId, setClientRequestId] = useState<string>(() => safeUuid());
 
+  function pin(s: AddressSuggestion|null, address:string){
+    if(!s?.venue || s.preview || s.lat==null || s.lng==null || buildAddress(s)!==address) return undefined;
+    return {lat:s.lat,lng:s.lng};
+  }
   const originAddress = useMemo(
     () =>
       buildAddress({
@@ -162,7 +171,7 @@ export function RiderRequestFormHome() {
     [destStreetNumber, destStreetName, destCity, destStateVal, destZip]
   );
 
-  useEffect(()=>{setEstimate(null)},[originAddress,destinationAddress]);
+  useEffect(()=>{quoteRevision.current++;setEstimate(null)},[originAddress,destinationAddress,fromPin,toPin]);
 
   async function loadPaymentMethodStatus(opts?: { silent?: boolean }) {
     if (!session) return;
@@ -224,17 +233,19 @@ export function RiderRequestFormHome() {
       return null;
     }
 
+    const revision=quoteRevision.current;
     try {
       setEstimating(true);
 
       const res = await fetch("/api/geo/estimate-distance", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ originAddress, destinationAddress }),
+        body: JSON.stringify({ originAddress, destinationAddress,originPoint:pin(fromPin,originAddress),destinationPoint:pin(toPin,destinationAddress) }),
       });
 
       const data = (await res.json()) as GeoEstimateSuccess | GeoEstimateError;
 
+      if(revision!==quoteRevision.current) return null;
       if (!res.ok || !data.ok) {
         if (opts?.showUserError) {
           setError(
@@ -265,6 +276,7 @@ export function RiderRequestFormHome() {
   }
 
   function resetForm() {
+    setFromPin(null); setToPin(null);
     setOriginQuery("");
     setDestQuery("");
 
@@ -370,10 +382,10 @@ export function RiderRequestFormHome() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           clientRequestId,
-          originCity: originAddress,
+          originCity: pin(fromPin,originAddress) ? fromPin!.label : originAddress,
           originLat,
           originLng,
-          destinationCity: destinationAddress,
+          destinationCity: pin(toPin,destinationAddress) ? toPin!.label : destinationAddress,
           destinationLat: destLat,
           destinationLng: destLng,
           departureTime: departureToSend,
@@ -544,10 +556,11 @@ export function RiderRequestFormHome() {
             <p className="text-sm font-medium text-slate-800">From (address)</p>
 
             <AddressSearchBox
-              placeholder="Search starting address"
+              placeholder="Pickup address, airport or place"
               value={originQuery}
-              onChangeValue={setOriginQuery}
+              onChangeValue={value=>{setFromPin(null); setOriginStreetNumber("");setOriginStreetName("");setOriginCity("");setOriginStateVal("");setOriginZip("");setOriginQuery(value);}}
               onSelect={(s) => {
+                setFromPin(s);
                 setOriginStreetNumber(s.streetNumber);
                 setOriginStreetName(s.streetName);
                 setOriginCity(s.city);
@@ -625,10 +638,11 @@ export function RiderRequestFormHome() {
             <p className="text-sm font-medium text-slate-800">To (address)</p>
 
             <AddressSearchBox
-              placeholder="Search destination address"
+              placeholder="Destination, airport or place"
               value={destQuery}
-              onChangeValue={setDestQuery}
+              onChangeValue={value=>{setToPin(null); setDestStreetNumber("");setDestStreetName("");setDestCity("");setDestStateVal("");setDestZip("");setDestQuery(value);}}
               onSelect={(s) => {
+                setToPin(s);
                 setDestStreetNumber(s.streetNumber);
                 setDestStreetName(s.streetName);
                 setDestCity(s.city);
@@ -817,7 +831,10 @@ function AddressSearchBox(props: {
   const [localError, setLocalError] = useState<string | null>(null);
   const [activeIndex, setActiveIndex] = useState<number>(-1);
 
+  const seq=useRef(0);
   async function fetchSuggestions(nextValue: string) {
+    const id=++seq.current;
+    setSuggestions([]); setLoading(false);
     const trimmed = nextValue.trim();
     setLocalError(null);
 
@@ -831,8 +848,13 @@ function AddressSearchBox(props: {
     try {
       setLoading(true);
 
-      const res = await fetch(`/api/geo/suggest?q=${encodeURIComponent(trimmed)}&limit=5`);
+      await new Promise(resolve=>setTimeout(resolve,350));
+      if(id!==seq.current) return;
+      const near=await searchNear();
+      if(id!==seq.current) return;
+      const res = await fetch(`/api/geo/suggest?places=1&q=${encodeURIComponent(trimmed)}&limit=5${near}`,{cache:"no-store"});
       const data = (await res.json()) as GeoSuggestSuccess | GeoSuggestError;
+      if(id!==seq.current) return;
 
       if (!res.ok || !data.ok) {
         setLocalError("No suggestions found.");
@@ -847,22 +869,23 @@ function AddressSearchBox(props: {
       setOpen(list.length > 0);
       setActiveIndex(list.length > 0 ? 0 : -1);
     } catch (err) {
+      if(id!==seq.current) return;
       console.error("[AddressSearchBox] error", err);
       setLocalError("Failed to load suggestions.");
       setSuggestions([]);
       setOpen(false);
       setActiveIndex(-1);
     } finally {
-      setLoading(false);
+      if(id===seq.current) setLoading(false);
     }
   }
 
   function applySuggestion(index: number) {
     const s = suggestions[index];
-    if (!s) return;
-
-    onSelect(s);
+    if (!s || s.preview) return;
+    seq.current++; setSuggestions([]);
     onChangeValue(s.label);
+    onSelect(s);
 
     setOpen(false);
     setActiveIndex(-1);
@@ -931,7 +954,8 @@ function AddressSearchBox(props: {
               }}
               onMouseEnter={() => setActiveIndex(index)}
             >
-              {s.label}
+              {s.venue && <strong className="block">{s.venue}</strong>}
+                {s.detail || s.label}{s.preview && <span className="text-xs text-amber-800"> · Preview only</span>}
             </li>
           ))}
         </ul>

@@ -1,7 +1,8 @@
 // mobile/app/rider/request.tsx
 
+import * as Location from "expo-location";
 import { useRouter } from "expo-router";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
   ActivityIndicator,
@@ -20,6 +21,7 @@ type DepartureMode = "ASAP" | "SCHEDULED";
 type PaymentType = "CARD" | "CASH";
 
 type AddressSuggestion = {
+  venue?:string; detail?:string; preview?:boolean;
   id: string;
   label: string;
   streetNumber: string;
@@ -157,6 +159,9 @@ export default function RiderRequestScreen() {
   const [scheduledDate, setScheduledDate] = useState("");
   const [scheduledTime, setScheduledTime] = useState("");
 
+  const [fromPin,setFromPin]=useState<AddressSuggestion|null>(null);
+  const [toPin,setToPin]=useState<AddressSuggestion|null>(null);
+  const quoteRevision=useRef(0);
   const [originQuery, setOriginQuery] = useState("");
   const [destinationQuery, setDestinationQuery] = useState("");
 
@@ -192,6 +197,10 @@ export default function RiderRequestScreen() {
   const [clientRequestId, setClientRequestId] =
     useState(() => safeRequestId());
 
+  function pin(s: AddressSuggestion|null, address:string){
+    if(!s?.venue || s.preview || s.lat==null || s.lng==null || buildAddress(s)!==address) return undefined;
+    return {lat:s.lat,lng:s.lng};
+  }
   const originAddress = useMemo(
     () =>
       buildAddress({
@@ -236,10 +245,13 @@ export default function RiderRequestScreen() {
     [estimatedTrip, paymentType]
   );
 
+  const seq=useRef({ORIGIN:0,DESTINATION:0});
   async function loadSuggestions(
     query: string,
     target: "ORIGIN" | "DESTINATION"
   ) {
+    const id=++seq.current[target];
+    (target==="ORIGIN"?setOriginSuggestions:setDestinationSuggestions)([]);
     const trimmed = query.trim();
 
     if (trimmed.length < 3) {
@@ -252,11 +264,21 @@ export default function RiderRequestScreen() {
     }
 
     try {
+      await new Promise(resolve=>setTimeout(resolve,350));
+      if(id!==seq.current[target]) return;
+      let near="";
+      try {
+        if((await Location.getForegroundPermissionsAsync()).granted){
+          const loc=await Location.getLastKnownPositionAsync({maxAge:300000});
+          if(loc) near="&nearLat="+loc.coords.latitude.toFixed(2)+"&nearLng="+loc.coords.longitude.toFixed(2);
+        }
+      }catch{}
+      if(id!==seq.current[target]) return;
       const data = await apiRequest<SuggestResponse>(
-        `/api/mobile/geo/suggest?q=${encodeURIComponent(trimmed)}`
+        `/api/mobile/geo/suggest?places=1&q=${encodeURIComponent(trimmed)}${near}`
       );
 
-      if (!data.ok) {
+      if (id!==seq.current[target] || !data.ok) {
         return;
       }
 
@@ -274,6 +296,9 @@ export default function RiderRequestScreen() {
     suggestion: AddressSuggestion,
     target: "ORIGIN" | "DESTINATION"
   ) {
+    if(suggestion.preview) return;
+    seq.current[target]++;
+    (target==="ORIGIN"?setFromPin:setToPin)(suggestion);
     setError(null);
 
     if (target === "ORIGIN") {
@@ -300,6 +325,7 @@ export default function RiderRequestScreen() {
     origin: string,
     destination: string
   ): Promise<EstimatedTrip | null> {
+    const revision=quoteRevision.current;
     try {
       setEstimating(true);
 
@@ -308,12 +334,14 @@ export default function RiderRequestScreen() {
         {
           method: "POST",
           body: {
+            originPoint:pin(fromPin,origin), destinationPoint:pin(toPin,destination),
             originAddress: origin,
             destinationAddress: destination,
           },
         }
       );
 
+      if(revision!==quoteRevision.current) return null;
       if (!data.ok) {
         setEstimatedTrip(null);
         setError(data.error || "Could not estimate distance.");
@@ -348,6 +376,7 @@ export default function RiderRequestScreen() {
   }
 
   useEffect(() => {
+    quoteRevision.current++;
     setEstimatedTrip(null);
 
     if (!originAddress || !destinationAddress) {
@@ -359,7 +388,7 @@ export default function RiderRequestScreen() {
     }, 500);
 
     return () => clearTimeout(timer);
-  }, [originAddress, destinationAddress]);
+  }, [originAddress, destinationAddress,fromPin,toPin]);
 
   async function checkCardOnFile() {
     try {
@@ -491,10 +520,10 @@ export default function RiderRequestScreen() {
           token,
           body: {
             clientRequestId,
-            originCity: originAddress,
+            originCity: pin(fromPin,originAddress) ? fromPin!.label : originAddress,
             originLat: trip.origin.lat,
             originLng: trip.origin.lng,
-            destinationCity: destinationAddress,
+            destinationCity: pin(toPin,destinationAddress) ? toPin!.label : destinationAddress,
             destinationLat: trip.destination.lat,
             destinationLng: trip.destination.lng,
             departureTime,
@@ -635,6 +664,7 @@ export default function RiderRequestScreen() {
         title="From"
         query={originQuery}
         setQuery={(value) => {
+          setFromPin(null); setOriginStreetNumber("");setOriginStreetName("");setOriginCity("");setOriginState("");setOriginZip("");
           setOriginQuery(value);
           void loadSuggestions(value, "ORIGIN");
         }}
@@ -656,6 +686,7 @@ export default function RiderRequestScreen() {
         title="To"
         query={destinationQuery}
         setQuery={(value) => {
+          setToPin(null); setDestinationStreetNumber("");setDestinationStreetName("");setDestinationCity("");setDestinationState("");setDestinationZip("");
           setDestinationQuery(value);
           void loadSuggestions(value, "DESTINATION");
         }}
@@ -1052,7 +1083,7 @@ function AddressSection(props: {
       <TextInput
         value={props.query}
         onChangeText={props.setQuery}
-        placeholder={`Search ${props.title.toLowerCase()} address`}
+        placeholder="Address, airport, business or landmark"
         autoCapitalize="words"
         style={inputStyle}
       />
@@ -1085,7 +1116,8 @@ function AddressSection(props: {
                   color: "#374151",
                 }}
               >
-                {suggestion.label}
+                {suggestion.venue ? <Text style={{fontWeight:"700"}}>{suggestion.venue}{"\n"}</Text>:null}
+                {suggestion.detail || suggestion.label}{suggestion.preview?" · Preview only":""}
               </Text>
             </Pressable>
           ))}

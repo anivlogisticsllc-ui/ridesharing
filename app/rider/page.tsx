@@ -1,12 +1,14 @@
 // app/rider/page.tsx
 "use client";
 
+import { searchNear } from "@/lib/searchNear";
 import { bookingEstimateCents } from "@/lib/meter/calculateFare";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { BookingCancellationNotice, bookingCancellationConsent, useBookingCancellationPolicy } from "@/components/rider/BookingCancellationNotice";
 
 type AddressSuggestion = {
+  venue?:string; detail?:string; preview?:boolean;
   id: string;
   label: string;
   streetNumber: string;
@@ -125,7 +127,7 @@ export function RiderRequestFormHome() {
   const debouncedDropoffQuery = useDebouncedValue(dropoffQuery, 250);
 
   useEffect(() => {
-    if (!debouncedPickupQuery.trim()) {
+    if (debouncedPickupQuery.trim().length<3 || pickup.lat || debouncedPickupQuery!==pickupQuery) {
       setPickupSuggestions([]);
       return;
     }
@@ -135,22 +137,22 @@ export function RiderRequestFormHome() {
     (async () => {
       try {
         const res = await fetch(
-          `/api/geo/suggest?q=${encodeURIComponent(debouncedPickupQuery)}&limit=5`,
+          `/api/geo/suggest?places=1&q=${encodeURIComponent(debouncedPickupQuery)}&limit=5${await searchNear()}`,
           { signal: controller.signal }
         );
         if (!res.ok) return;
-        const data: AddressSuggestion[] = await res.json();
-        setPickupSuggestions(data);
+        const data=await res.json();
+        setPickupSuggestions(data.suggestions ?? []);
       } catch (err) {
         if ((err as any).name !== "AbortError") console.error("Pickup suggest error:", err);
       }
     })();
 
     return () => controller.abort();
-  }, [debouncedPickupQuery]);
+  }, [debouncedPickupQuery,pickupQuery,pickup.lat]);
 
   useEffect(() => {
-    if (!debouncedDropoffQuery.trim()) {
+    if (debouncedDropoffQuery.trim().length<3 || dropoff.lat || debouncedDropoffQuery!==dropoffQuery) {
       setDropoffSuggestions([]);
       return;
     }
@@ -160,24 +162,25 @@ export function RiderRequestFormHome() {
     (async () => {
       try {
         const res = await fetch(
-          `/api/geo/suggest?q=${encodeURIComponent(debouncedDropoffQuery)}&limit=5`,
+          `/api/geo/suggest?places=1&q=${encodeURIComponent(debouncedDropoffQuery)}&limit=5${await searchNear()}`,
           { signal: controller.signal }
         );
         if (!res.ok) return;
-        const data: AddressSuggestion[] = await res.json();
-        setDropoffSuggestions(data);
+        const data=await res.json();
+        setDropoffSuggestions(data.suggestions ?? []);
       } catch (err) {
         if ((err as any).name !== "AbortError") console.error("Dropoff suggest error:", err);
       }
     })();
 
     return () => controller.abort();
-  }, [debouncedDropoffQuery]);
+  }, [debouncedDropoffQuery,dropoffQuery,dropoff.lat]);
 
   const pickupDisplay = useMemo(() => buildDisplay(pickup), [pickup]);
   const dropoffDisplay = useMemo(() => buildDisplay(dropoff), [dropoff]);
 
   function handleSelectPickup(s: AddressSuggestion) {
+    if(s.preview) return;
     setPickup({
       streetNumber: s.streetNumber,
       streetName: s.streetName,
@@ -193,6 +196,7 @@ export function RiderRequestFormHome() {
   }
 
   function handleSelectDropoff(s: AddressSuggestion) {
+    if(s.preview) return;
     setDropoff({
       streetNumber: s.streetNumber,
       streetName: s.streetName,
@@ -211,12 +215,12 @@ export function RiderRequestFormHome() {
     const next: FormErrors = {};
 
     const hasPickupBasic =
-      pickup.streetNumber && pickup.streetName && pickup.city && pickup.state && pickup.zip;
+      pickup.streetName && pickup.city && pickup.state && pickup.zip;
     if (!hasPickupBasic) next.pickup = "Pickup address is required.";
     if (!/^\d{5}$/.test(pickup.zip.trim())) next.zipPickup = "Pickup ZIP must be 5 digits.";
 
     const hasDropoffBasic =
-      dropoff.streetNumber && dropoff.streetName && dropoff.city && dropoff.state && dropoff.zip;
+      dropoff.streetName && dropoff.city && dropoff.state && dropoff.zip;
     if (!hasDropoffBasic) next.dropoff = "Dropoff address is required.";
     if (!/^\d{5}$/.test(dropoff.zip.trim())) next.zipDropoff = "Dropoff ZIP must be 5 digits.";
 
@@ -426,9 +430,9 @@ export function RiderRequestFormHome() {
         <label className="block text-sm font-medium text-gray-700">Pickup</label>
         <input
           type="text"
-          placeholder="Start typing your pickup address"
+          placeholder="Pickup address, airport or place"
           value={pickupQuery}
-          onChange={(e) => setPickupQuery(e.target.value)}
+          onChange={(e) => { setPickupSuggestions([]); setPickup({streetNumber:"",streetName:"",city:"",state:"",zip:""}); setPickupQuery(e.target.value); }}
           className="w-full rounded border border-gray-300 px-3 py-2 text-sm"
         />
         {pickupDisplay && <p className="text-xs text-gray-500">Selected: {pickupDisplay}</p>}
@@ -443,7 +447,8 @@ export function RiderRequestFormHome() {
                 className="cursor-pointer px-3 py-2 hover:bg-gray-50"
                 onClick={() => handleSelectPickup(s)}
               >
-                {s.label}
+                {s.venue && <strong className="block">{s.venue}</strong>}
+                {s.detail || s.label}{s.preview && <span className="text-xs text-amber-800"> · Preview only</span>}
               </li>
             ))}
           </ul>
@@ -457,7 +462,7 @@ export function RiderRequestFormHome() {
           type="text"
           placeholder="Start typing your destination"
           value={dropoffQuery}
-          onChange={(e) => setDropoffQuery(e.target.value)}
+          onChange={(e) => { setDropoffSuggestions([]); setDropoff({streetNumber:"",streetName:"",city:"",state:"",zip:""}); setDropoffQuery(e.target.value); }}
           className="w-full rounded border border-gray-300 px-3 py-2 text-sm"
         />
         {dropoffDisplay && <p className="text-xs text-gray-500">Selected: {dropoffDisplay}</p>}
@@ -472,7 +477,8 @@ export function RiderRequestFormHome() {
                 className="cursor-pointer px-3 py-2 hover:bg-gray-50"
                 onClick={() => handleSelectDropoff(s)}
               >
-                {s.label}
+                {s.venue && <strong className="block">{s.venue}</strong>}
+                {s.detail || s.label}{s.preview && <span className="text-xs text-amber-800"> · Preview only</span>}
               </li>
             ))}
           </ul>
