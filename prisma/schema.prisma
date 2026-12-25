@@ -914,6 +914,30 @@ enum LocationSource {
   VEHICLE
 }
 
+model LiveUsageFeeVersion {
+  id           String   @id @default(cuid())
+  previousKey  String   @unique
+  effectiveAt  DateTime
+  createdAt    DateTime @default(now())
+  createdBy    String
+  bands        Json
+  overrideNote String?
+  removal      LiveUsageFeeRemoval? @relation("LiveRemovedVersion")
+  replaces     LiveUsageFeeRemoval[] @relation("LiveReplacementVersion")
+
+  @@index([effectiveAt])
+}
+
+model LiveUsageFeeRemoval {
+  versionId     String @id
+  removedBy     String
+  removedAt     DateTime @default(now())
+  reason        String
+  replacementId String?
+  version       LiveUsageFeeVersion @relation("LiveRemovedVersion", fields: [versionId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  replacement   LiveUsageFeeVersion? @relation("LiveReplacementVersion", fields: [replacementId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+}
+
 model UsageFeeVersion {
   id           String   @id @default(cuid())
   previousKey  String   @unique

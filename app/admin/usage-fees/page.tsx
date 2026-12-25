@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { parseBands, proposedBands, warnings, type Band } from "@/lib/payments/usageBands";
 
 type Version = { removal: { reason: string; removedAt: string; removedBy: string } | null; id: string; effectiveAt: string; bands: Band[]; createdBy: string; overrideNote: string | null };
-type State = { revision: string; blockers?: string[]; enabled: boolean; now: string; versions: Version[] };
+type State = { live: boolean; readable: boolean; revision: string; blockers?: string[]; enabled: boolean; now: string; versions: Version[] };
 const url = "/api/admin/usage-fees";
 const usd = (n: number) => "$" + (n / 100).toFixed(2);
 function cents(value: string) {
@@ -97,13 +97,17 @@ export default function UsageFees() {
   async function publish(remove?: Version) {
     if (!data?.enabled || busy || (!remove && (error || dateError || unchanged))) return;
     const action = remove ? "REMOVE" : !later ? "APPLY" : editing ? "EDIT" : "SCHEDULE";
+    if (data.live) {
+      const when = remove ? new Date(remove.effectiveAt).toLocaleString() : later ? new Date(date).toLocaleString() : "immediately";
+      if (!window.confirm("LIVE pricing · " + action + " · " + when + "\n" + describe(remove?.bands ?? bands))) return;
+    }
     setConfirmId(null);
     setBusy(true);
     setMessage("Saving…");
     try {
       const res = await fetch(url, {
         method: "POST", signal: AbortSignal.timeout(20000), headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action, target: remove?.id ?? editing?.id, revision: data.revision,
+        body: JSON.stringify({ live: data.live, action, target: remove?.id ?? editing?.id, revision: data.revision,
           bands, effectiveAt: !remove && later ? new Date(date).toISOString() : null,
           acknowledged: ack, note }),
       });
@@ -131,16 +135,16 @@ export default function UsageFees() {
       </nav>
       <h1 className="text-3xl font-semibold">Platform usage fees</h1>
       <section className="space-y-2 rounded-xl bg-slate-900 p-5 text-white">
-        <h2 className="font-medium">Current pricing</h2>
-        <p>{!data ? "Loading…" : !data.enabled ? "Sandbox disabled · legacy pricing (10%)" : active ? describe(active.bands) : "10% of fare applies until a flat-fee version takes effect."}</p>
-        {data?.enabled && next && <p className="text-sm text-emerald-200">Next change · {new Date(next.effectiveAt).toLocaleString()} · {next.bands.length} ranges</p>}
+        <h2 className="font-medium">Current pricing{data && (data.live ? " · LIVE" : data.readable ? " · Sandbox" : " · Default")}</h2>
+        <p>{!data ? "Loading…" : !data.readable ? "Default pricing · 10% of fare" : active ? describe(active.bands) : "10% of fare applies until a flat-fee version takes effect."}</p>
+        {data?.readable && next && <p className="text-sm text-emerald-200">Next change · {new Date(next.effectiveAt).toLocaleString()} · {next.bands.length} ranges</p>}
         <p className="text-sm text-slate-300">CARD and CASH use the fare after discounts at meter stop. Tips and cancellations are excluded.</p>
       </section>
       {data && !data.enabled && (
         <div role="status" className="space-y-2 rounded-xl border border-amber-400 bg-amber-50 p-4 text-sm">
           <strong>Admin access confirmed. You can edit a preview, but publishing is disabled.</strong>
           {data.blockers?.map(reason => <p key={reason}>{reason}</p>)}
-          <p>Refresh after restarting the server. Unsaved preview changes will be cleared.</p>
+          <p>Preview changes are unsaved. Reloading clears them.</p>
         </div>
       )}
       {message && <p role="status" className="sticky top-2 z-10 rounded-xl border border-blue-300 bg-blue-50 p-3 text-blue-950">{message}</p>}
@@ -166,7 +170,7 @@ export default function UsageFees() {
         </article>)}
       </section>
       <fieldset id="editor" disabled={!data || busy} className="scroll-mt-24 space-y-4 rounded-xl border bg-white p-5">
-        <h2 className="text-lg font-semibold">{editing ? "Editing " + new Date(editing.effectiveAt).toLocaleString() : "New sandbox version"}</h2>
+        <h2 className="text-lg font-semibold">{editing ? "Editing " + new Date(editing.effectiveAt).toLocaleString() : data?.live ? "New live version" : "New pricing version"}</h2>
         {editing && <button type="button" className="underline" onClick={() => edit(null)}>Cancel editing</button>}
         <p className="text-sm">Enter minimum fares in USD. Each range ends one cent before the next. The last range has no upper limit.</p>
         <div className="grid grid-cols-[1fr_1fr_1fr_auto] items-center gap-2 text-sm">

@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/pages/api/auth/[...nextauth]";
 import { prisma } from "@/lib/prisma";
-import { pricingEnabled, pricingBlockers } from "@/lib/payments/activeUsage";
+import { livePricing, useSandboxPricing, pricingEnabled, pricingBlockers } from "@/lib/payments/activeUsage";
 import { planChange, revision, ScheduleError } from "@/lib/payments/usageSchedule";
 
 export const dynamic = "force-dynamic";
@@ -18,34 +18,43 @@ function fail(error: string, status = 400) {
 }
 export async function GET() {
   if (!(await admin())) return fail("Admin access required.", 403);
-  const versions = await prisma.usageFeeVersion.findMany({ include: { removal: true }, orderBy: { effectiveAt: "desc" } });
-  return NextResponse.json({ versions, revision: revision(versions), enabled: pricingEnabled(), blockers: pricingBlockers(), now: new Date() },
+  const now = new Date();
+  const live = livePricing();
+  const readable = live || useSandboxPricing(now);
+  const query = { include: { removal: true }, orderBy: { effectiveAt: "desc" } } as const;
+  const versions = live ? await prisma.liveUsageFeeVersion.findMany(query)
+    : readable ? await prisma.usageFeeVersion.findMany(query) : [];
+  const blockers = pricingBlockers(now);
+  return NextResponse.json({ versions, revision: revision(versions), enabled: !blockers.length, blockers, now, live, readable },
     { headers: { "Cache-Control": "no-store" } });
 }
 export async function POST(req: NextRequest) {
   const createdBy = await admin();
   if (!createdBy) return fail("Admin session expired. Sign in again.", 403);
   if (req.headers.get("origin") !== req.nextUrl.origin)
-    return fail("Site address mismatch. Open the exact Local URL printed by npm run dev.", 403);
+    return fail("Site address mismatch. Reload on the original site.", 403);
   if (!req.headers.get("content-type")?.startsWith("application/json")) return fail("Expected JSON.", 415);
-  if (!pricingEnabled()) return fail("Publishing is disabled outside local sandbox testing.", 403);
+  if (!pricingEnabled()) return fail("Publishing is disabled for this deployment.", 403);
   const body = await req.json().catch(() => null);
   if (!body || typeof body !== "object") return fail("Invalid request.");
+  const live = livePricing();
+  if (body.live !== live) return fail("Pricing environment changed. Reload before publishing.", 409);
   try {
     const result = await prisma.$transaction(async tx => {
       // Serialize schedule changes across admin sessions. Reads remain available.
-      await tx.$executeRaw`LOCK TABLE "UsageFeeVersion" IN SHARE ROW EXCLUSIVE MODE`;
-      const versions = await tx.usageFeeVersion.findMany({ include: { removal: true } });
+      if (live) await tx.$executeRaw`LOCK TABLE "LiveUsageFeeVersion" IN SHARE ROW EXCLUSIVE MODE`;
+      else await tx.$executeRaw`LOCK TABLE "UsageFeeVersion" IN SHARE ROW EXCLUSIVE MODE`;
+      const versions = live ? await tx.liveUsageFeeVersion.findMany({ include: { removal: true } }) : await tx.usageFeeVersion.findMany({ include: { removal: true } });
       const plan = planChange(versions, body, new Date());
-      const saved = plan.create ? await tx.usageFeeVersion.create({
-        data: { ...plan.create, createdBy },
-      }) : null;
+      const data = plan.create && { ...plan.create, createdBy };
+      const saved = !data ? null : live ? await tx.liveUsageFeeVersion.create({ data })
+        : await tx.usageFeeVersion.create({ data });
       if (plan.remove.length) {
-        await tx.usageFeeRemoval.createMany({
-          data: plan.remove.map(versionId => ({
-            versionId, removedBy: createdBy, reason: plan.reason, replacementId: saved?.id ?? null,
-          })),
-        });
+        const removals = plan.remove.map(versionId => ({
+          versionId, removedBy: createdBy, reason: plan.reason, replacementId: saved?.id ?? null,
+        }));
+        if (live) await tx.liveUsageFeeRemoval.createMany({ data: removals });
+        else await tx.usageFeeRemoval.createMany({ data: removals });
       }
       return { ok: true, saved, removed: plan.remove.length };
     });
