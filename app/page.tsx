@@ -32,18 +32,14 @@ function DriverExample() {
   const fare = 10500;
   const discount = Math.round(fare * 0.10);
   const cash = fare - discount;
-  const cardTip = Math.round(fare * 0.20);
-  const cashTip = Math.round(cash * 0.20);
-  const processing = Math.round((fare + cardTip) * 0.029) + 30;
+  const processing = Math.round(fare * 29 / 1000) + 30;
   const cardFee = 500;
   const cashFee = 400;
   const usd = (n: number) => (n < 0 ? "−" : "") + "$" + (Math.abs(n) / 100).toFixed(2);
   const rows: [string, number, number][] = [
     ["Metered fare", fare, fare],
     ["Cash discount (10%)", 0, -discount],
-    ["Fare before tip", fare, cash],
-    ["Example tip (20%)", cardTip, cashTip],
-    ["Rider pays", fare + cardTip, cash + cashTip],
+    ["Rider pays", fare, cash],
     ["HDRIVEN usage fee", -cardFee, -cashFee],
     ["Est. Stripe fee", -processing, 0],
   ];
@@ -66,13 +62,13 @@ function DriverExample() {
         <tfoot className="border-t border-slate-600 font-bold text-emerald-300">
           <tr>
             <th scope="row" className="pt-3 text-left">Driver earns</th>
-            <td className="pt-3 text-sm sm:text-xl">{usd(fare + cardTip - cardFee - processing)}</td>
-            <td className="pt-3 text-sm sm:text-xl">{usd(cash + cashTip - cashFee)}</td>
+            <td className="pt-3 text-sm sm:text-xl">{usd(fare - cardFee - processing)}</td>
+            <td className="pt-3 text-sm sm:text-xl">{usd(cash - cashFee)}</td>
           </tr>
         </tfoot>
       </table>
       <p className="mt-3 text-xs leading-5 text-slate-300">
-        Riders save {usd(discount)} on the fare with eligible cash payments. Both examples assume a 20% tip on the fare paid, with cash tips given in person.
+        Riders save {usd(discount)} on the fare with eligible cash payments.
       </p>
     </>
   );
@@ -140,7 +136,7 @@ function TripExample({ driver, guest }: { driver: boolean; guest: boolean }) {
         )}
       </div>
       <p className={`text-xs leading-5 ${driver ? "text-slate-300" : "text-slate-600"}`}>
-        {driver ? "Tips and fees vary. Earnings exclude membership, vehicle costs and taxes." : "The meter adds elapsed time and GPS distance to the base fare. Traffic can change the total."}
+        {driver ? "Fees may vary. Earnings exclude membership, vehicle costs and taxes." : "The meter adds elapsed time and GPS distance to the base fare. Traffic can change the total."}
       </p>
       {guest && <p className="mt-4 text-sm">After 30 days <strong className="ml-1 text-lg">{driver ? "$9.99" : "$2.99"}/month</strong></p>}
     </article>
