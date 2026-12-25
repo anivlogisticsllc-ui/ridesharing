@@ -1,5 +1,6 @@
 // pages/auth/login.tsx
 import { useMemo, useState } from "react";
+import Head from "next/head";
 import Link from "next/link";
 import { useRouter } from "next/router";
 import { signIn } from "next-auth/react";
@@ -34,9 +35,9 @@ function PublicHeader() {
         <div className="flex items-center gap-4">
           <Link href="/" className="flex items-center gap-2">
             <div className="flex h-8 w-8 items-center justify-center rounded-full bg-indigo-600 text-xs font-semibold text-white">
-              R
+              H
             </div>
-            <span className="text-sm font-semibold text-slate-900">RideShare</span>
+            <span className="text-sm font-semibold text-slate-900">HDRIVEN</span>
           </Link>
 
           <nav className="ml-4 hidden gap-4 text-xs font-medium text-slate-600 md:flex">
@@ -148,6 +149,7 @@ export default function LoginPage() {
 
   return (
     <>
+      <Head><title>Sign in | HDRIVEN</title></Head>
       <PublicHeader />
 
       <main className="min-h-[calc(100vh-4rem)] bg-slate-50">

@@ -37,7 +37,7 @@ function getTransport(): Transporter | null {
 }
 
 function fromLine() {
-  return `"RideShare" <${user || "no-reply@rideshare.local"}>`;
+  return `"HDRIVEN" <${user || "no-reply@rideshare.local"}>`;
 }
 
 /* -------------------- Helpers -------------------- */

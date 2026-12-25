@@ -373,9 +373,9 @@ export function Header() {
             onClick={closeMenu}
           >
             <div className="flex h-8 w-8 items-center justify-center rounded-full bg-indigo-600 text-xs font-semibold text-white">
-              R
+              H
             </div>
-            <span className="text-sm font-semibold text-slate-900">RideShare</span>
+            <span className="text-sm font-semibold text-slate-900">HDRIVEN</span>
           </Link>
 
           <nav className="ml-4 hidden gap-4 md:flex">

@@ -1,4 +1,5 @@
 // app/page.tsx
+import Link from "next/link";
 import DriverRideAutoRefresh from "@/components/driver/DriverRideAutoRefresh";
 import { prisma } from "@/lib/prisma";
 import { getServerSession } from "next-auth";
@@ -26,9 +27,176 @@ function computeDisplayedTotalCents(args: {
   return rideTotal;
 }
 
+function DriverExample() {
+  // Illustrative amounts in cents, including the usage tier after the discount.
+  const fare = 10500;
+  const discount = Math.round(fare * 0.10);
+  const cash = fare - discount;
+  const cardTip = Math.round(fare * 0.20);
+  const cashTip = Math.round(cash * 0.20);
+  const processing = Math.round((fare + cardTip) * 0.029) + 30;
+  const cardFee = 500;
+  const cashFee = 400;
+  const usd = (n: number) => (n < 0 ? "−" : "") + "$" + (Math.abs(n) / 100).toFixed(2);
+  const rows: [string, number, number][] = [
+    ["Metered fare", fare, fare],
+    ["Cash discount (10%)", 0, -discount],
+    ["Fare before tip", fare, cash],
+    ["Example tip (20%)", cardTip, cashTip],
+    ["Rider pays", fare + cardTip, cash + cashTip],
+    ["HDRIVEN usage fee", -cardFee, -cashFee],
+    ["Est. Stripe fee", -processing, 0],
+  ];
+  return (
+    <>
+      <table className="mt-4 w-full text-right text-xs tabular-nums sm:text-sm">
+        <caption className="sr-only">Example driver earnings by payment method</caption>
+        <thead className="text-slate-300">
+          <tr><th scope="col" className="text-left">Trip breakdown</th><th scope="col">Card</th><th scope="col">Cash</th></tr>
+        </thead>
+        <tbody>
+          {rows.map(([label, card, inCash]) => (
+            <tr key={label} className={label === "Rider pays" ? "border-t border-slate-700 font-bold" : ""}>
+              <th scope="row" className="py-1 pr-1 text-left font-medium">{label}</th>
+              <td>{usd(card)}</td>
+              <td className={inCash === -discount ? "text-emerald-300" : ""}>{usd(inCash)}</td>
+            </tr>
+          ))}
+        </tbody>
+        <tfoot className="border-t border-slate-600 font-bold text-emerald-300">
+          <tr>
+            <th scope="row" className="pt-3 text-left">Driver earns</th>
+            <td className="pt-3 text-sm sm:text-xl">{usd(fare + cardTip - cardFee - processing)}</td>
+            <td className="pt-3 text-sm sm:text-xl">{usd(cash + cashTip - cashFee)}</td>
+          </tr>
+        </tfoot>
+      </table>
+      <p className="mt-3 text-xs leading-5 text-slate-300">
+        Riders save {usd(discount)} on the fare with eligible cash payments. Both examples assume a 20% tip on the fare paid, with cash tips given in person.
+      </p>
+    </>
+  );
+}
+
+function AdminHome() {
+  return (
+    <main className="mx-auto max-w-6xl px-4 py-10">
+      <section className="rounded-3xl bg-slate-950 p-6 text-white sm:p-9">
+        <p className="text-xs font-bold uppercase tracking-widest text-emerald-300">HDRIVEN</p>
+        <h1 className="mt-2 text-3xl font-bold">Admin home</h1>
+        <p className="mt-2 text-slate-300">Open the dashboard for today’s activity or choose a shortcut below.</p>
+        <Link className="mt-5 inline-flex rounded-full bg-indigo-600 px-5 py-3 text-sm font-semibold hover:bg-indigo-700" href="/admin">Open Admin dashboard →</Link>
+      </section>
+      <nav aria-label="Admin shortcuts" className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        {[
+          ["/admin/rides", "Rides", "Find a trip and review its payment history."],
+          ["/admin/users", "Users", "Review accounts and membership status."],
+          ["/admin/fare-recovery", "Ride fare recovery", "Check flagged payments and recovered fares."],
+          ["/admin/cancellation-fees", "Cancellation fees", "Review charges and recovery attempts."],
+          ["/admin/payouts", "Driver payouts", "Check weekly eligibility and payout records."],
+          ["/admin/disputes", "Disputes", "Review claims and decisions."],
+        ].map(([href, title, description]) => (
+          <Link key={href} href={href} className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm hover:border-indigo-400">
+            <span className="font-semibold text-indigo-700">{title} →</span>
+            <p className="mt-2 text-sm text-slate-600">{description}</p>
+          </Link>
+        ))}
+      </nav>
+    </main>
+  );
+}
+
+function TripExample({ driver, guest }: { driver: boolean; guest: boolean }) {
+  const rows = [["Estimated fare", "$12.50"], ["Eligible cash discount (10%)", "−$1.25"]];
+  return (
+    <article className={`flex min-w-0 flex-col rounded-3xl border p-5 shadow-sm sm:p-7 ${driver ? "border-slate-900 bg-slate-950 text-white" : "border-indigo-100 bg-white text-slate-900"}`}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className={`text-xs font-bold uppercase tracking-widest ${driver ? "text-emerald-300" : "text-indigo-700"}`}>
+          {driver ? "For drivers" : "For riders"}
+        </span>
+        {guest && <span className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-semibold text-emerald-900">First month free</span>}
+      </div>
+      <h2 className="mt-4 text-2xl font-bold tracking-tight">
+        {driver ? "Drive on your terms. Keep more." : "Predictable rates. No surge pricing."}
+      </h2>
+      <p className={`mt-2 text-sm leading-6 ${driver ? "text-slate-300" : "text-slate-600"}`}>
+        {driver ? "Choose your rides and review every fee on your weekly payout statement." : "Track your vehicle, follow the live meter and pay by cash or card."}
+      </p>
+      <div className={`my-5 flex flex-1 flex-col rounded-2xl p-4 sm:p-5 ${driver ? "bg-slate-900" : "bg-indigo-50"}`}>
+        <p className="text-xs font-semibold uppercase tracking-wider">{driver ? "Example trip · Card and cash" : "Example cash trip · San Francisco"}</p>
+        <p className="mt-2 text-sm font-semibold">{driver ? "San Francisco → San Jose" : "Union Square → Fisherman’s Wharf"}</p>
+        {driver ? <DriverExample /> : (
+          <>
+            <dl className="my-4 space-y-2 text-sm tabular-nums">
+              {rows.map(([label, value]) => (
+                <div key={label} className="flex justify-between gap-2"><dt>{label}</dt><dd>{value}</dd></div>
+              ))}
+            </dl>
+            <div className="mt-auto border-t border-indigo-200 pt-4">
+              <p className="text-4xl font-bold tracking-tight text-indigo-700">$11.25</p>
+              <p className="mt-1 text-sm font-semibold">Estimated cash fare</p>
+            </div>
+          </>
+        )}
+      </div>
+      <p className={`text-xs leading-5 ${driver ? "text-slate-300" : "text-slate-600"}`}>
+        {driver ? "Tips and fees vary. Earnings exclude membership, vehicle costs and taxes." : "The meter adds elapsed time and GPS distance to the base fare. Traffic can change the total."}
+      </p>
+      {guest && <p className="mt-4 text-sm">After 30 days <strong className="ml-1 text-lg">{driver ? "$9.99" : "$2.99"}/month</strong></p>}
+    </article>
+  );
+}
+
+function HomeIntro({ guest, driver }: { guest: boolean; driver: boolean }) {
+  // Enable only after verifying cancellation and renewal behavior.
+  const cancellationVerified = false;
+  if (!guest) {
+    return (
+      <section className="grid items-center gap-6 md:grid-cols-2">
+        <div>
+          <p className="text-xs font-bold tracking-widest text-indigo-700">HDRIVEN</p>
+          <h1 className="mt-3 text-3xl font-bold tracking-tight text-slate-950 sm:text-4xl">
+            {driver ? "Your schedule. Your earnings." : "Where are you headed?"}
+          </h1>
+          <p className="mt-3 max-w-md leading-7 text-slate-600">
+            {driver ? "Accept a request, find the pickup on the map and start the meter when the rider is ready." : "Enter your pickup and destination to see an estimate. Chat with your driver before pickup."}
+          </p>
+          <a href="#ride-actions" className="mt-5 inline-flex rounded-full bg-indigo-600 px-5 py-3 text-sm font-semibold text-white hover:bg-indigo-700">
+            {driver ? "See available rides" : "Request a ride"} ↓
+          </a>
+        </div>
+        <TripExample driver={driver} guest={false} />
+      </section>
+    );
+  }
+  return (
+    <>
+      <section className="text-center">
+        <h1 className="text-4xl font-bold tracking-tight text-slate-950 sm:text-5xl">
+          Your ride. Your earnings. <span className="text-indigo-600">Your choice.</span>
+        </h1>
+        <p className="mt-4 text-lg text-slate-600">Predictable rates for riders. Transparent earnings for drivers.</p>
+        <a href="#plans" className="mt-5 inline-flex rounded-full bg-indigo-600 px-6 py-3 text-sm font-semibold text-white hover:bg-indigo-700">
+          Try HDRIVEN free for 30 days
+        </a>
+      </section>
+      <section aria-label="Compare memberships" className="grid gap-5 md:grid-cols-2">
+        <TripExample driver={false} guest />
+        <TripExample driver guest />
+      </section>
+      <section id="plans" className="scroll-mt-20 rounded-3xl border border-slate-200 bg-white p-5 sm:p-7">
+        {cancellationVerified && <p className="mb-4 text-center font-semibold text-indigo-700">Don’t love it? Cancel anytime. No questions asked.</p>}
+        <MembershipSelector />
+      </section>
+    </>
+  );
+}
+
 export default async function Home() {
   const session = await getServerSession(authOptions);
-  const role = (session?.user as any)?.role as "RIDER" | "DRIVER" | undefined;
+  const role = (session?.user as any)?.role as "RIDER" | "DRIVER" | "ADMIN" | undefined;
+
+  if (role === "ADMIN") return <AdminHome />;
 
   const rides = await prisma.ride.findMany({
     where: {
@@ -65,116 +233,19 @@ export default async function Home() {
     <main className="min-h-[calc(100vh-4rem)] bg-slate-50">
       <DriverRideAutoRefresh enabled={role === "DRIVER"} intervalMs={5000} />
       <div className="mx-auto max-w-6xl space-y-10 px-4 py-10">
-        <section className="grid items-center gap-8 md:grid-cols-2">
-          <div>
-            <p className="text-xs font-semibold uppercase tracking-wide text-indigo-600">
-              Community Ride Sharing
-            </p>
+        {(!session || role === "DRIVER" || role === "RIDER") && (
+          <HomeIntro guest={!session} driver={role === "DRIVER"} />
+        )}
 
-            <h1 className="mt-2 text-3xl font-semibold text-slate-900 md:text-4xl">
-              Share rides, save money,
-              <br />
-              travel together.
-            </h1>
-
-            <p className="mt-4 text-sm text-slate-600 md:text-base">
-              Riders pay a simple, transparent price. Drivers earn extra cash on
-              trips they&apos;re already taking. Membership keeps the platform
-              safe and sustainable for everyone.
-            </p>
-
-            <div className="mt-4 rounded-2xl border border-emerald-100 bg-emerald-50/70 p-4">
-              <p className="text-xs font-semibold uppercase tracking-wide text-emerald-700">
-                Membership – first month free
-              </p>
-
-              <p className="mt-2 text-sm text-slate-800">
-                Both <span className="font-semibold">driver</span> and{" "}
-                <span className="font-semibold">rider</span> plans start with a{" "}
-                <span className="font-semibold text-emerald-700">
-                  30-day free membership
-                </span>
-                . No payment is required during setup.
-              </p>
-
-              <ul className="mt-2 list-inside list-disc space-y-1 text-xs text-slate-700">
-                <li>Drivers can post routes and receive booking requests.</li>
-                <li>Riders can browse routes and request seats.</li>
-                <li>Decide after the trial whether to continue on a paid plan.</li>
-              </ul>
-            </div>
-
-            {!session && <MembershipSelector />}
-
-            <div className="mt-6 rounded-2xl border border-slate-100 bg-white/90 p-4 shadow-sm">
-              <h2 className="mb-1 text-sm font-semibold text-slate-800">
-                Pricing model
-              </h2>
-
-              <p className="text-sm text-slate-600">
-                Riders pay a{" "}
-                <span className="font-semibold text-slate-900">$3.00 booking fee</span>{" "}
-                plus{" "}
-                <span className="font-semibold text-slate-900">$2.00 per mile</span>{" "}
-                for each trip.
-              </p>
-
-              <p className="mt-2 text-xs text-slate-500">
-                Example: a 10 mile trip costs $3.00 + (10 × $2.00) = $23.00 total for the ride.
-              </p>
-            </div>
-          </div>
-
-          <div className="md:justify-self-end">
-            <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-indigo-600 via-sky-500 to-emerald-400 p-[1px] shadow-lg">
-              <div className="h-full rounded-[22px] bg-slate-950/95 p-5">
-                <p className="mb-3 text-xs font-medium text-slate-300">Live example</p>
-
-                <div className="space-y-3 text-xs text-slate-200">
-                  <div className="flex items-center justify-between">
-                    <span>San Francisco → San Jose</span>
-                    <span className="font-semibold text-emerald-300">$105.00</span>
-                  </div>
-
-                  <p className="text-slate-400">
-                    51 miles · Total ride price: $3.00 booking + $102.00 distance = $105.00.
-                  </p>
-
-                  <div className="mt-3 grid grid-cols-3 gap-2 text-[11px]">
-                    <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-2">
-                      <p className="text-slate-400">Booking</p>
-                      <p className="font-semibold text-slate-50">$3.00</p>
-                    </div>
-
-                    <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-2">
-                      <p className="text-slate-400">Distance</p>
-                      <p className="font-semibold text-slate-50">$102.00</p>
-                    </div>
-
-                    <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-2">
-                      <p className="text-slate-400">Total</p>
-                      <p className="font-semibold text-emerald-300">$105.00</p>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="mt-4 text-[11px] text-slate-500">
-                  Drivers see their earnings after platform fees in their dashboard.
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {session && role === "RIDER" && <RiderRequestFormHome />}
+        {session && role === "RIDER" && <div id="ride-actions" className="scroll-mt-20"><RiderRequestFormHome /></div>}
 
         {showAvailableRidesSection && (
-          <section className="space-y-3">
+          <section id="ride-actions" className="scroll-mt-20 space-y-3">
             <h2 className="text-xl font-semibold text-slate-900">Available rides</h2>
 
             {rides.length === 0 ? (
               <p className="text-sm text-slate-600">
-                No rides are available yet. Drivers will see their upcoming trips here once they start posting rides.
+                No open ride requests right now.
               </p>
             ) : (
               <ul className="space-y-3">
@@ -205,7 +276,7 @@ export default async function Home() {
                         </p>
 
                         <p className="text-xs text-slate-500">
-                          {departure.toLocaleString()} • {ride.distanceMiles != null ? ride.distanceMiles.toFixed(2) : "Unknown"} miles
+                          {departure.toLocaleString("en-US", { timeZone: "America/Los_Angeles", timeZoneName: "short" })} • {ride.distanceMiles != null ? ride.distanceMiles.toFixed(2) : "Unknown"} miles
                         </p>
 
                         <p className="mt-1 text-xs text-slate-500">
@@ -236,7 +307,7 @@ export default async function Home() {
                       <div className="mt-2 flex items-center gap-3 md:mt-0">
                         <div className="text-right">
                           <p className="text-sm font-semibold text-slate-900">
-                            ${price.toFixed(2)} total
+                            ${price.toFixed(2)} estimate
                           </p>
                         </div>
 

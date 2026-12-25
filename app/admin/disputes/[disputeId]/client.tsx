@@ -168,7 +168,7 @@ function auditActionLabel(v: string | null | undefined) {
 }
 
 function buildDefaultSubject(routeLabel: string) {
-  return `RideShare dispute update: ${routeLabel}`;
+  return `HDRIVEN dispute update: ${routeLabel}`;
 }
 
 function buildDefaultMessage(args: {
@@ -183,7 +183,7 @@ function buildDefaultMessage(args: {
   return [
     `Hello ${name},`,
     "",
-    "This is an update regarding the RideShare fallback charge dispute.",
+    "This is an update regarding the HDRIVEN fallback charge dispute.",
     "",
     `Route: ${args.routeLabel}`,
     `Current status: ${statusLabel(args.status)}`,
@@ -191,7 +191,7 @@ function buildDefaultMessage(args: {
     "",
     "If you have any supporting details, you may reply to this message.",
     "",
-    "RideShare Admin",
+    "HDRIVEN Admin",
   ].join("\n");
 }
 

@@ -10,8 +10,8 @@ import { HideIfEmbedded } from "@/components/HideIfEmbedded";
 const inter = Inter({ subsets: ["latin"] });
 
 export const metadata: Metadata = {
-  title: "RideShare",
-  description: "Membership-based community ridesharing platform",
+  title: "HDRIVEN",
+  description: "Request a ride, follow the live fare, or track driver earnings with HDRIVEN.",
 };
 
 export default function RootLayout({
