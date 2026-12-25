@@ -125,7 +125,10 @@ export default function UsageFees() {
   }
   return (
     <main className="mx-auto max-w-4xl space-y-5 px-4 py-10 text-slate-900">
-      <Link className="text-sm underline" href="/admin/payouts">Back to payouts</Link>
+      <nav className="flex flex-wrap gap-4 text-sm underline">
+        <Link href="/admin#fees">Admin fees &amp; payments</Link>
+        <Link href="/admin/payouts">Back to payouts</Link>
+      </nav>
       <h1 className="text-3xl font-semibold">Platform usage fees</h1>
       <section className="space-y-2 rounded-xl bg-slate-900 p-5 text-white">
         <h2 className="font-medium">Current pricing</h2>

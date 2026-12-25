@@ -7,7 +7,9 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "postinstall": "prisma generate"
+    "postinstall": "prisma generate",
+    "dev:timeouts": "tsx scripts/ride-timeouts.ts --watch",
+    "dev:full": "concurrently --kill-others --names WEB,TIMEOUTS npm:dev npm:dev:timeouts"
   },
   "dependencies": {
     "@prisma/client": "^6.19.0",
@@ -33,6 +35,7 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "baseline-browser-mapping": "^2.9.6",
+    "concurrently": "^10.1.0",
     "eslint": "^9",
     "eslint-config-next": "16.0.7",
     "prisma": "^6.19.0",

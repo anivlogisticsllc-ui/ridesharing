@@ -64,7 +64,7 @@ export default function AdminCancellationFeePanel({ rideId, fee, onRefresh }: { 
     {!fee.recoveryAttempts.length && <p className="text-slate-600">No recovery attempts recorded.</p>}
     {fee.recoveryAttempts.map(a => <div key={a.id} className="rounded-lg border bg-white p-2 break-all"><b>{a.status}</b> | {money(a.amountCents)} | {date(a.createdAt)}<div className="text-xs">Attempt: {a.id} | PI: {a.stripePaymentIntentId ?? "Unlinked"} | Charge: {a.stripeChargeId ?? "-"}</div></div>)}
     {error && <p role="alert" className="text-rose-700">{error}</p>}
-    <button type="button" className={btn} disabled={busy} onClick={() => void run("VERIFY")}>{busy ? "Working..." : "Verify live Stripe status"}</button>
+    <button data-hdriven-verify="cancellation" title="Check current Stripe information for this cancellation fee" style={{backgroundColor:"#4338ca",color:"white",border:"1px solid #3730a3",borderRadius:999,padding:"10px 18px",fontWeight:600,cursor:"pointer",boxShadow:"0 2px 4px #0002"}} type="button" className={btn} disabled={busy} onClick={() => void run("VERIFY")}>{busy ? "Working..." : "Check cancellation fee with Stripe"}</button>
     {verification && <div className="space-y-2 rounded-lg border bg-white p-3">
       <h3 className="font-semibold">Live verification (snapshot)</h3>
       {verification.payments.length === 0 && <p>No linked Stripe intents to retrieve. See eligibility and any blockers below.</p>}

@@ -576,7 +576,7 @@ export default function AdminPayoutsPage() {
       <div className="mx-auto max-w-6xl space-y-6 px-4 py-10">
         <header className="flex items-start justify-between gap-4">
           <div>
-            <h1 className="text-3xl font-semibold text-slate-900">Admin payouts</h1>
+            <h1 className="text-3xl font-semibold text-slate-900">Driver payouts</h1>
             <p className="mt-1 text-sm text-slate-600">
               Select a driver, review payout week totals, create the payout record, then send the payout.
             </p>

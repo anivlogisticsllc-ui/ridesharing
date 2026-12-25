@@ -1,3 +1,4 @@
+import { adminFareReview } from "@/lib/payments/adminFareReview";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/pages/api/auth/[...nextauth]";
 import { prisma } from "@/lib/prisma";
@@ -45,11 +46,13 @@ export async function GET(req:Request) {
       where:{id:{in:list.flatMap(r=>r.paymentId?[r.paymentId]:[])}},
       select:{id:true,stripePaymentIntentId:true,status:true}
     });
-    return Response.json({rows:list.map(r=>({...r,
+    const existing = new Set(list.map(r=>r.rideId));
+    const review = (await adminFareReview()).filter(r=>!existing.has(r.rideId));
+    return Response.json({rows:[...review,...list.map(r=>({...r,
       rider:people.find(u=>u.id===r.riderId),
       actor:people.find(u=>u.id===r.waivedBy)?.name,
       recovery:payments.find(p=>p.id===r.paymentId)
-    }))},{headers});
+    }))]},{headers});
   }
   const rows = await prisma.fareRecovery.findMany({
     where:{state:active,riderId:user.id},select,orderBy:{createdAt:"asc"}

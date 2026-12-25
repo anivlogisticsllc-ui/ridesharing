@@ -151,10 +151,8 @@ export default function AdminDashboardPage() {
             <TabLink href="/admin/users">Users</TabLink>
             <TabLink href="/admin/drivers">Drivers</TabLink>
             <TabLink href="/admin/riders">Riders</TabLink>
-            <TabLink href="/admin/disputes">Disputes</TabLink>
-            <TabLink href="/admin/payouts">Payouts</TabLink>
+            <TabLink href="#fees">Fees &amp; payments</TabLink>
             <TabLink href="/admin/metrics">Metrics</TabLink>
-            <TabLink href="/admin/fare-recovery">Fare recovery</TabLink>
             <TabLink href="/admin/rides">Rides</TabLink>
 
             <button
@@ -166,6 +164,24 @@ export default function AdminDashboardPage() {
             </button>
           </div>
         </header>
+
+        <section id="fees" aria-labelledby="fees-heading" className="scroll-mt-24 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <h2 id="fees-heading" className="text-lg font-semibold text-slate-900">Fees &amp; payments</h2>
+          <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {[
+              ["/admin/fare-recovery","Ride fare recovery","Review payment issues, outstanding fares and recovered charges."],
+              ["/admin/usage-fees","Platform usage fees","Review current rates and manage scheduled pricing changes."],
+              ["/admin/cancellation-fees","Cancellation fees","Browse cancellation fees and open the related ride for review."],
+              ["/admin/payouts","Driver payouts","Review weekly eligibility and payout records."],
+              ["/admin/disputes","Disputes","Review claims, reports and decisions."]
+            ].map(([href,title,detail])=>(
+              <Link key={href} href={href} className="rounded-xl border border-slate-200 p-4 hover:border-indigo-400 hover:bg-indigo-50 focus-visible:outline-indigo-600">
+                <span className="flex justify-between gap-2 font-semibold text-indigo-800">{title}<span aria-hidden="true">→</span></span>
+                <span className="mt-1 block text-sm text-slate-600">{detail}</span>
+              </Link>
+            ))}
+          </div>
+        </section>
 
         {loading ? (
           <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
@@ -222,20 +238,6 @@ export default function AdminDashboardPage() {
                     Riders
                   </Link>{" "}
                   for role-specific lists.
-                </li>
-                <li>
-                  Go to{" "}
-                  <Link className="underline" href="/admin/disputes">
-                    Disputes
-                  </Link>{" "}
-                  to review rider claims, driver reports, and admin decisions.
-                </li>
-                <li>
-                  Go to{" "}
-                  <Link className="underline" href="/admin/payouts">
-                    Payouts
-                  </Link>{" "}
-                  to review weekly payout candidates and create manual payout records.
                 </li>
                 <li>
                   Go to{" "}

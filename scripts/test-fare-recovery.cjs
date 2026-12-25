@@ -31,7 +31,9 @@ const stripe={paymentMethods:{retrieve:()=>({customer:"cus",type:"card",card:{la
     retrieve:id=>id==="old"?old:intent,
     confirm:()=>({...intent,status:"requires_capture",amount_capturable:420})
   }};
+let reviews=0;
 const {GET,POST}=load("app/api/fare-recovery/route.ts",{
+  "@/lib/payments/adminFareReview":{adminFareReview:()=>{reviews++;return []}},
   "next-auth":{getServerSession:()=>({user:{id:"rider"}})},
   "@/lib/prisma":{prisma},"@/lib/stripe":{stripe},
   "@/lib/payments/rideTimeout":{timeoutCutoff:()=>new Date(0)},
@@ -60,7 +62,9 @@ function post(action,extra={}) {
   role="ADMIN";
   prisma.user.findMany=()=>[{id:"rider",name:"Test Rider"}];
   prisma.ridePayment.findMany=()=>[{id:"replacement",stripePaymentIntentId:"pi_test"}];
+  assert.equal(reviews,0);
   const history=await (await GET(adminRequest)).json();
+  assert.equal(reviews,1);
   assert.equal(history.rows[0].rider.name,"Test Rider");
   assert.equal(history.rows[0].recovery.stripePaymentIntentId,"pi_test");
   role="RIDER";
