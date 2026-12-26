@@ -109,6 +109,7 @@ export function RiderRequestFormHome() {
 
   const [passengerCount, setPassengerCount] = useState<number>(1);
 
+  const [focused,setFocused]=useState<"pickup"|"dropoff"|null>(null);
   const [pickupQuery, setPickupQuery] = useState("");
   const [dropoffQuery, setDropoffQuery] = useState("");
 
@@ -431,6 +432,9 @@ export function RiderRequestFormHome() {
         <input
           type="text"
           placeholder="Pickup address, airport or place"
+          onFocus={()=>setFocused("pickup")}
+          onBlur={()=>setFocused(null)}
+          onKeyDown={e=>{if(e.key==="Escape") e.currentTarget.blur();}}
           value={pickupQuery}
           onChange={(e) => { setPickupSuggestions([]); setPickup({streetNumber:"",streetName:"",city:"",state:"",zip:""}); setPickupQuery(e.target.value); }}
           className="w-full rounded border border-gray-300 px-3 py-2 text-sm"
@@ -439,16 +443,23 @@ export function RiderRequestFormHome() {
         {errors.pickup && <p className="mt-1 text-xs text-red-600">{errors.pickup}</p>}
         {errors.zipPickup && <p className="mt-1 text-xs text-red-600">{errors.zipPickup}</p>}
 
-        {pickupSuggestions.length > 0 && (
+        {focused === "pickup" && pickupSuggestions.length > 0 && (
           <ul className="mt-1 max-h-48 overflow-y-auto rounded border border-gray-200 bg-white text-sm shadow">
             {pickupSuggestions.map((s) => (
               <li
                 key={s.id}
-                className="cursor-pointer px-3 py-2 hover:bg-gray-50"
+                aria-disabled={!!s.preview}
+                onMouseDown={e=>e.preventDefault()}
+                className={s.preview ? "cursor-default px-3 py-2":"cursor-pointer px-3 py-2 hover:bg-gray-50"}
                 onClick={() => handleSelectPickup(s)}
               >
-                {s.venue && <strong className="block">{s.venue}</strong>}
-                {s.detail || s.label}{s.preview && <span className="text-xs text-amber-800"> · Preview only</span>}
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 break-words">
+                    {s.venue && <strong className="block text-slate-900">{s.venue}</strong>}
+                    <span className={s.venue ? "text-xs text-slate-600" : "text-sm"}>{s.detail || s.label}</span>
+                  </div>
+                  {s.preview && <span className="shrink-0 rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-900">Preview only</span>}
+                </div>
               </li>
             ))}
           </ul>
@@ -461,6 +472,9 @@ export function RiderRequestFormHome() {
         <input
           type="text"
           placeholder="Start typing your destination"
+          onFocus={()=>setFocused("dropoff")}
+          onBlur={()=>setFocused(null)}
+          onKeyDown={e=>{if(e.key==="Escape") e.currentTarget.blur();}}
           value={dropoffQuery}
           onChange={(e) => { setDropoffSuggestions([]); setDropoff({streetNumber:"",streetName:"",city:"",state:"",zip:""}); setDropoffQuery(e.target.value); }}
           className="w-full rounded border border-gray-300 px-3 py-2 text-sm"
@@ -469,16 +483,23 @@ export function RiderRequestFormHome() {
         {errors.dropoff && <p className="mt-1 text-xs text-red-600">{errors.dropoff}</p>}
         {errors.zipDropoff && <p className="mt-1 text-xs text-red-600">{errors.zipDropoff}</p>}
 
-        {dropoffSuggestions.length > 0 && (
+        {focused === "dropoff" && dropoffSuggestions.length > 0 && (
           <ul className="mt-1 max-h-48 overflow-y-auto rounded border border-gray-200 bg-white text-sm shadow">
             {dropoffSuggestions.map((s) => (
               <li
                 key={s.id}
-                className="cursor-pointer px-3 py-2 hover:bg-gray-50"
+                aria-disabled={!!s.preview}
+                onMouseDown={e=>e.preventDefault()}
+                className={s.preview ? "cursor-default px-3 py-2":"cursor-pointer px-3 py-2 hover:bg-gray-50"}
                 onClick={() => handleSelectDropoff(s)}
               >
-                {s.venue && <strong className="block">{s.venue}</strong>}
-                {s.detail || s.label}{s.preview && <span className="text-xs text-amber-800"> · Preview only</span>}
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 break-words">
+                    {s.venue && <strong className="block text-slate-900">{s.venue}</strong>}
+                    <span className={s.venue ? "text-xs text-slate-600" : "text-sm"}>{s.detail || s.label}</span>
+                  </div>
+                  {s.preview && <span className="shrink-0 rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-900">Preview only</span>}
+                </div>
               </li>
             ))}
           </ul>

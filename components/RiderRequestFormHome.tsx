@@ -832,6 +832,7 @@ function AddressSearchBox(props: {
   const [activeIndex, setActiveIndex] = useState<number>(-1);
 
   const seq=useRef(0);
+  const [focused,setFocused]=useState(false);
   async function fetchSuggestions(nextValue: string) {
     const id=++seq.current;
     setSuggestions([]); setLoading(false);
@@ -892,6 +893,7 @@ function AddressSearchBox(props: {
   }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (!open && e.key === "Enter") return;
     if (!suggestions.length) {
       if (e.key === "ArrowDown" && value.trim().length >= 3) {
         e.preventDefault();
@@ -926,6 +928,8 @@ function AddressSearchBox(props: {
       <input
         type="text"
         value={value}
+        onFocus={()=>{setFocused(true); setOpen(true);}}
+        onBlur={()=>{setFocused(false); setOpen(false); setActiveIndex(-1);}}
         onChange={(e) => {
           const next = e.target.value;
           onChangeValue(next);
@@ -940,22 +944,26 @@ function AddressSearchBox(props: {
       {loading && <div className="mt-1 text-[11px] text-slate-400">Looking up suggestions…</div>}
       {localError && <div className="mt-1 text-[11px] text-rose-500">{localError}</div>}
 
-      {open && suggestions.length > 0 && (
+      {focused && open && suggestions.length > 0 && (
         <ul className="absolute z-20 mt-1 max-h-52 w-full overflow-auto rounded-lg border border-slate-200 bg-white text-sm shadow-lg">
           {suggestions.map((s, index) => (
             <li
               key={s.id}
-              className={`cursor-pointer px-2 py-1.5 ${
+              className={`${s.preview ? "cursor-default":"cursor-pointer"} px-3 py-2 border-b border-slate-100 last:border-0 ${
                 index === activeIndex ? "bg-slate-100 text-slate-900" : "text-slate-700 hover:bg-slate-50"
               }`}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                applySuggestion(index);
-              }}
+              aria-disabled={!!s.preview}
+              onMouseDown={e=>e.preventDefault()}
+              onClick={()=>applySuggestion(index)}
               onMouseEnter={() => setActiveIndex(index)}
             >
-              {s.venue && <strong className="block">{s.venue}</strong>}
-                {s.detail || s.label}{s.preview && <span className="text-xs text-amber-800"> · Preview only</span>}
+              <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 break-words">
+                    {s.venue && <strong className="block text-slate-900">{s.venue}</strong>}
+                    <span className={s.venue ? "text-xs text-slate-600" : "text-sm"}>{s.detail || s.label}</span>
+                  </div>
+                  {s.preview && <span className="shrink-0 rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-900">Preview only</span>}
+                </div>
             </li>
           ))}
         </ul>

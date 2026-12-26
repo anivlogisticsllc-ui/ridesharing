@@ -570,6 +570,7 @@ export default function RiderRequestScreen() {
 
   return (
     <ScrollView
+      keyboardShouldPersistTaps="handled"
       contentContainerStyle={{
         padding: 18,
         paddingBottom: 30,
@@ -1078,9 +1079,12 @@ function AddressSection(props: {
   zip: string;
   setZip: (value: string) => void;
 }) {
+  const [focused,setFocused]=useState(false);
   return (
     <Section title={`${props.title} address`}>
       <TextInput
+        onFocus={()=>setFocused(true)}
+        onBlur={()=>setFocused(false)}
         value={props.query}
         onChangeText={props.setQuery}
         placeholder="Address, airport, business or landmark"
@@ -1088,7 +1092,7 @@ function AddressSection(props: {
         style={inputStyle}
       />
 
-      {props.suggestions.length > 0 ? (
+      {focused && props.suggestions.length > 0 ? (
         <View
           style={{
             borderWidth: 1,
@@ -1102,6 +1106,7 @@ function AddressSection(props: {
           {props.suggestions.map((suggestion) => (
             <Pressable
               key={suggestion.id}
+              disabled={!!suggestion.preview}
               onPress={() => props.applySuggestion(suggestion)}
               style={({ pressed }) => ({
                 paddingVertical: 10,
@@ -1117,8 +1122,9 @@ function AddressSection(props: {
                 }}
               >
                 {suggestion.venue ? <Text style={{fontWeight:"700"}}>{suggestion.venue}{"\n"}</Text>:null}
-                {suggestion.detail || suggestion.label}{suggestion.preview?" · Preview only":""}
+                {suggestion.detail || suggestion.label}
               </Text>
+              {suggestion.preview && <Text style={{alignSelf:"flex-start",fontSize:11,color:"#78350f",backgroundColor:"#fef3c7",borderRadius:10,paddingHorizontal:8,paddingVertical:2,marginTop:4}}>Preview only</Text>}
             </Pressable>
           ))}
         </View>

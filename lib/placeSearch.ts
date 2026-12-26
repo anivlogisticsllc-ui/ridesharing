@@ -50,3 +50,13 @@ export async function places(q:string,token:string,lat:number,lng:number,bbox:st
     }).slice(0,6);
   } catch { return []; } // Address entry remains available during outages.
 }
+
+// Shorten only the display line. Booking labels and routing data stay intact.
+export function displaySuggestion(s: {detail?:string; label:string; state:string}) {
+  let detail = (s.detail || s.label).trim().replace(/,\s*(United States(?: of America)?|USA|US)$/i, "");
+  const state = s.state.toUpperCase();
+  if (/^[A-Z]{2}$/.test(state)) {
+    detail = detail.replace(/,\s*[a-z ]+(?=\s+\d{5}(?:-\d{4})?$)/i, ", " + state);
+  }
+  return {...s, detail: detail.replace(/, California(?= |$)/i, ", CA")};
+}
