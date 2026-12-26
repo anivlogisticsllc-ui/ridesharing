@@ -4,6 +4,7 @@ import { useLocalSearchParams, useRouter } from "expo-router";
 import { useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
+  AppState,
   Pressable,
   ScrollView,
   Text,
@@ -35,12 +36,17 @@ type NotificationRow = {
   unreadCount: number;
 };
 
+type SharedRoute = {
+  points: [number,number][]; distance: number; duration: number;
+  updated: number; revision: string; expires: number;
+};
 type LiveLocationResponse =
   | {
       ok: true;
       rideId: string;
       rideStatus: string;
       trackingActive: boolean;
+      route?: SharedRoute | null;
       locations: Array<{
         source: "RIDER" | "VEHICLE";
         latitude: number;
@@ -164,6 +170,31 @@ export default function RiderTripDetailsScreen() {
   const [booking, setBooking] =
       useState<RiderBooking | null>(null);
 
+
+  // Tie the reminder to the recorded completion, even after reopening the trip.
+  const cashTipStart = booking?.paymentType === "CASH" && booking.rideStatus === "COMPLETED"
+    ? Date.parse(booking.tripCompletedAt ?? "") : NaN;
+  const [visibleCompletion, setVisibleCompletion] = useState<number | null>(null);
+  const cashTipVisible = visibleCompletion === cashTipStart;
+  useEffect(() => {
+    if (!Number.isFinite(cashTipStart)) {
+      setVisibleCompletion(null);
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    function refresh() {
+      clearTimeout(timer);
+      const elapsed = Date.now() - cashTipStart;
+      const remaining = 300_000 - elapsed;
+      const visible = elapsed >= 0 && remaining > 0;
+      setVisibleCompletion(visible ? cashTipStart : null);
+      if (visible) timer = setTimeout(refresh, remaining);
+    }
+    refresh();
+    const subscription = AppState.addEventListener("change", refresh);
+    return () => { clearTimeout(timer); subscription.remove(); };
+  }, [cashTipStart]);
+
     const [serverMeter, setServerMeter] =
       useState<ServerMeter | null>(null);
 
@@ -240,6 +271,14 @@ export default function RiderTripDetailsScreen() {
   const [unreadCount, setUnreadCount] = useState(0);
   const [now, setNow] = useState(() => new Date());
 
+  const [sharedRoute, setSharedRoute] = useState<SharedRoute | null>(null);
+  useEffect(() => {
+    if (!sharedRoute) return;
+    const timer = setTimeout(() => setSharedRoute(null), Math.max(0,sharedRoute.expires-Date.now()));
+    return () => clearTimeout(timer);
+  }, [sharedRoute]);
+  const routeLine = useMemo(() => sharedRoute?.points.map(([longitude,latitude]) =>
+    ({longitude,latitude})), [sharedRoute]);
   const [vehicleLocation, setVehicleLocation] = useState<{
    latitude: number;
    longitude: number;
@@ -342,6 +381,9 @@ export default function RiderTripDetailsScreen() {
 
 
   useEffect(() => {
+    let revision = "";
+    setSharedRoute(null);
+    setVehicleLocation(null);
     if (
       !rideId ||
       (booking?.rideStatus !== "ACCEPTED" &&
@@ -364,7 +406,7 @@ export default function RiderTripDetailsScreen() {
         const token = await getAuthToken();
 
         const response = await apiRequest<LiveLocationResponse>(
-          `/api/mobile/location/live?rideId=${encodeURIComponent(rideId)}`,
+          `/api/mobile/location/live?rideId=${encodeURIComponent(rideId)}&revision=${encodeURIComponent(revision)}`,
           { token }
         );
 
@@ -378,13 +420,19 @@ export default function RiderTripDetailsScreen() {
           return;
         }
 
-        if (!response.trackingActive) {
+        if (!response.trackingActive || response.rideId !== rideId || response.rideStatus !== booking?.rideStatus) {
+          setSharedRoute(null);
+          revision = "";
           // Tracking has ended.
           setVehicleLocation(null);
           setLocationMessage(null);
           return;
         }
 
+        if (response.rideStatus === "IN_ROUTE" && response.route !== undefined) {
+          revision = response.route?.revision ?? "";
+          setSharedRoute(response.route);
+        }
         const vehicle = response.locations.find(
           (location) => location.source === "VEHICLE"
         );
@@ -769,6 +817,23 @@ export default function RiderTripDetailsScreen() {
         Trip details
       </Text>
 
+      {cashTipVisible && isCompleted && booking.paymentType === "CASH" && !booking.cashNotPaidAt &&
+        !booking.fallbackCardChargedAt && !("cashDiscountRevokedAt" in booking && booking.cashDiscountRevokedAt) &&
+        !("tipAmountCents" in booking && Number(booking.tipAmountCents) > 0) &&
+        typeof normalFare === "number" && normalFare > 0 ? (
+        <View style={{ marginBottom: 14, padding: 12, borderRadius: 12, backgroundColor: "#fffbeb" }}>
+          <Text style={{ fontWeight: "700", color: "#78350f" }}>Optional cash tip</Text>
+          <Text style={{ marginTop: 4, color: "#78350f" }}>If you enjoyed your ride, you can tip your driver directly in cash.</Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12, marginVertical: 8 }}>
+            {buildTipOptions(normalFare).map(option => (
+              <Text key={option.percent} style={{ fontWeight: "600", color: "#78350f" }}>
+                {option.percent}% · {formatMoney(option.amountCents)}
+              </Text>
+            ))}
+          </View>
+          <Text style={{ fontSize: 12, color: "#78350f" }}>No tip has been added to your fare.</Text>
+        </View>
+      ) : null}
       <Text
         style={{
           fontSize: 16,
@@ -891,8 +956,17 @@ export default function RiderTripDetailsScreen() {
 
       <VehicleTrackingMap
         location={vehicleLocation}
+        line={routeLine}
+        target={routeLine?.[routeLine.length-1]}
         height={280}
       />
+      {booking.rideStatus === "IN_ROUTE" ? (sharedRoute ? (
+        <View style={{ marginTop: 10, padding: 12, borderRadius: 12, backgroundColor: "#eef2ff", gap: 6 }}>
+          <Text style={{ fontWeight:"700" }}>Route to destination</Text>
+          <Text style={{ fontWeight:"600" }}>{Math.ceil(sharedRoute.duration/60)} min · {(sharedRoute.distance/1609.344).toFixed(1)} mi · ETA {new Date(sharedRoute.updated+sharedRoute.duration*1000).toLocaleTimeString([], {hour:"numeric",minute:"2-digit"})}</Text>
+          <Text style={{fontSize:12}}>Driver’s route · Mapbox estimate at {new Date(sharedRoute.updated).toLocaleTimeString()} · Blue vehicle · Red destination</Text>
+        </View>
+      ) : <Text>Waiting for the driver’s route…</Text>) : null}
 
       {locationMessage ? (
         <Text
@@ -1022,24 +1096,6 @@ export default function RiderTripDetailsScreen() {
           >
             Completed {formatDate(booking.tripCompletedAt)}
           </Text>
-
-          {booking.paymentType === "CASH" && !booking.cashNotPaidAt &&
-            !booking.fallbackCardChargedAt && !("cashDiscountRevokedAt" in booking && booking.cashDiscountRevokedAt) &&
-            !("tipAmountCents" in booking && Number(booking.tipAmountCents) > 0) &&
-            typeof normalFare === "number" && normalFare > 0 ? (
-            <View style={{ marginTop: 12, padding: 12, borderRadius: 12, backgroundColor: "#fffbeb" }}>
-              <Text style={{ fontWeight: "700", color: "#78350f" }}>Optional cash tip</Text>
-              <Text style={{ marginTop: 4, color: "#78350f" }}>If you enjoyed your ride, you can tip your driver directly in cash.</Text>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12, marginVertical: 8 }}>
-                {buildTipOptions(normalFare).map(option => (
-                  <Text key={option.percent} style={{ fontWeight: "600", color: "#78350f" }}>
-                    {option.percent}% · {formatMoney(option.amountCents)}
-                  </Text>
-                ))}
-              </View>
-              <Text style={{ fontSize: 12, color: "#78350f" }}>No tip has been added to your fare.</Text>
-            </View>
-          ) : null}
 
           {booking.bookingId ? (
             <Pressable

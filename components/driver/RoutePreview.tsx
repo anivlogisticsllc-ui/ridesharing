@@ -4,7 +4,9 @@ import {useEffect, useRef, useState} from "react";
 
 export type Stops = {originLat?:number;originLng?:number;destinationLat?:number;destinationLng?:number};
 type XY = [number,number];
-type Route = {legs?:{steps:Step[]}[];duration:number;distance:number;geometry:{type:"LineString";coordinates:XY[]}};
+type Cue = {announcement:string;distanceAlongGeometry:number};
+type Incident = {type:string;closed?:boolean;description?:string;start_time?:string;end_time?:string};
+type Route = {legs?:{steps:(Step & {voiceInstructions?:Cue[]})[];incidents?:Incident[]}[];duration:number;distance:number;geometry:{type:"LineString";coordinates:XY[]}};
 type Fix = {rideId:string;latitude:number;longitude:number;accuracy:number;at:number};
 const token = process.env.NEXT_PUBLIC_MAPBOX_ACCESS_TOKEN?.trim();
 export function target(stops:Stops, pickup:boolean):XY|null {
@@ -31,11 +33,60 @@ export function RoutePreview({rideId, pickup, stops, map}:{
   const [retry,setRetry]=useState(0);
   const [enabled,setEnabled]=useState(!pickup);
   const selected=routes[choice];
+  const [shareFailed, setShareFailed] = useState(false);
+  useEffect(() => {
+    setShareFailed(false);
+    if (pickup || !selected || !updated) return;
+    const { distance, duration, geometry } = selected;
+    const coords = geometry.coordinates;
+    const size = Math.min(2000, coords.length);
+    const points = Array.from({length:size}, (_,i) =>
+      coords[Math.round(i*(coords.length-1)/(size-1))].map(v => Number(v.toFixed(6))));
+    const body = { rideId, updated, selectedAt: Math.max(Date.now(),updated), points, distance, duration };
+    let closed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function publish(attempt: number) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 12000);
+      try {
+        const res = await fetch("/api/mobile/location/live", { method:"POST", signal:controller.signal, credentials:"same-origin",
+          headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) });
+        if (!res.ok) throw Error();
+      } catch {
+        if (closed) return;
+        if (attempt < 3) timer = setTimeout(() => void publish(attempt+1), 3000*(attempt+1));
+        else setShareFailed(true);
+      } finally { clearTimeout(timeout); }
+    }
+    void publish(0);
+    return () => { closed = true; clearTimeout(timer); };
+  }, [rideId, pickup, selected, updated]);
   const current=useRef<Route|undefined>(undefined);
   const [fix,setFix]=useState<Fix|null>(null);
   const steps=selected?.legs?.[0]?.steps ?? [];
   const match=fix && fix.accuracy<=40 ? progress([fix.longitude,fix.latitude],steps) : null;
   const nextStep=match && match.gap<=50 ? steps[match.index+1] : null;
+  const [voice,setVoice] = useState(false);
+  const spoken = useRef(new Map<string,number>());
+  const hazard = selected?.legs?.[0]?.incidents?.find(i=>i &&
+    (i.closed || ["road_closure","road_hazard","disabled_vehicle","accident","lane_restriction","construction"].includes(i.type)) &&
+    !(Date.parse(i.start_time ?? "")>Date.now()) && !(Date.parse(i.end_time ?? "")<=Date.now()));
+  const warning = hazard ? "Reported on route: "+(hazard.closed ? "Road closure" : hazard.type.replace(/_/g," "))+
+    (hazard.description ? ". "+hazard.description : "") : "";
+  const cue = match && match.gap<=50 ? steps[match.index]?.voiceInstructions?.filter(v=>
+    Number.isFinite(v.distanceAlongGeometry) && v.distanceAlongGeometry>=match.ahead &&
+    v.distanceAlongGeometry-match.ahead<65 && typeof v.announcement==="string")
+    .sort((a,b)=>a.distanceAlongGeometry-b.distanceAlongGeometry)[0]?.announcement : undefined;
+  useEffect(()=>{
+    if (!voice || pickup || !window.speechSynthesis || !fix || Date.now()-fix.at>15000 || !match || match.gap>50) return;
+    const now=Date.now();
+    const phrases=[cue,warning].filter((t):t is string=>!!t && now-(spoken.current.get(t)??0)>90000);
+    if (!phrases.length) return;
+    phrases.forEach(t=>spoken.current.set(t,now));
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(new SpeechSynthesisUtterance(phrases.join(". ")));
+  },[cue,warning,fix,voice,pickup,match]);
+  useEffect(()=>()=>{ if(voice) window.speechSynthesis?.cancel(); },[voice]);
   useEffect(()=>{current.current=selected},[selected]);
   useEffect(()=>{
     if(!map) return;
@@ -85,7 +136,7 @@ export function RoutePreview({rideId, pickup, stops, map}:{
       setMessage(reroute?"Off route. Recalculating…":"Checking traffic…");
       try {
         const url="https://api.mapbox.com/directions/v5/mapbox/driving-traffic/"+
-          f.longitude+","+f.latitude+";"+dest+"?alternatives=true&steps=true&language=en&geometries=geojson&overview=full&access_token="+encodeURIComponent(token!);
+          f.longitude+","+f.latitude+";"+dest+"?alternatives=true&steps=true&voice_instructions=true&voice_units=imperial&language=en&geometries=geojson&overview=full&access_token="+encodeURIComponent(token!);
         const res=await fetch(url,{cache:"no-store",signal:ctl.signal});
         if(!res.ok) throw Error();
         const body=await res.json();
@@ -120,22 +171,35 @@ export function RoutePreview({rideId, pickup, stops, map}:{
     const xs=points.map(p=>p[0]), ys=points.map(p=>p[1]);
     const low=(v:number[])=>v.reduce((a,b)=>Math.min(a,b));
     const high=(v:number[])=>v.reduce((a,b)=>Math.max(a,b));
+    const fit = (event?:Event) => {
+      if (event && (event as CustomEvent).detail !== rideId) return;
+      map.fitBounds([[low(xs),low(ys)],[high(xs),high(ys)]],{padding:36,maxZoom:16,duration:400});
+    };
     try {
       map.addSource(id,{type:"geojson",data:{type:"Feature",properties:{},geometry:selected.geometry}});
       map.addLayer({id,type:"line",source:id,paint:{"line-width":5,"line-color":"#4f46e5","line-opacity":0.86}});
-      map.fitBounds([[low(xs),low(ys)],[high(xs),high(ys)]],{padding:36,maxZoom:16,duration:400});
+      if (pickup) fit();
+      else window.addEventListener("hdriven:overview",fit);
     } catch {setMessage("Route line unavailable. Check the map.")}
     return ()=>{
+      window.removeEventListener("hdriven:overview",fit);
       if(!map.getContainer()?.isConnected || !map.getStyle()) return;
       if(map.getLayer(id)) map.removeLayer(id);
       if(map.getSource(id)) map.removeSource(id);
     };
-  },[map,selected]);
+  },[map,selected,rideId,pickup]);
 
   if(!end) return <p>Booked coordinates unavailable. Check the address with the rider.</p>;
 
   return <div className="mt-3 space-y-2 rounded-xl bg-indigo-50 p-3 text-slate-900">
     <strong>{pickup?"Route to booked pickup":"Route to destination"}</strong>
+    {!pickup && <button type="button" className="ml-3 rounded-lg bg-white px-4 py-2" onClick={()=>{
+      if(!window.speechSynthesis) {setMessage("Voice unavailable in this browser.");return;}
+      if(!voice) window.speechSynthesis.speak(new SpeechSynthesisUtterance("Voice guidance on"));
+      setVoice(!voice);
+    }}>{voice?"Mute":"Voice on"}</button>}
+    {!!warning && <p className="my-2 rounded-lg bg-amber-100 p-3 font-semibold">{warning}</p>}
+    {shareFailed && <p>Route sharing unavailable. Refresh route to retry.</p>}
     {!enabled ? <button type="button" className="block rounded-full bg-indigo-700 px-4 py-2 text-white" onClick={()=>setEnabled(true)}>Navigate to pickup</button> :
     <>
       {selected && <div>

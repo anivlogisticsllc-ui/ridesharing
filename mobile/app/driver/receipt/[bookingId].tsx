@@ -214,7 +214,7 @@ export default function DriverReceiptScreen() {
         </Text>
 
         <Pressable
-          onPress={() => router.back()}
+          onPress={() => router.canGoBack() ? router.back() : router.replace("/driver")}
           style={{ marginTop: 18 }}
         >
           <Text
@@ -242,7 +242,7 @@ export default function DriverReceiptScreen() {
       }}
     >
       <Pressable
-        onPress={() => router.back()}
+        onPress={() => router.canGoBack() ? router.back() : router.replace("/driver")}
         style={{ marginBottom: 16 }}
       >
         <Text

@@ -1,7 +1,13 @@
 
 import { Text, View } from "react-native";
 
+type MapPoint = { latitude: number; longitude: number };
 type Props = {
+  line?: MapPoint[];
+  target?: MapPoint | null;
+  pickup?: boolean;
+  rider?: MapPoint | null;
+
   location: { latitude: number; longitude: number } | null;
   height?: number;
 };

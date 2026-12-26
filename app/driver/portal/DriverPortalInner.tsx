@@ -1105,6 +1105,20 @@ export default function DriverPortalInner() {
                 const isBusy = busyRideId === ride.rideId;
                 const unread = ride.unreadCount ?? 0;
 
+                const meterPanel = (
+                    <TripMeter
+                      rideId={ride.rideId}
+                      status={meterStatus}
+                      tripStartedAt={ride.tripStartedAt}
+                      tripCompletedAt={ride.tripCompletedAt}
+                      paymentType={ride.paymentType ?? null}
+                      cashDiscountBps={ride.cashDiscountBps ?? null}
+                      initialDistanceMiles={ride.distanceMiles ?? null}
+                      initialFareCents={ride.fareCents ?? null}
+                      onStartRide={() => handleStartRide(ride.rideId)}
+                      onCompleteRide={(summary) => handleCompleteRide(ride.rideId, summary)}
+                    />
+                );
                 return (
                   <li
                     key={`${ride.rideId}-${ride.bookingId ?? "nobook"}-${ride.departureTime}`}
@@ -1177,20 +1191,9 @@ export default function DriverPortalInner() {
                       <RiderCompletionRequestBanner requestedAt={ride.riderRequestedCompletionAt} />
                     ) : null}
 
+                    {isInRoute && <div className="sticky top-0 z-20">{meterPanel}</div>}
                     <LiveRideMap rideId={ride.rideId} phase={ride.status} viewer="driver" routeStops={ride} />
-
-                    <TripMeter
-                      rideId={ride.rideId}
-                      status={meterStatus}
-                      tripStartedAt={ride.tripStartedAt}
-                      tripCompletedAt={ride.tripCompletedAt}
-                      paymentType={ride.paymentType ?? null}
-                      cashDiscountBps={ride.cashDiscountBps ?? null}
-                      initialDistanceMiles={ride.distanceMiles ?? null}
-                      initialFareCents={ride.fareCents ?? null}
-                      onStartRide={() => handleStartRide(ride.rideId)}
-                      onCompleteRide={(summary) => handleCompleteRide(ride.rideId, summary)}
-                    />                  
+                    {!isInRoute && meterPanel}
                     </li>
                 );
               })}

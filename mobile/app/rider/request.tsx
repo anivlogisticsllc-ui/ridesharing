@@ -45,6 +45,7 @@ type SuggestResponse =
 
 type EstimateResponse =
   | {
+      cancellationPolicy?: Policy;
       ok: true;
       seconds:number; baseCents:number; miles: number;
       origin: {
@@ -93,6 +94,7 @@ type RideRequestResponse =
     };
 
 type EstimatedTrip = {
+  policy: Policy | null;
   seconds:number; baseCents:number; miles: number;
   origin: {
     lat: number;
@@ -149,6 +151,40 @@ function formatFare(cents: number, paymentType: PaymentType) {
   };
 }
 
+type Policy = { enabled: false } |
+  { enabled: true; paymentType: "ANY"; version: string; feeCents: 300 };
+
+function validPolicy(p?: Policy): Policy | null {
+  if (p && (p.enabled === false ||
+      (p.enabled === true && p.paymentType === "ANY" && p.feeCents === 300 &&
+       typeof p.version === "string" && p.version.trim()))) return p;
+  return null;
+}
+
+// Compatibility with a server that predates policy-bearing quotes.
+// Never infer that a failed lookup means cancellation fees are disabled.
+async function legacyPolicy(): Promise<Policy | null> {
+  for (const path of ["/api/mobile/rider/cancellation-policy", "/api/rider/cancellation-policy"]) {
+    const controller = new AbortController();
+    const timer = setTimeout(()=>controller.abort(), 4000);
+    try {
+      const data = await apiRequest<{ok:boolean; policy?:Policy}>(path, {signal:controller.signal});
+      if (data?.ok === true) return validPolicy(data.policy);
+    } catch {
+      // The older web endpoint may only be readable by a native client.
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return null;
+}
+
+function consentFor(policy: Policy, paymentType: PaymentType) {
+  return policy.enabled
+    ? { accepted: true, version: policy.version, feeCents: policy.feeCents, paymentType }
+    : undefined;
+}
+
 export default function RiderRequestScreen() {
   const router = useRouter();
 
@@ -159,6 +195,7 @@ export default function RiderRequestScreen() {
   const [scheduledDate, setScheduledDate] = useState("");
   const [scheduledTime, setScheduledTime] = useState("");
 
+  const [searching,setSearching]=useState<string|null>(null);
   const [fromPin,setFromPin]=useState<AddressSuggestion|null>(null);
   const [toPin,setToPin]=useState<AddressSuggestion|null>(null);
   const quoteRevision=useRef(0);
@@ -193,6 +230,11 @@ export default function RiderRequestScreen() {
   const [checkingCard, setCheckingCard] = useState(false);
 
   const [error, setError] = useState<string | null>(null);
+
+  const policy = estimatedTrip?.policy;
+  const [attempt,retryPolicy] = useState(0);
+  const submittingRef = useRef(false);
+  const formRevision = useRef(0);
 
   const [clientRequestId, setClientRequestId] =
     useState(() => safeRequestId());
@@ -245,10 +287,17 @@ export default function RiderRequestScreen() {
     [estimatedTrip, paymentType]
   );
 
+  useEffect(()=>{
+    formRevision.current++;
+    setError(null);
+  },[originAddress,destinationAddress,originQuery,destinationQuery,fromPin,toPin,
+    paymentType,passengerCount,departureMode,scheduledDate,scheduledTime]);
+
   const seq=useRef({ORIGIN:0,DESTINATION:0});
   async function loadSuggestions(
     query: string,
-    target: "ORIGIN" | "DESTINATION"
+    target: "ORIGIN" | "DESTINATION",
+    streetOnly = false
   ) {
     const id=++seq.current[target];
     (target==="ORIGIN"?setOriginSuggestions:setDestinationSuggestions)([]);
@@ -275,17 +324,21 @@ export default function RiderRequestScreen() {
       }catch{}
       if(id!==seq.current[target]) return;
       const data = await apiRequest<SuggestResponse>(
-        `/api/mobile/geo/suggest?places=1&q=${encodeURIComponent(trimmed)}${near}`
+        `/api/mobile/geo/suggest?places=${streetOnly ? "0" : "1"}&q=${encodeURIComponent(trimmed)}${near}`
       );
 
       if (id!==seq.current[target] || !data.ok) {
         return;
       }
 
+      const results = streetOnly ? data.suggestions.filter(row =>
+        !row.preview && row.streetName && row.city && row.state && /^\d{5}$/.test(row.zip) &&
+        (row.streetNumber || /terminal|garage/i.test(row.streetName))
+      ) : data.suggestions;
       if (target === "ORIGIN") {
-        setOriginSuggestions(data.suggestions);
+        setOriginSuggestions(results);
       } else {
-        setDestinationSuggestions(data.suggestions);
+        setDestinationSuggestions(results);
       }
     } catch {
       // Suggestions are optional. Manual entry remains available.
@@ -352,7 +405,11 @@ export default function RiderRequestScreen() {
         setError("This server does not support route pricing yet.");
         return null;
       }
+      const quotePolicy = data.cancellationPolicy === undefined
+        ? await legacyPolicy() : validPolicy(data.cancellationPolicy);
+      if (revision !== quoteRevision.current) return null;
       const trip: EstimatedTrip = {
+        policy: quotePolicy,
         seconds:data.seconds,baseCents:data.baseCents,miles: data.miles,
         origin: data.origin,
         destination: data.destination,
@@ -363,6 +420,7 @@ export default function RiderRequestScreen() {
 
       return trip;
     } catch (err) {
+      if (revision!==quoteRevision.current) return null;
       setEstimatedTrip(null);
       setError(
         err instanceof Error
@@ -371,12 +429,13 @@ export default function RiderRequestScreen() {
       );
       return null;
     } finally {
-      setEstimating(false);
+      if (revision===quoteRevision.current) setEstimating(false);
     }
   }
 
   useEffect(() => {
     quoteRevision.current++;
+    setEstimating(false);
     setEstimatedTrip(null);
 
     if (!originAddress || !destinationAddress) {
@@ -388,7 +447,7 @@ export default function RiderRequestScreen() {
     }, 500);
 
     return () => clearTimeout(timer);
-  }, [originAddress, destinationAddress,fromPin,toPin]);
+  }, [originAddress, destinationAddress,fromPin,toPin,attempt]);
 
   async function checkCardOnFile() {
     try {
@@ -452,6 +511,10 @@ export default function RiderRequestScreen() {
   }
 
   async function submitRide() {
+    if (submittingRef.current || requestDisabled || !policy) return;
+    submittingRef.current = true;
+    const revision = formRevision.current;
+    setSubmitting(true);
     try {
       setError(null);
 
@@ -486,20 +549,11 @@ export default function RiderRequestScreen() {
         return;
       }
 
-      let trip = estimatedTrip;
-
-      if (!trip) {
-        trip = await estimateDistance(
-          originAddress,
-          destinationAddress
-        );
-      }
-
-      if (!trip) {
-        return;
-      }
+      const trip = estimatedTrip;
+      if (!trip) return;
 
       const cardCheck = await checkCardOnFile();
+      if (revision !== formRevision.current) return;
 
       if (!cardCheck.ok) {
         setError(
@@ -509,9 +563,8 @@ export default function RiderRequestScreen() {
         return;
       }
 
-      setSubmitting(true);
-
       const token = await getAuthToken();
+      if (revision !== formRevision.current) return;
 
       const data = await apiRequest<RideRequestResponse>(
         "/api/mobile/rider/request-ride",
@@ -520,6 +573,7 @@ export default function RiderRequestScreen() {
           token,
           body: {
             clientRequestId,
+            cancellationConsent: consentFor(policy, paymentType),
             originCity: pin(fromPin,originAddress) ? fromPin!.label : originAddress,
             originLat: trip.origin.lat,
             originLng: trip.origin.lng,
@@ -535,6 +589,7 @@ export default function RiderRequestScreen() {
       );
 
       if (!data.ok) {
+        if (revision !== formRevision.current) return;
         setError(data.error || "Failed to request ride.");
         return;
       }
@@ -550,17 +605,21 @@ export default function RiderRequestScreen() {
 
       router.replace(`/rider/trip/${encodeURIComponent(rideId)}`);
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Something went wrong."
-      );
+      const message = err instanceof Error ? err.message : "Unable to request this ride.";
+      if (/cancellation policy has changed or has not been accepted/i.test(message)) {
+        setEstimatedTrip(null);
+        retryPolicy(n=>n+1);
+        if (revision === formRevision.current)
+          setError("The policy changed. Review the updated terms before requesting again.");
+      } else if (revision === formRevision.current) setError(message);
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   }
 
   const requestDisabled =
+    !policy ||
     submitting ||
     estimating ||
     checkingCard ||
@@ -578,7 +637,7 @@ export default function RiderRequestScreen() {
       }}
     >
       <Pressable
-        onPress={() => router.back()}
+        onPress={() => router.canGoBack() ? router.back() : router.replace("/rider/bookings")}
         style={{
           alignSelf: "flex-start",
           marginBottom: 14,
@@ -663,11 +722,13 @@ export default function RiderRequestScreen() {
 
       <AddressSection
         title="From"
+        active={searching==="From"}
+        setActive={open=>setSearching(open ? "From" : null)}
         query={originQuery}
-        setQuery={(value) => {
+        setQuery={(value,streetOnly) => {
           setFromPin(null); setOriginStreetNumber("");setOriginStreetName("");setOriginCity("");setOriginState("");setOriginZip("");
           setOriginQuery(value);
-          void loadSuggestions(value, "ORIGIN");
+          void loadSuggestions(value, "ORIGIN",streetOnly);
         }}
         suggestions={originSuggestions}
         applySuggestion={(s) => applySuggestion(s, "ORIGIN")}
@@ -685,11 +746,13 @@ export default function RiderRequestScreen() {
 
       <AddressSection
         title="To"
+        active={searching==="To"}
+        setActive={open=>setSearching(open ? "To" : null)}
         query={destinationQuery}
-        setQuery={(value) => {
+        setQuery={(value,streetOnly) => {
           setToPin(null); setDestinationStreetNumber("");setDestinationStreetName("");setDestinationCity("");setDestinationState("");setDestinationZip("");
           setDestinationQuery(value);
-          void loadSuggestions(value, "DESTINATION");
+          void loadSuggestions(value, "DESTINATION",streetOnly);
         }}
         suggestions={destinationSuggestions}
         applySuggestion={(s) => applySuggestion(s, "DESTINATION")}
@@ -770,6 +833,19 @@ export default function RiderRequestScreen() {
         fare={fare}
         paymentType={paymentType}
       />
+
+      {estimatedTrip && !policy ? (
+        <View style={{marginBottom:14}}>
+          <Pressable accessibilityRole="button" onPress={()=>retryPolicy(n=>n+1)}
+            style={{padding:12,backgroundColor:"#eef2ff",borderRadius:10}}>
+            <Text style={{color:"#3730a3"}}>The estimate server did not provide a valid cancellation policy. Check the API connection and tap to refresh the estimate.</Text>
+          </Pressable>
+        </View>
+      ) : policy?.enabled ? (
+        <Text style={{color:"#475569",fontSize:13,lineHeight:19,marginBottom:14}}>
+          A ${(policy.feeCents/100).toFixed(2)} cancellation fee applies after driver acceptance and before trip start, subject to applicable exceptions. The fee is charged to your card. By tapping Request ride you accept this policy.
+        </Text>
+      ) : null}
 
       {error ? (
         <View
@@ -1056,10 +1132,12 @@ function EstimateItem(props: {
 }
 
 function AddressSection(props: {
+  active:boolean;
+  setActive:(open:boolean)=>void;
   title: string;
 
   query: string;
-  setQuery: (value: string) => void;
+  setQuery: (value: string, streetOnly?: boolean) => void;
 
   suggestions: AddressSuggestion[];
   applySuggestion: (s: AddressSuggestion) => void;
@@ -1079,20 +1157,65 @@ function AddressSection(props: {
   zip: string;
   setZip: (value: string) => void;
 }) {
-  const [focused,setFocused]=useState(false);
+  const [highlight,setHighlight] = useState(0);
+  const input=useRef<TextInput>(null);
+  const options=props.suggestions;
+  const [hint,setHint] = useState("");
+  const selected = options.length ? Math.min(highlight,options.length-1) : -1;
+  function choose(item?:AddressSuggestion) {
+    if (!item) return;
+    if (item.preview) {
+      const street = item.streetNumber && item.streetName
+        ? [item.streetNumber+" "+item.streetName,item.city,item.state,item.zip].filter(Boolean).join(", ")
+        : "";
+      setHighlight(0);
+      const airport = /\b(SFO|San Francisco International Airport)\b/i.test(item.venue || item.label);
+      const search = street || (airport ? (item.venue || "San Francisco International Airport") : "");
+      props.setQuery(search,true);
+      props.setActive(true);
+      setHint(street
+        ? "Place preview. Select the matching street address below or enter it manually."
+        : airport ? "Confirm the exact terminal or meeting point. If no matching address appears, enter its street address."
+        : "This place has no bookable street address. Enter the exact meeting point street address.");
+      input.current?.focus();
+      return;
+    }
+    setHint("");
+    props.applySuggestion(item);
+    props.setActive(false);
+    input.current?.blur();
+  }
+  function move(direction:number) {
+    if (options.length) setHighlight((selected+direction+options.length)%options.length);
+  }
   return (
     <Section title={`${props.title} address`}>
       <TextInput
-        onFocus={()=>setFocused(true)}
-        onBlur={()=>setFocused(false)}
+        ref={input}
+        accessibilityLabel={props.title+" address"}
+        onFocus={()=>{props.setActive(true);setHighlight(0);}}
+        onPressIn={()=>props.setActive(true)}
         value={props.query}
-        onChangeText={props.setQuery}
+        onChangeText={text=>{setHint("");setHighlight(0);props.setActive(true);props.setQuery(text);}}
+        submitBehavior="submit"
+        returnKeyType="done"
+        onSubmitEditing={()=>{if(props.active && selected>=0) choose(options[selected]);}}
+        onKeyPress={event=>{
+          const key=event.nativeEvent.key;
+          if (key==="Escape") {props.setActive(false);return;}
+          if (key==="ArrowDown" || key==="ArrowUp") {
+            event.preventDefault();
+            props.setActive(true);
+            move(key==="ArrowDown"?1:-1);
+          }
+        }}
         placeholder="Address, airport, business or landmark"
         autoCapitalize="words"
         style={inputStyle}
       />
 
-      {focused && props.suggestions.length > 0 ? (
+      {!!hint && props.active && <Text accessibilityLiveRegion="polite" style={{color:"#92400e",marginTop:6}}>{hint}</Text>}
+      {props.active && props.suggestions.length > 0 ? (
         <View
           style={{
             borderWidth: 1,
@@ -1103,28 +1226,34 @@ function AddressSection(props: {
             overflow: "hidden",
           }}
         >
-          {props.suggestions.map((suggestion) => (
+          {props.suggestions.map((suggestion,index) => (
             <Pressable
-              key={suggestion.id}
-              disabled={!!suggestion.preview}
-              onPress={() => props.applySuggestion(suggestion)}
+              key={suggestion.id+"-"+index}
+              accessibilityRole="button"
+              accessibilityState={{selected:index===selected}}
+              onHoverIn={()=>{setHighlight(index);}}
+              onFocus={()=>setHighlight(index)}
+              onPress={() => choose(suggestion)}
               style={({ pressed }) => ({
                 paddingVertical: 10,
                 paddingHorizontal: 11,
                 borderBottomWidth: 1,
                 borderBottomColor: "#f3f4f6",
-                backgroundColor: pressed ? "#f9fafb" : "#ffffff",
+                borderLeftWidth:4,
+                borderLeftColor:index===selected ? "#4f46e5" : "transparent",
+                backgroundColor: pressed ? "#c7d2fe" : index===selected ? "#eef2ff" : "#ffffff",
               })}
             >
               <Text
                 style={{
-                  color: "#374151",
+                  color:index===selected ? "#312e81" : "#374151",
+                  fontWeight:index===selected ? "700" : "400",
                 }}
               >
                 {suggestion.venue ? <Text style={{fontWeight:"700"}}>{suggestion.venue}{"\n"}</Text>:null}
                 {suggestion.detail || suggestion.label}
               </Text>
-              {suggestion.preview && <Text style={{alignSelf:"flex-start",fontSize:11,color:"#78350f",backgroundColor:"#fef3c7",borderRadius:10,paddingHorizontal:8,paddingVertical:2,marginTop:4}}>Preview only</Text>}
+              {suggestion.preview && <Text style={{alignSelf:"flex-start",fontSize:11,color:"#78350f",backgroundColor:"#fef3c7",borderRadius:10,paddingHorizontal:8,paddingVertical:2,marginTop:4}}>{suggestion.streetNumber && suggestion.streetName ? "Preview · Find street address" : "Preview · Street address required"}</Text>}
             </Pressable>
           ))}
         </View>
@@ -1138,7 +1267,7 @@ function AddressSection(props: {
         }}
       >
         <TextInput
-          value={props.streetNumber}
+          onFocus={()=>props.setActive(false)} value={props.streetNumber}
           onChangeText={props.setStreetNumber}
           placeholder="No."
           keyboardType="number-pad"
@@ -1151,7 +1280,7 @@ function AddressSection(props: {
         />
 
         <TextInput
-          value={props.streetName}
+          onFocus={()=>props.setActive(false)} value={props.streetName}
           onChangeText={props.setStreetName}
           placeholder="Street"
           style={[
@@ -1164,7 +1293,7 @@ function AddressSection(props: {
       </View>
 
       <TextInput
-        value={props.city}
+        onFocus={()=>props.setActive(false)} value={props.city}
         onChangeText={props.setCity}
         placeholder="City"
         style={[
@@ -1183,7 +1312,7 @@ function AddressSection(props: {
         }}
       >
         <TextInput
-          value={props.state}
+          onFocus={()=>props.setActive(false)} value={props.state}
           onChangeText={(value) =>
             props.setState(value.toUpperCase().slice(0, 2))
           }
@@ -1199,7 +1328,7 @@ function AddressSection(props: {
         />
 
         <TextInput
-          value={props.zip}
+          onFocus={()=>props.setActive(false)} value={props.zip}
           onChangeText={props.setZip}
           placeholder="ZIP"
           keyboardType="number-pad"

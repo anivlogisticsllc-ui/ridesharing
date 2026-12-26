@@ -4,6 +4,10 @@ import { useEffect, useRef, useState } from "react";
 import { RoutePreview, type Stops } from "./driver/RoutePreview";
 import "mapbox-gl/dist/mapbox-gl.css";
 
+type SharedRoute = {
+  points: [number,number][]; distance: number; duration: number;
+  updated: number; revision: string; expires: number;
+};
 type Point = {
   latitude: number;
   longitude: number;
@@ -19,6 +23,13 @@ export function LiveRideMap(props: Props) {
 }
 
 function Tracking({ rideId, phase, viewer, routeStops }: Props) {
+  const [sharedRoute, setSharedRoute] = useState<SharedRoute | null>(null);
+  useEffect(() => {
+    if (!sharedRoute) return;
+    const timer = setTimeout(() => setSharedRoute(null), Math.max(0,sharedRoute.expires-Date.now()));
+    return () => clearTimeout(timer);
+  }, [sharedRoute]);
+  const [nativeActive,setNativeActive] = useState(false);
   const [map,setMap] = useState<import("mapbox-gl").Map|null>(null);
   const [point, setPoint] = useState<Point | null>(null);
   const [notice, setNotice] = useState("Checking GPS…");
@@ -31,13 +42,14 @@ function Tracking({ rideId, phase, viewer, routeStops }: Props) {
     const controller = new AbortController();
     const { signal } = controller;
     let timer: number;
+    let revision = "";
     async function refresh() {
       const request = new AbortController();
       const abort = () => request.abort();
       signal.addEventListener("abort", abort);
       const timeout = window.setTimeout(abort, 12000);
       try {
-        const response = await fetch("/api/mobile/location/live?rideId=" + encodeURIComponent(rideId), {
+        const response = await fetch("/api/mobile/location/live?rideId=" + encodeURIComponent(rideId) + "&revision=" + encodeURIComponent(revision), {
           cache: "no-store", credentials: "same-origin", signal: request.signal,
         });
         if (!response.ok) throw new Error("GPS request failed (" + response.status + ").");
@@ -48,6 +60,11 @@ function Tracking({ rideId, phase, viewer, routeStops }: Props) {
         const fresh = data.locations?.[0];
         const current: Point | undefined = fresh ?? data.lastKnownLocations?.[0];
         const active = data.trackingActive && data.rideStatus === phase;
+        setNativeActive(active && phase === "IN_ROUTE" && data.nativeGps === true);
+        if (phase === "IN_ROUTE" && (viewer === "rider" || data.nativeGps)) {
+          if (!active || data.route === null) { revision = ""; setSharedRoute(null); }
+          else if (data.route?.revision) { revision = data.route.revision; setSharedRoute(data.route); }
+        }
         const valid = active && current && current.source === (showRider ? "RIDER" : "VEHICLE")
           && Number.isFinite(current.latitude) && Number.isFinite(current.longitude)
           && Math.abs(current.latitude) <= 90 && Math.abs(current.longitude) <= 180;
@@ -79,6 +96,7 @@ function Tracking({ rideId, phase, viewer, routeStops }: Props) {
     const controller = new AbortController();
     const { signal } = controller;
     let timer: number;
+    let revision = "";
     function locate() {
       navigator.geolocation.getCurrentPosition(async ({ coords }) => {
         if (signal.aborted) return;
@@ -123,13 +141,24 @@ function Tracking({ rideId, phase, viewer, routeStops }: Props) {
       </div>
       {pickup && <p>{sharing}</p>}
       {notice && <p role="status">{notice}</p>}
-      {point && <StreetMap key={retry} point={point} onReady={setMap} />}
-      {viewer==="driver" && routeStops && <RoutePreview rideId={rideId} stops={routeStops} pickup={showRider} map={point?map:null} />}
+      {point && <StreetMap key={retry} driving={viewer==="driver" && phase==="IN_ROUTE"} point={point} onReady={setMap} />}
+      {(viewer === "rider" || nativeActive) && phase === "IN_ROUTE" && (sharedRoute
+        ? <RiderRoute route={sharedRoute} map={point ? map : null} point={point} />
+        : <p className="mt-2 text-xs">Waiting for the driver’s route…</p>)}
+      {viewer==="driver" && phase==="IN_ROUTE" && !nativeActive && map && point && <div className="flex gap-3 py-2">
+        <button type="button" className="rounded-lg border px-4 py-2" onClick={()=>{
+          overview.delete(map); map.stop().jumpTo({center:[point.longitude,point.latitude],zoom:16});
+        }}>Center</button>
+        <button type="button" className="rounded-lg border px-4 py-2" onClick={()=>{
+          overview.add(map); window.dispatchEvent(new CustomEvent("hdriven:overview",{detail:rideId}));
+        }}>Overview</button>
+      </div>}
+      {viewer==="driver" && !nativeActive && routeStops && <RoutePreview rideId={rideId} stops={routeStops} pickup={showRider} map={point?map:null} />}
     </section>
   );
 }
 
-function StreetMap({ point,onReady }: { point: Point; onReady:(m:import("mapbox-gl").Map|null)=>void }) {
+function StreetMap({ point,onReady,driving }: { driving:boolean; point: Point; onReady:(m:import("mapbox-gl").Map|null)=>void }) {
   const container = useRef<HTMLDivElement>(null);
   const latest = useRef(point);
   const move = useRef<((p: Point) => void) | null>(null);
@@ -156,6 +185,10 @@ function StreetMap({ point,onReady }: { point: Point; onReady:(m:import("mapbox-
         center: [latest.current.longitude, latest.current.latitude],
       });
       map = instance;
+      if (driving) {
+        container.current.scrollIntoView({block:"start"});
+        instance.on("dragstart",()=>{overview.add(instance);});
+      }
       instance.on("error", failed);
       instance.on("load", () => { if (!disposed) {setError("");onReady(instance);} });
       instance.addControl(new gl.NavigationControl());
@@ -164,14 +197,62 @@ function StreetMap({ point,onReady }: { point: Point; onReady:(m:import("mapbox-
       move.current = p => {
         marker.setLngLat([p.longitude, p.latitude]);
         if (!instance.isStyleLoaded() && !instance.loaded()) return;
-        if (!instance.getLayer("hdriven-directions")) instance.setCenter([p.longitude, p.latitude]);
+        if (!overview.has(instance) && (driving || !instance.getLayer("hdriven-directions"))) instance.setCenter([p.longitude, p.latitude]);
       };
     }).catch(failed);
     return () => { disposed = true; move.current = null; onReady(null); map?.remove(); };
-  }, [onReady]);
+  }, [onReady,driving]);
   return <>
     <p>Last GPS update {new Date(point.recordedAt).toLocaleTimeString()}</p>
     {error && <p role="status">{error}</p>}
-    <div ref={container} className="mt-2 overflow-hidden rounded-lg" style={{ height: error ? 0 : 280 }} />
+    <div ref={container} className="mt-2 overflow-hidden rounded-lg" style={{ height: error ? 0 : driving ? "80dvh" : 280 }} />
   </>;
+}
+
+const overview = new WeakSet<import("mapbox-gl").Map>();
+function RiderRoute({route,map,point}: {route:SharedRoute;map:import("mapbox-gl").Map|null;point:Point|null}) {
+  const [failed,setFailed] = useState(false);
+  useEffect(() => {
+    if (!map) return;
+    const id = "shared-vehicle-route";
+    let disposed = false;
+    let pin: import("mapbox-gl").Marker | undefined;
+    setFailed(false);
+    try {
+      map.addSource(id,{type:"geojson",data:{type:"Feature",properties:{},
+        geometry:{type:"LineString",coordinates:route.points}}});
+      map.addLayer({id,type:"line",source:id,paint:{"line-color":"#4f46e5","line-width":5}});
+      void import("mapbox-gl").then(({default:gl}) => {
+        if (!disposed) pin = new gl.Marker({color:"#dc2626"}).setLngLat(route.points[route.points.length-1]).addTo(map);
+      }).catch(() => { if (!disposed) setFailed(true); });
+    } catch { setFailed(true); }
+    return () => {
+      disposed = true;
+      pin?.remove();
+      if (!map.getContainer()?.isConnected || !map.getStyle()) return;
+      if (map.getLayer(id)) map.removeLayer(id);
+      if (map.getSource(id)) map.removeSource(id);
+    };
+  }, [route,map]);
+  useEffect(() => () => { if (map) overview.delete(map); }, [map]);
+  function showAll() {
+    if (!map) return;
+    const xs=route.points.map(p=>p[0]),ys=route.points.map(p=>p[1]);
+    overview.add(map);
+    map.fitBounds([[Math.min(...xs),Math.min(...ys)],[Math.max(...xs),Math.max(...ys)]],
+      {padding:40,maxZoom:16,duration:350});
+  }
+  return <div className="mt-3 space-y-2 rounded-xl bg-indigo-50 p-3 text-slate-900">
+    <strong>Route to destination</strong>
+    <p className="font-semibold">{Math.ceil(route.duration/60)} min · {(route.distance/1609.344).toFixed(1)} mi · ETA {new Date(route.updated+route.duration*1000).toLocaleTimeString([], {hour:"numeric",minute:"2-digit"})}</p>
+    {failed && <p>Route line unavailable.</p>}
+    {map && point && <div className="flex gap-2">
+      <button type="button" className="rounded-full bg-white px-4 py-2" onClick={()=>{
+        overview.delete(map);
+        map.stop().jumpTo({center:[point.longitude,point.latitude],zoom:15});
+      }}>Center</button>
+      <button type="button" className="rounded-full bg-white px-4 py-2" onClick={showAll}>Overview</button>
+    </div>}
+    <p className="text-xs">Driver’s route · Mapbox estimate at {new Date(route.updated).toLocaleTimeString()} · Blue vehicle · Red destination</p>
+  </div>;
 }

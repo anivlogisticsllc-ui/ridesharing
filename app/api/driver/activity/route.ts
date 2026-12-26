@@ -46,6 +46,10 @@ type DriverRide = {
   rideId: string;
   originCity: string;
   destinationCity: string;
+  originLat?: number;
+  originLng?: number;
+  destinationLat?: number;
+  destinationLng?: number;
   departureTime: string;
   status: string;
   riderName: string | null;
@@ -281,6 +285,10 @@ export async function GET(req: NextRequest) {
         rideId: ride.id,
         originCity: ride.originCity,
         destinationCity: ride.destinationCity,
+        ...((ride.status === "ACCEPTED" || ride.status === "IN_ROUTE") ? {
+          originLat: ride.originLat, originLng: ride.originLng,
+          destinationLat: ride.destinationLat, destinationLng: ride.destinationLng,
+        } : {}),
         departureTime: ride.departureTime.toISOString(),
         status: ride.status,
         riderName: ride.rider?.name ?? null,

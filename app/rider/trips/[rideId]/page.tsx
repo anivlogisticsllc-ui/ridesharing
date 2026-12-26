@@ -203,6 +203,36 @@ export default function RiderTripPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [booking, setBooking] = useState<Booking | null>(null);
+
+  // Tie the reminder to the recorded completion, even after reopening the trip.
+  const cashTipStart = booking?.paymentType === "CASH" && booking.rideStatus === "COMPLETED"
+    ? Date.parse(booking.tripCompletedAt ?? "") : NaN;
+  const [visibleCompletion, setVisibleCompletion] = useState<number | null>(null);
+  const cashTipVisible = visibleCompletion === cashTipStart;
+  useEffect(() => {
+    if (!Number.isFinite(cashTipStart)) {
+      setVisibleCompletion(null);
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    function refresh() {
+      clearTimeout(timer);
+      const elapsed = Date.now() - cashTipStart;
+      const remaining = 300_000 - elapsed;
+      const visible = elapsed >= 0 && remaining > 0;
+      setVisibleCompletion(visible ? cashTipStart : null);
+      if (visible) timer = setTimeout(refresh, remaining);
+    }
+    refresh();
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("pageshow", refresh);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("pageshow", refresh);
+    };
+  }, [cashTipStart]);
+
   const [activeChat, setActiveChat] = useState<{ conversationId: string; readOnly: boolean } | null>(
     null
   );
@@ -773,6 +803,21 @@ async function handleRequestDriverStopMeter() {
         </div>
       )}
 
+      {cashTipVisible && booking.rideStatus === "COMPLETED" && booking.paymentType === "CASH" &&
+        !tripCancelled && !hasTip && !booking.cashNotPaidAt && !booking.fallbackCardChargedAt &&
+        !booking.cashDiscountRevokedAt && typeof totalChargedCents === "number" && totalChargedCents > 0 && (
+        <section className="my-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
+          <h3 className="font-semibold">Optional cash tip</h3>
+          <p className="mt-1">If you enjoyed your ride, you can tip your driver directly in cash.</p>
+          <ul className="my-2 flex flex-wrap gap-x-5 gap-y-1 font-semibold">
+            {buildTipOptions(totalChargedCents).map(option => (
+              <li key={option.percent}>{option.percent}% · ${formatMoney(option.amountCents)}</li>
+            ))}
+          </ul>
+          <p className="text-xs">No tip has been added to your fare.</p>
+        </section>
+      )}
+
       {cancelNotice && (
         <div role="status" style={{ marginBottom: 16, border: "1px solid #a7f3d0", borderRadius: 12, padding: 12, background: "#ecfdf5", color: "#065f46" }}>
           {cancelNotice}
@@ -1329,21 +1374,6 @@ async function handleRequestDriverStopMeter() {
           )}
         </div>
       </div>
-
-      {booking.rideStatus === "COMPLETED" && booking.paymentType === "CASH" &&
-        !tripCancelled && !hasTip && !booking.cashNotPaidAt && !booking.fallbackCardChargedAt &&
-        !booking.cashDiscountRevokedAt && typeof totalChargedCents === "number" && totalChargedCents > 0 && (
-        <section className="my-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
-          <h3 className="font-semibold">Optional cash tip</h3>
-          <p className="mt-1">If you enjoyed your ride, you can tip your driver directly in cash.</p>
-          <ul className="my-2 flex flex-wrap gap-x-5 gap-y-1 font-semibold">
-            {buildTipOptions(totalChargedCents).map(option => (
-              <li key={option.percent}>{option.percent}% · ${formatMoney(option.amountCents)}</li>
-            ))}
-          </ul>
-          <p className="text-xs">No tip has been added to your fare.</p>
-        </section>
-      )}
 
       {tipEligible && (
         <div

@@ -59,6 +59,16 @@ export async function getAuthToken(): Promise<string | null> {
   return getItem(TOKEN_STORAGE_KEY);
 }
 
+// Display only. The API authorizes requests with the session token.
+export async function readMenuUser(): Promise<MobileUser | null> {
+  if (!await getAuthToken()) return null;
+  const value = await getItem(USER_STORAGE_KEY);
+  if (!value) return null;
+  const user = JSON.parse(value) as MobileUser;
+  if (typeof user?.email !== "string" || typeof user.role !== "string") return null;
+  return { ...user, name: typeof user.name === "string" ? user.name.trim() : null };
+}
+
 export async function clearAuth(): Promise<void> {
   await Promise.all([
     removeItem(TOKEN_STORAGE_KEY),

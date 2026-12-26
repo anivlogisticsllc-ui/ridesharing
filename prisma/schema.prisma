@@ -331,6 +331,7 @@ model Booking {
 }
 
 model RiderLiveLocation {
+  nativeGps      Boolean  @default(false)
   id             String   @id @default(cuid())
   rideId         String   @unique
   latitude       Float
@@ -345,6 +346,8 @@ model RiderLiveLocation {
 }
 
 model VehicleLiveLocation {
+  nativeGps      Boolean  @default(false)
+  sharedRoute    Json?
   id             String   @id @default(cuid())
   rideId         String   @unique
   latitude       Float

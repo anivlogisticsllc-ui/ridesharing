@@ -1,9 +1,9 @@
 import * as Location from "expo-location";
-import { AppState } from "react-native";
+import { AppState, Platform } from "react-native";
 import { apiRequest } from "./api";
 import { getAuthToken } from "./auth";
 
-type VehicleFix = { latitude: number; longitude: number; at: number };
+type VehicleFix = { latitude: number; longitude: number; accuracy: number | null; at: number };
 type VehicleListener = (rideId: string, fix: VehicleFix) => void;
 const listeners = new Set<VehicleListener>();
 export function onVehicleFix(listener: VehicleListener) {
@@ -66,19 +66,21 @@ function createPublisher(source: Source) {
           !Number.isFinite(longitude) || Math.abs(longitude) > 180) return;
       // Local camera updates do not wait for the server round trip.
       if (source === "VEHICLE" && (accuracy == null || (accuracy >= 0 && accuracy <= 100))) {
-        listeners.forEach(fn => fn(rideId, { latitude, longitude, at: position.timestamp }));
+        listeners.forEach(fn => fn(rideId, { latitude, longitude, accuracy: accuracy ?? null, at: position.timestamp }));
       }
       if (current.sending || Date.now() - current.lastSentAt < SEND_INTERVAL_MS) return;
       current.sending = true;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 12000);
       try {
         const token = await getAuthToken();
         if (!isCurrent()) return;
         if (!token) { stop(); return; }
         if (!isForeground() || Date.now() - position.timestamp > MAX_FIX_AGE_MS) return;
         const result = await apiRequest<UpdateResponse>("/api/mobile/location/update", {
-          method: "POST", token,
+          method: "POST", token, signal: controller.signal,
           body: {
-            rideId, source, latitude, longitude,
+            rideId, source, latitude, longitude, nativeGps: Platform.OS === "ios" || Platform.OS === "android",
             accuracyMeters: accuracy != null && Number.isFinite(accuracy) && accuracy >= 0 ? accuracy : null,
             headingDegrees: heading != null && Number.isFinite(heading) && heading >= 0 && heading <= 360 ? heading : null,
             speedMetersSec: speed != null && Number.isFinite(speed) && speed >= 0 ? speed : null,
@@ -91,7 +93,7 @@ function createPublisher(source: Source) {
         if (error instanceof Error && /location sharing has stopped/i.test(error.message)) {
           stop();
         } else warn(error);
-      } finally { current.sending = false; }
+      } finally { clearTimeout(timeout); current.sending = false; }
     }
 
     async function acquireFreshPosition(): Promise<void> {

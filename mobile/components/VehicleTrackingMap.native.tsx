@@ -1,13 +1,19 @@
 import { useEffect, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import MapView, { Marker } from "react-native-maps";
+import MapView, { Marker, Polyline } from "react-native-maps";
 
+type MapPoint = { latitude: number; longitude: number };
 type Props = {
+  line?: MapPoint[];
+  target?: MapPoint | null;
+  pickup?: boolean;
+  rider?: MapPoint | null;
+
   location: { latitude: number; longitude: number } | null;
   height?: number;
 };
 
-export default function VehicleTrackingMap({ location, height = 280 }: Props) {
+export default function VehicleTrackingMap({ location, height = 280, line, target, pickup, rider }: Props) {
   const map = useRef<MapView | null>(null);
   const [ready, setReady] = useState(false);
   const following = useRef(true);
@@ -19,7 +25,7 @@ export default function VehicleTrackingMap({ location, height = 280 }: Props) {
 
   function center() {
     following.current = true;
-    if (valid && location) map.current?.setCamera({ center: location });
+    if (valid && location) map.current?.setCamera({ center: { latitude: location.latitude, longitude: location.longitude }, ...(target ? { altitude: 1100, zoom: 15 } : {}) });
   }
 
   useEffect(() => {
@@ -43,11 +49,22 @@ export default function VehicleTrackingMap({ location, height = 280 }: Props) {
       initialRegion={{ ...location, latitudeDelta: 0.008, longitudeDelta: 0.008 }}
       onPanDrag={() => { following.current = false; }}
       onMapReady={() => setReady(true)} showsUserLocation={false} showsCompass>
+      {line && line.length > 1 ? <Polyline coordinates={line} strokeColor="#4f46e5" strokeWidth={5} /> : null}
+      {target ? <Marker coordinate={target} title={pickup ? "Pickup" : "Destination"} pinColor={pickup ? "#059669" : "#dc2626"} /> : null}
+      {rider ? <Marker coordinate={rider} title="Rider GPS" pinColor="#f59e0b" /> : null}
       <Marker coordinate={location} pinColor="#2563eb" />
     </MapView>
+    {line?.length ? <Pressable accessibilityRole="button" accessibilityLabel="Show full route"
+      style={[styles.center, { right: undefined, left: 10, bottom: undefined, top: 10 }]}
+      onPress={() => {
+        following.current = false;
+        map.current?.fitToCoordinates(line, { edgePadding: { top: 55, bottom: 65, left: 35, right: 35 }, animated: true });
+      }}>
+      <Text style={styles.centerText}>Overview</Text>
+    </Pressable> : null}
     <Pressable accessibilityRole="button" accessibilityLabel="Center map on shared location"
       onPress={center} style={styles.center}>
-      <Text style={styles.centerText}>Center map</Text>
+      <Text style={styles.centerText}>Center</Text>
     </Pressable>
   </View>;
 }

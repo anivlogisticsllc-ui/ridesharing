@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "expo-router";
 import { ActivityIndicator, Pressable, ScrollView, Text, View } from "react-native";
+import { RideMenu } from "../../components/RideMenu";
 import DriverActionButton from "../../components/DriverActionButton";
 import { beginDriverBooking } from "../../services/driverBookingFlow";
 import { apiRequest } from "../../services/api";
@@ -14,6 +15,7 @@ type DriverRide = {
   destinationCity: string;
   departureTime: string;
   status: string;
+  tripCompletedAt?: string | null;
   riderName: string | null;
   unreadCount: number;
   paymentType: string | null;
@@ -59,8 +61,19 @@ function Button({ title, onPress, disabled = false, green = false, secondary = f
 const card = { padding: 20, borderWidth: 1, borderColor: "#e5e7eb", borderRadius: 18, backgroundColor: "#ffffff", marginBottom: 12 };
 const heading = { fontSize: 21, fontWeight: "700" as const, color: "#111827", marginBottom: 12, marginTop: 22 };
 
+const day = new Intl.DateTimeFormat("en-US", {timeZone:"America/Los_Angeles",
+  year:"numeric",month:"2-digit",day:"2-digit"});
+const sections = ["Available", "Active", "Today", "History"] as const;
+
+function completion(ride: DriverRide) {
+  const time = Date.parse(ride.tripCompletedAt ?? "");
+  return Number.isFinite(time) ? time : 0;
+}
+
 export default function DriverDashboardScreen() {
   const router = useRouter();
+  const [section, setSection] = useState<typeof sections[number]>("Available");
+  const list = useRef<ScrollView>(null);
   const [accepted, setAccepted] = useState<DriverRide[]>([]);
   const [completed, setCompleted] = useState<DriverRide[]>([]);
   const [available, setAvailable] = useState<AvailableRide[]>([]);
@@ -90,7 +103,7 @@ export default function DriverDashboardScreen() {
         if (cancelled) return;
         if (activityResult.status === "fulfilled" && activityResult.value.ok) {
           setAccepted(activityResult.value.accepted);
-          setCompleted(activityResult.value.completed);
+          setCompleted([...activityResult.value.completed].sort((a,b)=>completion(b)-completion(a)));
           setError(null);
         } else {
           setError(activityResult.status === "rejected"
@@ -158,7 +171,9 @@ export default function DriverDashboardScreen() {
       <Text style={{ fontSize: 17, fontWeight: "700", color: "#111827" }}>{ride.originCity} → {ride.destinationCity}</Text>
       <Text style={{ marginTop: 8 }}>Rider: {ride.riderName ?? "Not available"}</Text>
       <Text style={{ marginTop: 4 }}>Status: {ride.status}</Text>
-      <Text style={{ marginTop: 4 }}>Departure: {new Date(ride.departureTime).toLocaleString()}</Text>
+      {ride.status==="COMPLETED" ? <Text style={{marginTop:4}}>Completed: {completion(ride)
+        ? new Date(completion(ride)).toLocaleString("en-US",{timeZone:"America/Los_Angeles"})+" PT"
+        : "Time unavailable"}</Text> : <Text style={{ marginTop: 4 }}>Departure: {new Date(ride.departureTime).toLocaleString()}</Text>}
       <Text style={{ marginTop: 4 }}>Payment: {ride.paymentType ?? "Not available"}</Text>
       <Text style={{ marginTop: 4 }}>{ride.status === "IN_ROUTE" ? "Estimated meter fare" : "Ride fare"}: {money(ride.fareCents)}</Text>
       {ride.meter ? <>
@@ -171,18 +186,37 @@ export default function DriverDashboardScreen() {
     </View>;
   }
 
-  return <ScrollView style={{ flex: 1, backgroundColor: "#f9fafb" }} contentContainerStyle={{ padding: 20, paddingTop: 32, paddingBottom: 48 }}>
-    <Text style={{ fontSize: 28, fontWeight: "800", color: "#111827" }}>Driver dashboard</Text>
-    <Text style={{ marginTop: 8, color: "#6b7280" }}>Book rides, manage your active trip, and review completed rides.</Text>
+  const todayKey = day.format(new Date());
+  const today = completed.filter(r=>completion(r)>0 && day.format(completion(r))===todayKey);
+  const rows = section==="Today" ? today : completed;
+  return <>
+    <RideMenu role="driver"
+      alerts={accepted.filter(r=>r.unreadCount>0).map(r=>({
+        rideId:r.rideId,count:r.unreadCount,label:r.riderName || "Rider message"
+      }))}
+      items={sections.map(label=>({label,selected:section===label,select:()=>{
+      setSection(label);
+      list.current?.scrollTo({y:0,animated:false});
+    }}))} />
+    <ScrollView ref={list} style={{flex:1,backgroundColor:"#f9fafb"}} contentContainerStyle={{padding:16,paddingBottom:48}}>
+    {section!=="Active" && accepted.length>0 && <Button green title={accepted.some(r=>r.status==="IN_ROUTE")
+      ? "Return to running meter" : "My accepted rides ("+accepted.length+")"} onPress={()=>{
+        const live=accepted.find(r=>r.status==="IN_ROUTE");
+        if(live) openRide(live.rideId);
+        else setSection("Active");
+      }} />}
     <Button secondary compact title="Refresh rides" onPress={() => setRefreshKey((value) => value + 1)} />
     {loading ? <ActivityIndicator style={{ marginTop: 16 }} size="large" /> : null}
     {error ? <Text style={{ color: "#b91c1c", marginTop: 12 }}>{error}</Text> : null}
     {actionError ? <Text style={{ color: "#b91c1c", marginTop: 12 }}>{actionError}</Text> : null}
 
+    {section==="Active" && <>
     <Text style={heading}>Active rides</Text>
     {!loading && !error && accepted.length === 0 ? <Text style={{ color: "#6b7280" }}>No active rides assigned.</Text> : null}
     {accepted.map(rideCard)}
+    </>}
 
+    {section==="Available" && <>
     <Text style={heading}>Available rides</Text>
     {availableError ? <Text style={{ color: "#b91c1c", marginBottom: 12 }}>{availableError}</Text> : null}
     {!loading && !availableError && available.length === 0 ? <Text style={{ color: "#6b7280" }}>No open ride requests available.</Text> : null}
@@ -197,8 +231,13 @@ export default function DriverDashboardScreen() {
       <Button compact loading={busyRide === ride.rideId} title={busyRide === ride.rideId ? "Booking..." : "Book Ride"} disabled={busyRide !== null} onPress={() => void rideAction(ride.rideId, "book-ride")} />
     </View>)}
 
-    <Text style={heading}>Completed rides</Text>
-    {!loading && !error && completed.length === 0 ? <Text style={{ color: "#6b7280" }}>No completed rides found.</Text> : null}
-    {completed.map(rideCard)}
-  </ScrollView>;
+    </>}
+    {(section==="Today" || section==="History") && <>
+      <Text style={heading}>{section==="Today" ? "Rides completed today · PT" : "Recent ride history"}</Text>
+      {section==="History" && <Text style={{color:"#475569",marginBottom:12}}>Up to 20 recent completions, newest first.</Text>}
+      {!loading && !error && !rows.length && <Text>{section==="Today" ? "No rides completed today." : "No recent rides."}</Text>}
+      {rows.map(rideCard)}
+    </>}
+  </ScrollView>
+  </>;
 }

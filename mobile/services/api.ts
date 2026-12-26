@@ -5,6 +5,7 @@ const API_BASE_URL = RAW_API_BASE_URL.replace(/\/$/, "");
 type ApiOptions = {
   method?: "GET" | "POST" | "PATCH" | "DELETE";
   body?: unknown;
+  signal?: AbortSignal;
   token?: string | null;
 };
 
@@ -28,6 +29,7 @@ export async function apiRequest<T>(
   }
 
   const res = await fetch(url, {
+    signal: options.signal,
     method: options.method ?? "GET",
     headers,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,

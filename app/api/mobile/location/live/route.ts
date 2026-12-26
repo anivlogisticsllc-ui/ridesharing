@@ -12,7 +12,7 @@ const LAST_KNOWN_AGE_MS = 120_000;
 const corsHeaders = {
   "Access-Control-Allow-Origin": "http://localhost:8081",
   "Access-Control-Allow-Credentials": "true",
-  "Access-Control-Allow-Methods": "GET,OPTIONS",
+  "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
   "Cache-Control": "no-store, max-age=0",
 };
@@ -28,7 +28,7 @@ type LivePosition = {
 };
 type ApiResponse =
   | { ok: true; rideId: string; rideStatus: RideStatus; trackingActive: boolean;
-      locations: LivePosition[]; lastKnownLocations: LivePosition[] }
+      nativeGps?: boolean; route?: unknown; locations: LivePosition[]; lastKnownLocations: LivePosition[] }
   | { ok: false; error: string };
 function respond(body: ApiResponse, status = 200) {
   return NextResponse.json(body, { status, headers: corsHeaders });
@@ -99,9 +99,55 @@ export async function GET(req: NextRequest) {
       // Compatibility: stale coordinates never enter the existing live array.
       else if (age <= LAST_KNOWN_AGE_MS) lastKnownLocations.push(point);
     }
-    return respond({ ok: true, rideId, rideStatus: ride.status, trackingActive: true, locations, lastKnownLocations });
+    // Share only with the assigned parties during the metered trip.
+    const saved = (isDriver || isRider) && ride.status === RideStatus.IN_ROUTE && location && "sharedRoute" in location
+      ? location.sharedRoute as { nativeGps?:boolean; revision?: string; expires?: number } | null : null;
+    const route = saved && !!saved.nativeGps === !!location?.nativeGps && saved.expires && saved.expires > Date.now()
+      ? (saved.revision === req.nextUrl.searchParams.get("revision") ? undefined : saved) : null;
+    return respond({ ok: true, rideId, rideStatus: ride.status, trackingActive: true, locations, lastKnownLocations, route, nativeGps: location?.nativeGps === true });
   } catch (error) {
     console.error("[mobile/location/live] error:", error);
     return respond({ ok: false, error: "Failed to retrieve live locations." }, 500);
+  }
+}
+
+// Independent of GPS updates. This endpoint never advances recordedAt or the meter.
+export async function POST(req: NextRequest) {
+  const fail = (status: number) => respond({ ok:false, error:"Cannot share this route." }, status);
+  try {
+    if (req.headers.get("content-type")?.split(";")[0].trim() !== "application/json") return fail(415);
+    const user = await authenticate(req);
+    if (!user || user.role !== UserRole.DRIVER) return fail(403);
+    if (Number(req.headers.get("content-length")) > 100000) return fail(413);
+    const raw = await req.text();
+    if (raw.length > 100000) return fail(413);
+    const body = JSON.parse(raw) as Record<string,unknown>;
+    if (!body || typeof body !== "object") return fail(400);
+    const { rideId, points, distance, duration, updated, selectedAt } = body;
+    const now = Date.now();
+    if (typeof rideId !== "string" || !rideId || rideId.length > 128 ||
+        typeof updated !== "number" || !Number.isSafeInteger(updated) || now-updated > 180000 || updated > now+30000 ||
+        typeof selectedAt !== "number" || !Number.isSafeInteger(selectedAt) || selectedAt < updated || selectedAt > now+30000 ||
+        typeof distance !== "number" || !(distance >= 0 && distance <= 10000000) ||
+        typeof duration !== "number" || !(duration >= 0 && duration <= 604800) ||
+        !Array.isArray(points) || points.length < 2 || points.length > 2000 ||
+        !points.every(p => Array.isArray(p) && p.length === 2 && Number.isFinite(p[0]) &&
+          Number.isFinite(p[1]) && Math.abs(p[0]) <= 180 && Math.abs(p[1]) <= 90)) return fail(400);
+    const nativeGps = body.nativeGps === true && req.headers.get("authorization")?.startsWith("Bearer ") === true;
+    const revision = crypto.randomUUID();
+    const expires = Math.min(now,updated) + 180000;
+    const payload = JSON.stringify({ nativeGps, points, distance, duration, updated, selectedAt, revision, expires });
+    // Reject late selections and writes from another driver. Never create a location from a route.
+    const count = await prisma.$executeRaw`
+      UPDATE "VehicleLiveLocation" AS v SET "sharedRoute" = ${payload}::jsonb
+      FROM "Ride" AS r WHERE v."rideId" = r."id" AND r."id" = ${rideId}
+        AND r."driverId" = ${user.userId} AND r."status" = 'IN_ROUTE'
+        AND v."nativeGps" = ${nativeGps}
+        AND (v."sharedRoute" IS NULL OR v."sharedRoute"->>'nativeGps' IS DISTINCT FROM ${String(nativeGps)} OR (v."sharedRoute"->>'selectedAt')::bigint <= ${selectedAt}::bigint)
+    `;
+    if (!count) return fail(409);
+    return NextResponse.json({ ok:true }, { headers:corsHeaders });
+  } catch (error) {
+    return fail(error instanceof SyntaxError ? 400 : 500);
   }
 }

@@ -1,0 +1,212 @@
+import { getAuthToken } from "../services/auth";
+import { apiRequest } from "../services/api";
+import { useEffect, useMemo, useRef, useState } from "react";
+import * as Speech from "expo-speech";
+import { Pressable, Text, View, Platform, useWindowDimensions } from "react-native";
+import VehicleTrackingMap from "./VehicleTrackingMap";
+import { progress, type Step } from "./routeProgress";
+
+type Point = { latitude: number; longitude: number };
+type Fix = Point & { at: number; accuracy: number | null };
+export type Mirror = {trip?:string; points:[number,number][]; duration:number; distance:number; revision:string; expires:number; updated:number};
+type Incident = {type:string; description?:string; closed?:boolean; start_time?:string; end_time?:string};
+type Route = {
+  distance: number; duration: number;
+  geometry: { coordinates: [number, number][] };
+  legs: { steps: (Step & { voiceInstructions?: {distanceAlongGeometry:number; announcement:string}[] })[]; incidents?:Incident[] }[];
+};
+const token = process.env.EXPO_PUBLIC_MAPBOX_ACCESS_TOKEN?.trim();
+function valid(r: Route) {
+  const points = r?.geometry?.coordinates;
+  const steps = r?.legs?.[0]?.steps;
+  return Number.isFinite(r?.duration) && r.duration >= 0 && Number.isFinite(r.distance) && r.distance >= 0 &&
+    Array.isArray(points) && points.length > 1 && points.every(p => Array.isArray(p) &&
+      Number.isFinite(p[0]) && Number.isFinite(p[1]) && Math.abs(p[0]) <= 180 && Math.abs(p[1]) <= 90) &&
+    Array.isArray(steps) && steps.every(s => typeof s?.maneuver?.instruction === "string");
+}
+function minutes(r: {duration:number}) { return Math.ceil(r.duration / 60); }
+
+export default function DriverRoute({ rideId, pickup, lat, lng, fix, shared, mirror, phoneActive }: {
+  mirror:Mirror|null; phoneActive:boolean;
+  rideId: string; pickup: boolean; lat?: number; lng?: number; fix: Fix | null; shared: Point | null;
+}) {
+  const end = useMemo(() => typeof lat === "number" && typeof lng === "number" &&
+    Math.abs(lat) <= 90 && Math.abs(lng) <= 180 && (lat || lng)
+    ? { latitude: lat, longitude: lng } : null, [lat, lng]);
+  const [routes, setRoutes] = useState<Route[]>([]);
+  const [choice, choose] = useState(0);
+  const [expanded, expand] = useState(false);
+  const [message, setMessage] = useState("");
+  const [updated, setUpdated] = useState(0);
+  const [retry, refresh] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const request = useRef<AbortController | null>(null);
+  const last = useRef(0);
+  const manual = useRef(0);
+  const misses = useRef(0);
+  const stamp = useRef(0);
+  const {height} = useWindowDimensions();
+  const [voice, setVoice] = useState(Platform.OS !== "web");
+  const [voiceError,setVoiceError] = useState(false);
+  const spoken = useRef(new Map<string,number>());
+  const route = phoneActive ? undefined : routes[choice];
+  const [shareFailed, setShareFailed] = useState(false);
+  useEffect(() => {
+    setShareFailed(false);
+    if (pickup || !route || !updated) return;
+    const { distance, duration, geometry } = route;
+    const coords = geometry.coordinates;
+    const size = Math.min(2000, coords.length);
+    const points = Array.from({length:size}, (_,i) =>
+      coords[Math.round(i*(coords.length-1)/(size-1))].map(v => Number(v.toFixed(6))));
+    const body = { rideId, nativeGps:Platform.OS !== "web", updated, selectedAt: Math.max(Date.now(),updated), points, distance, duration };
+    let closed = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function publish(attempt: number) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 12000);
+      try {
+        const token = await getAuthToken();
+        if (closed || !token) return;
+        await apiRequest("/api/mobile/location/live", { token, method:"POST", signal:controller.signal, body });
+      } catch {
+        if (closed) return;
+        if (attempt < 3) timer = setTimeout(() => void publish(attempt+1), 3000*(attempt+1));
+        else setShareFailed(true);
+      } finally { clearTimeout(timeout); }
+    }
+    void publish(0);
+    return () => { closed = true; clearTimeout(timer); };
+  }, [rideId, pickup, route, updated]);
+  const fallback = !pickup && (!fix || !route) ? mirror : null;
+  const line = useMemo(() => (fallback?.points ?? route?.geometry.coordinates)?.map(([longitude, latitude]) =>
+    ({ latitude, longitude })), [route,fallback]);
+  const steps = route?.legs[0]?.steps;
+  const match = useMemo(() => fix && steps && fix.accuracy != null && fix.accuracy <= 40
+    ? progress([fix.longitude, fix.latitude], steps) : null, [fix, steps]);
+  const next = steps && match && match.gap <= 50 ? steps[match.index + 1] : null;
+
+  // The parent keys this component by trip, phase and target. Cancel on every change.
+  useEffect(() => () => {
+    request.current?.abort();
+    request.current = null;
+    last.current = 0;
+  }, []);
+  useEffect(() => {
+    if (!fix || !end || !token?.startsWith("pk.") || request.current) return;
+    const now = Date.now();
+    if (now - fix.at > 15000 || fix.at > now + 5000) return;
+    if (stamp.current !== fix.at) {
+      stamp.current = fix.at;
+      misses.current = match && Number.isFinite(match.gap) && match.gap > 65 ? misses.current + 1 : 0;
+    }
+    const forced = retry !== manual.current;
+    const offRoute = misses.current >= 2;
+    if (!forced && now - last.current < (offRoute ? 30000 : 120000)) return;
+    manual.current = retry;
+    last.current = now;
+    misses.current = 0;
+    const ctl = new AbortController();
+    request.current = ctl;
+    const timeout = setTimeout(() => ctl.abort(), 12000);
+    setBusy(true);
+    setMessage(offRoute ? "Off route. Recalculating…" : "Checking traffic…");
+    const url = "https://api.mapbox.com/directions/v5/mapbox/driving-traffic/" +
+      fix.longitude + "," + fix.latitude + ";" + end.longitude + "," + end.latitude +
+      "?alternatives=true&steps=true&voice_instructions=true&voice_units=imperial&language=en&geometries=geojson&overview=full&access_token=" + encodeURIComponent(token);
+    void (async () => {
+      try {
+        const res = await fetch(url, { signal: ctl.signal });
+        if (!res.ok) throw Error();
+        const data = await res.json() as { routes?: Route[] };
+        const list = Array.isArray(data.routes) ? data.routes.filter(valid).sort((a,b) => a.duration-b.duration) : [];
+        if (!list.length) throw Error();
+        if (request.current !== ctl) return;
+        setRoutes(list);
+        choose(0);
+        setUpdated(Date.now());
+        setMessage("");
+      } catch {
+        if (request.current === ctl) {
+          setRoutes([]);
+          setMessage("Directions unavailable. Check your connection and Mapbox settings, then retry.");
+        }
+      } finally {
+        clearTimeout(timeout);
+        if (request.current === ctl) { request.current = null; setBusy(false); }
+      }
+    })();
+  }, [end, fix, match, retry]);
+
+  const status = !end ? "Booked coordinates unavailable. Check the demo API deployment."
+    : !token?.startsWith("pk.") ? "Set EXPO_PUBLIC_MAPBOX_ACCESS_TOKEN and restart Expo."
+    : !fix ? "Waiting for fresh vehicle GPS…" : message;
+  const incident = route?.legs[0]?.incidents?.find(i => i &&
+    (i.closed || ["road_closure","road_hazard","disabled_vehicle","accident","lane_restriction","construction"].includes(i.type)) &&
+    !(Date.parse(i.start_time ?? "") > Date.now()) && !(Date.parse(i.end_time ?? "") <= Date.now()));
+  const hazard = incident ? (incident.closed ? "Road closure" : incident.type.replace(/_/g," ")) +
+    (incident.description ? " · "+incident.description : "") : "";
+  const trusted = !!fix && !!match && match.gap <= 50 && !busy && !pickup && !phoneActive;
+  const cue = trusted && match ? steps?.[match.index]?.voiceInstructions
+    ?.filter(v => Number.isFinite(v.distanceAlongGeometry) && v.distanceAlongGeometry >= match.ahead &&
+      v.distanceAlongGeometry - match.ahead < 65 && typeof v.announcement === "string")
+    .sort((a,b)=>a.distanceAlongGeometry-b.distanceAlongGeometry)[0]?.announcement : undefined;
+  useEffect(() => {
+    if (!voice || !trusted) return;
+    const now = Date.now();
+    const phrases = [cue, hazard ? "Reported on route: "+hazard : ""].filter((t):t is string =>
+      !!t && now-(spoken.current.get(t) ?? 0)>90000);
+    if (!phrases.length || !fix || Date.now()-fix.at > 15000) return;
+    phrases.forEach(t => spoken.current.set(t,now));
+    Speech.speak(phrases.join(". "), {language:"en-US",onError:()=>setVoiceError(true)});
+  },[voice,trusted,cue,hazard,fix]);
+  useEffect(() => () => { if (voice) void Speech.stop(); },[voice]);
+  const summary = fallback ?? (fix ? route : undefined);
+  const when = fallback?.updated ?? updated;
+  const instruction = trusted && next && match ?
+    (match.ahead < 160 ? Math.round(match.ahead * 3.28084)+" ft" : (match.ahead / 1609.344).toFixed(1)+" mi")+" · "+next.maneuver.instruction :
+    phoneActive ? "Phone GPS · Shared view" : status || (!route ? "Checking route…" :
+      !match || match.gap > 50 ? "Checking route position…" : "Route to destination");
+  return <>
+    {!pickup && <View style={{backgroundColor:"#10233e",padding:12,gap:5}}>
+      <View style={{flexDirection:"row",alignItems:"center",gap:8}}>
+        <Text style={{color:"white",fontSize:19,fontWeight:"700",flex:1}}>{instruction}</Text>
+        {!phoneActive && <Pressable accessibilityRole="button" onPress={()=>{
+          setVoiceError(false); setVoice(!voice);
+          if (!voice) Speech.speak("Voice guidance on",{onError:()=>setVoiceError(true)});
+        }} style={{padding:12,backgroundColor:"#234771",borderRadius:12}}>
+          <Text style={{color:"white"}}>{voice ? "Mute" : "Voice on"}</Text>
+        </Pressable>}
+      </View>
+      {voiceError && <Text style={{color:"#fde68a"}}>Voice unavailable</Text>}
+      {!!hazard && fix && <Text style={{color:"#fde68a",fontWeight:"700"}}>Reported on route · {hazard}</Text>}
+    </View>}
+    <VehicleTrackingMap location={fix ?? shared} height={pickup ? 280 : Math.round(height*0.8)}
+      line={line} target={end} pickup={pickup} rider={pickup && fix ? shared : null} />
+    <View style={{ marginTop: 6, backgroundColor: "#eef2ff", borderRadius: 12, padding: 12, gap: 8 }}>
+      <Text style={{ fontWeight: "700" }}>{pickup ? "Route to booked pickup" : "Route to destination"}</Text>
+      {shareFailed ? <Text>Route sharing unavailable. Refresh route to retry.</Text> : null}
+      {status && pickup ? <Text>{status}</Text> : null}
+      {summary && <Text>{minutes(summary)} min · {(summary.distance / 1609.344).toFixed(1)} mi · ETA {new Date(when + summary.duration * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</Text>}
+      {fallback && <Text>Shared route · Updated {new Date(when).toLocaleTimeString()}</Text>}
+      {route && fix ? <>
+        {pickup && next && match && !busy && <Text>{next.maneuver.instruction}</Text>}
+        {routes.length > 1 ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+          {routes.map((r,i) => <Pressable key={i} accessibilityRole="button" accessibilityState={{selected:i===choice}}
+            disabled={busy} onPress={() => { choose(i); misses.current = 0; }} style={{ padding: 10, borderRadius: 12, backgroundColor: choice===i ? "#3730a3" : "white" }}>
+            <Text style={{color: choice===i ? "white" : "#111827"}}>{i ? "Option "+(i+1) : "Fastest"} · {minutes(r)} min</Text>
+          </Pressable>)}
+        </View> : null}
+        {steps?.length ? <Pressable accessibilityRole="button" onPress={() => expand(!expanded)} style={{ paddingVertical: 8 }}>
+          <Text style={{ color: "#1d4ed8" }}>{expanded ? "Hide directions" : "Turn-by-turn directions"}</Text>
+        </Pressable> : null}
+        {expanded && steps?.map((s,i) => <Text key={i}>{i+1}. {s.maneuver.instruction}</Text>)}
+        <Text style={{fontSize:12}}>Mapbox · Updated {new Date(updated).toLocaleTimeString()}. Refresh selects the fastest route.</Text>
+      </> : null}
+      {end && fix && token?.startsWith("pk.") ? <Pressable accessibilityRole="button" disabled={busy} onPress={() => refresh(n => n+1)} style={{ paddingVertical: 8 }}>
+        <Text style={{ color: "#1d4ed8" }}>Refresh route</Text>
+      </Pressable> : null}
+      <Text style={{fontSize:12}}>{pickup ? (fix ? "Blue vehicle · Green pickup · Orange rider GPS" : "Blue rider GPS · Green pickup") : "Blue vehicle · Red destination"} · Route estimates do not affect the meter.</Text>
+    </View>
+  </>;
+}

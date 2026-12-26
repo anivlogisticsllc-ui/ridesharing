@@ -11,6 +11,7 @@
     "expo-location": "~57.0.24",
     "expo-router": "~57.0.32",
     "expo-secure-store": "~57.0.4",
+    "expo-speech": "~57.0.3",
     "expo-status-bar": "~57.0.1",
     "mapbox-gl": "^3.35.0",
     "react": "19.2.3",

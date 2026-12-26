@@ -141,7 +141,8 @@ export function TripMeter({
   }
 
   async function handleCompleteClick() {
-    if (isSubmitting || !isActive || !meterUrl) return;
+    if (isSubmitting || completingRef.current || !isActive || !meterUrl) return;
+    if (!window.confirm("Stop the meter and complete this ride?")) return;
     try {
       completingRef.current = true;
       setIsSubmitting(true);
@@ -167,6 +168,23 @@ export function TripMeter({
       setIsSubmitting(false);
     }
   }
+
+  if (isActive) return (
+    <div className="rounded-xl bg-slate-900 p-3 text-white shadow-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div className="text-xs font-semibold text-emerald-200">Meter running · {paymentType}{showCash ? discountLabel(cashDiscountBps) : ""}</div>
+          <div className="font-semibold tabular-nums">{meter ? formatDuration(elapsedSeconds)+" · "+distanceMiles.toFixed(2)+" mi · "+formatMoney(displayedFareCents) : "Updating…"}</div>
+        </div>
+        <button type="button" onClick={handleCompleteClick} disabled={isSubmitting || !meter || !!meterError}
+          className="min-h-11 rounded-xl bg-rose-700 px-4 py-2 font-semibold text-white disabled:opacity-60">
+          {isSubmitting ? "Completing…" : "Stop meter"}
+        </button>
+      </div>
+      {meterError && <div role="alert" className="text-sm text-rose-200">{meterError}</div>}
+      {showCash && <div className="text-xs">Cash discount applies at completion.</div>}
+    </div>
+  );
 
   const cardStyle: React.CSSProperties = {
     flex: 1, padding: 8, borderRadius: 6,
@@ -208,11 +226,6 @@ export function TripMeter({
           <button type="button" onClick={handleStartClick} disabled={isSubmitting} style={{ flex: 1, padding: "8px 12px", borderRadius: 6, border: "none", background: "#16a34a", color: "#fff", fontSize: 14, fontWeight: 600, cursor: isSubmitting ? "default" : "pointer" }}>
             {isSubmitting ? "Starting…" : "Start trip / Start meter"}
           </button>}
-        {isActive &&
-          <button type="button" onClick={handleCompleteClick} disabled={isSubmitting || !meter || !!meterError} style={{ flex: 1, padding: "8px 12px", borderRadius: 6, border: "none", background: "#2563eb", color: "#fff", fontSize: 14, fontWeight: 600, cursor: isSubmitting ? "default" : "pointer", opacity: !meter || meterError ? 0.55 : 1 }}>
-            {isSubmitting ? "Completing…" : "Complete ride"}
-          </button>}
-        {isActive && <span style={{ fontSize: 11, color: "#166534", background: "#dcfce7", borderRadius: 999, padding: "4px 8px" }}>● Meter running</span>}
         {isCompleted && <span style={{ fontSize: 11, color: "#374151", background: "#e5e7eb", borderRadius: 999, padding: "4px 8px" }}>Trip completed</span>}
       </div>
     </div>

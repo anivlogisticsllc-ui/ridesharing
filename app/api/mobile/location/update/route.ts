@@ -22,6 +22,7 @@ const corsHeaders = {
 };
 
 type RequestBody = {
+  nativeGps?: unknown;
   rideId?: unknown;
   source?: unknown;
   latitude?: unknown;
@@ -122,6 +123,7 @@ async function updateVehicleLocationAndMeter(input: {
   heading: number | null;
   speed: number | null;
   recordedAt: Date;
+  nativeGps: boolean;
 }): Promise<Array<{ id: string }>> {
   const {
     rideId,
@@ -131,6 +133,7 @@ async function updateVehicleLocationAndMeter(input: {
     heading,
     speed,
     recordedAt,
+    nativeGps,
   } = input;
 
   return prisma.$transaction(
@@ -161,13 +164,13 @@ async function updateVehicleLocationAndMeter(input: {
           INSERT INTO "VehicleLiveLocation" (
             "id", "rideId", "latitude", "longitude",
             "accuracyMeters", "headingDegrees", "speedMetersSec",
-            "recordedAt", "updatedAt"
+            "recordedAt", "updatedAt", "nativeGps"
           )
           VALUES (
             'loc_' || md5(random()::text || clock_timestamp()::text),
             ${rideId}, ${latitude}, ${longitude},
             ${accuracy}, ${heading}, ${speed},
-            ${recordedAt}, NOW()
+            ${recordedAt}, NOW(), ${nativeGps}
           )
           ON CONFLICT ("rideId") DO UPDATE SET
             "latitude" = EXCLUDED."latitude",
@@ -176,7 +179,10 @@ async function updateVehicleLocationAndMeter(input: {
             "headingDegrees" = EXCLUDED."headingDegrees",
             "speedMetersSec" = EXCLUDED."speedMetersSec",
             "recordedAt" = EXCLUDED."recordedAt",
-            "updatedAt" = NOW()
+            "updatedAt" = NOW(),
+              "nativeGps" = EXCLUDED."nativeGps"
+            WHERE (EXCLUDED."nativeGps" OR NOT "VehicleLiveLocation"."nativeGps")
+              AND EXCLUDED."recordedAt" >= "VehicleLiveLocation"."recordedAt"
           RETURNING "id", "rideId"
         ),
         history_write AS (
@@ -293,6 +299,9 @@ export async function POST(req: NextRequest) {
       return respond({ ok: false, error: permission.error }, permission.status);
     }
 
+    // Expo web is a browser, even with a mobile login. Only the authenticated
+    // native client requests priority. This is coordination, not attestation.
+    const nativeGps = body.nativeGps === true && req.headers.get("authorization")?.startsWith("Bearer ") === true;
     const recordedAt = new Date();
 
     // The Ride row lock makes the status check and GPS writes atomic
@@ -312,12 +321,12 @@ export async function POST(req: NextRequest) {
             INSERT INTO "RiderLiveLocation" (
               "id", "rideId", "latitude", "longitude",
               "accuracyMeters", "headingDegrees", "speedMetersSec",
-              "recordedAt", "updatedAt"
+              "recordedAt", "updatedAt", "nativeGps"
             )
             SELECT
               'loc_' || md5(random()::text || clock_timestamp()::text),
               er."id", ${latitude}, ${longitude}, ${accuracy},
-              ${heading}, ${speed}, ${recordedAt}, NOW()
+              ${heading}, ${speed}, ${recordedAt}, NOW(), ${nativeGps}
             FROM eligible_ride AS er
             ON CONFLICT ("rideId") DO UPDATE SET
               "latitude" = EXCLUDED."latitude",
@@ -326,7 +335,10 @@ export async function POST(req: NextRequest) {
               "headingDegrees" = EXCLUDED."headingDegrees",
               "speedMetersSec" = EXCLUDED."speedMetersSec",
               "recordedAt" = EXCLUDED."recordedAt",
-              "updatedAt" = NOW()
+              "updatedAt" = NOW(),
+              "nativeGps" = EXCLUDED."nativeGps"
+            WHERE (EXCLUDED."nativeGps" OR NOT "RiderLiveLocation"."nativeGps" OR "RiderLiveLocation"."recordedAt" < NOW() - INTERVAL '30 seconds')
+              AND EXCLUDED."recordedAt" >= "RiderLiveLocation"."recordedAt"
             RETURNING "id", "rideId"
           ),
           history_write AS (
@@ -354,10 +366,16 @@ export async function POST(req: NextRequest) {
           accuracy,
           heading,
           speed,
+          nativeGps,
           recordedAt,
         });
 
     if (updatedRows.length === 0) {
+      const existing = source === LocationSource.RIDER
+        ? await prisma.riderLiveLocation.findUnique({where:{rideId:cleanRideId},select:{recordedAt:true}})
+        : await prisma.vehicleLiveLocation.findUnique({where:{rideId:cleanRideId},select:{recordedAt:true}});
+      if (existing) return NextResponse.json({ok:true, ignored:true, rideId:cleanRideId, source,
+        recordedAt:existing.recordedAt.toISOString()}, {headers:corsHeaders});
       return respond({ ok: false, error: "Location sharing has stopped." }, 409);
     }
 

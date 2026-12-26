@@ -1,9 +1,11 @@
 //mobile/app/driver/trip/[rideId].tsx
 
+import { SafeAreaView } from "react-native-safe-area-context";
 import { useEffect, useRef, useState } from "react";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import {
   ActivityIndicator,
+  Platform,
   Pressable,
   ScrollView,
   Text,
@@ -15,7 +17,7 @@ import { getAuthToken } from "../../../services/auth";
 import { onVehicleFix, startVehicleLiveLocation, stopVehicleLiveLocation } from "../../../services/liveLocation";
 import DriverBookingChatModal from "../../../components/DriverBookingChatModal";
 import DriverActionButton from "../../../components/DriverActionButton";
-import VehicleTrackingMap from "../../../components/VehicleTrackingMap";
+import DriverRoute, { type Mirror } from "../../../components/DriverRoute";
 
 // Show a GPS warning only after this long without a fresh position.
 const GPS_WARNING_DELAY_MS = 60_000;
@@ -44,6 +46,10 @@ type DriverRide = {
   rideId: string;
   originCity: string;
   destinationCity: string;
+  originLat?: number;
+  originLng?: number;
+  destinationLat?: number;
+  destinationLng?: number;
   departureTime: string;
   status: string;
   riderName: string | null;
@@ -85,6 +91,8 @@ type LiveLocationResponse =
       rideId: string;
       rideStatus: string;
       trackingActive: boolean;
+      nativeGps?: boolean;
+      route?: Mirror | null;
       locations: LocationPoint[];
       lastKnownLocations?: LocationPoint[];
     }
@@ -193,7 +201,7 @@ export default function DriverTripDetailsScreen() {
         { token, method: "POST", body: { rideId: targetRideId } }
       );
       if (!result.ok) throw new Error(result.error);
-      if (action === "complete-ride") stopVehicleLiveLocation();
+      if (action === "complete-ride") { setFinishedId(targetRideId); stopVehicleLiveLocation(); }
       setRefreshKey((value) => value + 1);
     } catch (error) {
       setActionError(error instanceof Error ? error.message : "Unable to update ride. Please retry.");
@@ -208,7 +216,7 @@ export default function DriverTripDetailsScreen() {
   const [ride, setRide] = useState<DriverRide | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [mapPosition, setMapPosition] = useState<Position | null>(null);
+  const [mapPosition, setMapPosition] = useState<(Position & { trip: string; source: LocationSource }) | null>(null);
   const [locationMessage, setLocationMessage] = useState<string | null>(
     null
   );
@@ -325,10 +333,19 @@ export default function DriverTripDetailsScreen() {
         ? "VEHICLE"
         : null;
 
-  const [localFix, setLocalFix] = useState<(Position & { trip: string; at: number }) | null>(null);
+  const [mirror,setMirror] = useState<Mirror | null>(null);
+  const [phoneActive,setPhoneActive] = useState(false);
+  const [confirmStop,setConfirmStop] = useState(false);
+  const [finishedId,setFinishedId] = useState("");
+  useEffect(()=>{ setConfirmStop(false); },[rideId,isLive]);
+  const tripScroll = useRef<ScrollView>(null);
+  useEffect(() => {
+    if (isLive) tripScroll.current?.scrollTo({y:0,animated:false});
+  }, [isLive,rideId]);
+  const [localFix, setLocalFix] = useState<(Position & { trip: string; at: number; accuracy: number | null }) | null>(null);
   useEffect(() => {
     setLocalFix(null);
-    if (!rideId || desiredSource !== "VEHICLE") return;
+    if (!rideId || !desiredSource) return;
     let expiry: ReturnType<typeof setTimeout> | undefined;
     let latest = 0;
     const unsubscribe = onVehicleFix((trip, fix) => {
@@ -344,6 +361,9 @@ export default function DriverTripDetailsScreen() {
   useEffect(() => {
     setMapPosition(null);
     setLocationMessage(null);
+    setMirror(null);
+    setPhoneActive(false);
+    let revision = "";
 
     if (!rideId || !trackingActive || !desiredSource) return;
 
@@ -370,7 +390,7 @@ export default function DriverTripDetailsScreen() {
         }
 
         const response = await apiRequest<LiveLocationResponse>(
-          `/api/mobile/location/live?rideId=${encodeURIComponent(rideId)}`,
+          `/api/mobile/location/live?rideId=${encodeURIComponent(rideId)}&revision=${encodeURIComponent(revision)}`,
           { token }
         );
 
@@ -399,6 +419,11 @@ export default function DriverTripDetailsScreen() {
           return;
         }
 
+        setPhoneActive(responseSource === "VEHICLE" && response.nativeGps === true && Platform.OS === "web");
+        if (response.route !== undefined) {
+          revision = response.route?.revision ?? "";
+          setMirror(response.route ? {...response.route, trip:rideId} : null);
+        }
         const livePoint = response.locations.find((item) => item.source === desiredSource);
         const point = livePoint ?? response.lastKnownLocations?.find((item) => item.source === desiredSource);
 
@@ -408,10 +433,12 @@ export default function DriverTripDetailsScreen() {
           Number.isFinite(point.longitude)
         ) {
           setMapPosition((previous) =>
-            previous?.latitude === point.latitude &&
+            previous?.trip === rideId && previous.source === responseSource &&
+            previous.latitude === point.latitude &&
             previous?.longitude === point.longitude
               ? previous
               : {
+                  trip: rideId, source: responseSource,
                   latitude: point.latitude,
                   longitude: point.longitude,
                 }
@@ -419,7 +446,7 @@ export default function DriverTripDetailsScreen() {
 
           const timestamp = Date.parse(point.recordedAt);
           lastFixAt = Number.isFinite(timestamp) ? timestamp : null;
-          setLocationMessage(gpsWarningIsDue()
+          setLocationMessage(!livePoint || gpsWarningIsDue()
             ? "GPS signal unavailable. Showing last known location."
             : null);
         } else {
@@ -457,16 +484,40 @@ export default function DriverTripDetailsScreen() {
   return (
     <>
     <DriverBookingChatModal visible={chatOpen} conversationId={chatConversationId} prefill={chatPrefill} onClose={closeChat} />
-    <ScrollView
+    {isLive && <SafeAreaView edges={["top"]} style={{backgroundColor:"#10233e",paddingHorizontal:12,paddingVertical:8,gap:6}}>
+      <View style={{flexDirection:"row",alignItems:"center",gap:10}}>
+        <View style={{flex:1}}>
+          <Text style={{color:"#a7f3d0",fontWeight:"700"}}>{finishedId===rideId ? "Meter stopped" : "Meter running"}</Text>
+          <Text style={{color:"white",fontSize:16,fontWeight:"700"}}>{meter ?
+            formatDuration(meter.elapsedSeconds)+" · "+meter.distanceMiles.toFixed(2)+" mi · "+formatMoney(meter.fareCents)
+            : "Updating…"}</Text>
+        </View>
+        {!confirmStop && <Pressable accessibilityRole="button" disabled={actionBusy || finishedId===rideId}
+          onPress={()=>setConfirmStop(true)} style={{backgroundColor:"#be123c",borderRadius:12,minHeight:46,justifyContent:"center",paddingHorizontal:14}}>
+          <Text style={{fontWeight:"700",color:"white"}}>{actionBusy || finishedId===rideId ? "Finishing…" : "Stop meter"}</Text>
+        </Pressable>}
+      </View>
+      {confirmStop && <>
+        <Text style={{color:"white"}}>Stop the meter and complete this ride?</Text>
+        <View style={{flexDirection:"row",gap:8,flexWrap:"wrap"}}>
+          <DriverActionButton variant="secondary" compact title="Keep running" onPress={()=>setConfirmStop(false)} />
+          <DriverActionButton variant="complete" compact title="Complete ride" disabled={actionBusy || finishedId===rideId}
+            onPress={()=>{setConfirmStop(false);void performRideAction("complete-ride");}} />
+        </View>
+      </>}
+      {actionError && <Text accessibilityLiveRegion="polite" style={{color:"#fecaca"}}>{actionError}</Text>}
+    </SafeAreaView>}
+    <ScrollView ref={tripScroll}
       style={{ flex: 1, backgroundColor: "#f9fafb" }}
       contentContainerStyle={{
-        padding: 20,
-        paddingTop: 32,
+        padding: isLive ? 0 : 20,
+        paddingTop: isLive ? 4 : 32,
         paddingBottom: 48,
       }}
     >
+      {!isLive ? <>
       <Pressable
-        onPress={() => router.back()}
+        onPress={() => router.canGoBack() ? router.back() : router.replace("/driver")}
         style={{ marginBottom: 20 }}
       >
         <Text style={{ color: "#2563eb", fontSize: 16 }}>
@@ -497,7 +548,8 @@ export default function DriverTripDetailsScreen() {
         </View>
       ) : null}
 
-      {loading ? <ActivityIndicator size="large" /> : null}
+      </> : null}
+      {loading && !isLive ? <ActivityIndicator size="large" /> : null}
 
       {error ? (
         <Text style={{ color: "#b91c1c", marginBottom: 16 }}>
@@ -515,11 +567,11 @@ export default function DriverTripDetailsScreen() {
                 borderWidth: 1,
                 borderColor: "#e5e7eb",
                 borderRadius: 16,
-                padding: 14,
+                padding: isLive ? 0 : 14,
                 backgroundColor: "#ffffff",
               }}
             >
-              <Text
+              {!isLive && <Text
                 style={{
                   fontSize: 17,
                   fontWeight: "700",
@@ -528,17 +580,21 @@ export default function DriverTripDetailsScreen() {
                 }}
               >
                 {desiredSource === "RIDER"
-                  ? "Live rider location"
+                  ? "Vehicle and rider location"
                   : "Live vehicle location"}
-              </Text>
+              </Text>}
 
-              <VehicleTrackingMap
-                key={rideId + ":" + desiredSource}
-                location={desiredSource === "VEHICLE" && localFix?.trip === rideId &&
-                  Date.now() - localFix.at <= 15000
-                  ? { latitude: localFix.latitude, longitude: localFix.longitude }
-                  : mapPosition}
-                height={280}
+              <DriverRoute
+                mirror={isLive && mirror?.trip === rideId && mirror.expires > Date.now() ? mirror : null}
+                phoneActive={phoneActive}
+                rideId={rideId}
+                key={[rideId, desiredSource, currentRide.originLat, currentRide.originLng,
+                  currentRide.destinationLat, currentRide.destinationLng].join(":")}
+                pickup={isAccepted}
+                lat={isAccepted ? currentRide.originLat : currentRide.destinationLat}
+                lng={isAccepted ? currentRide.originLng : currentRide.destinationLng}
+                fix={!phoneActive && localFix && localFix.trip === rideId && Date.now() - localFix.at <= 15000 ? localFix : null}
+                shared={mapPosition && mapPosition.trip === rideId && mapPosition.source === desiredSource ? mapPosition : null}
               />
 
               {locationMessage ? (
@@ -555,7 +611,8 @@ export default function DriverTripDetailsScreen() {
             </View>
           ) : null}
 
-          {actionError ? <Text style={{ color: "#b91c1c", marginBottom: 12 }}>{actionError}</Text> : null}
+          {isLive && <Pressable onPress={() => router.canGoBack() ? router.back() : router.replace("/driver")} style={{padding:14}}><Text style={{color:"#1d4ed8"}}>← Back</Text></Pressable>}
+          {actionError && !isLive ? <Text style={{ color: "#b91c1c", marginBottom: 12 }}>{actionError}</Text> : null}
 
           {isAccepted || isLive || isCompleted ? (
             <View
@@ -710,15 +767,7 @@ export default function DriverTripDetailsScreen() {
                   />
                 </View>
               ) : null}
-              {isLive ? (
-                <View style={{ marginTop: 14 }}>
-                  <DriverActionButton
-                    title={actionBusy ? "Completing..." : "Complete ride"}
-                    variant="complete" loading={actionBusy}
-                    onPress={() => void performRideAction("complete-ride")}
-                  />
-                </View>
-              ) : null}
+
             </View>
           ) : null}
 
