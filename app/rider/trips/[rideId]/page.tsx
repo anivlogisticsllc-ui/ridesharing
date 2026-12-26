@@ -1330,6 +1330,21 @@ async function handleRequestDriverStopMeter() {
         </div>
       </div>
 
+      {booking.rideStatus === "COMPLETED" && booking.paymentType === "CASH" &&
+        !tripCancelled && !hasTip && !booking.cashNotPaidAt && !booking.fallbackCardChargedAt &&
+        !booking.cashDiscountRevokedAt && typeof totalChargedCents === "number" && totalChargedCents > 0 && (
+        <section className="my-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
+          <h3 className="font-semibold">Optional cash tip</h3>
+          <p className="mt-1">If you enjoyed your ride, you can tip your driver directly in cash.</p>
+          <ul className="my-2 flex flex-wrap gap-x-5 gap-y-1 font-semibold">
+            {buildTipOptions(totalChargedCents).map(option => (
+              <li key={option.percent}>{option.percent}% · ${formatMoney(option.amountCents)}</li>
+            ))}
+          </ul>
+          <p className="text-xs">No tip has been added to your fare.</p>
+        </section>
+      )}
+
       {tipEligible && (
         <div
           style={{

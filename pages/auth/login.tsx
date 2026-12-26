@@ -131,7 +131,9 @@ export default function LoginPage() {
         return;
       }
 
-      let target = callbackUrl || (role === "DRIVER" ? "/driver/portal" : "/");
+      // Keep explicit deep links and the separate onboarding path.
+      let target = callbackUrl || "/";
+      if (role === "DRIVER" && target === "/") target = "/#ride-actions";
 
       // guard against sending riders into account pages
       if (role === "RIDER" && target.startsWith("/account")) {

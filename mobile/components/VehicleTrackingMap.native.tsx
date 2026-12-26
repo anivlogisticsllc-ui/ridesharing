@@ -10,7 +10,7 @@ type Props = {
 export default function VehicleTrackingMap({ location, height = 280 }: Props) {
   const map = useRef<MapView | null>(null);
   const [ready, setReady] = useState(false);
-  const hadPosition = useRef(false);
+  const following = useRef(true);
   const latitude = location?.latitude;
   const longitude = location?.longitude;
   const valid = latitude != null && longitude != null &&
@@ -18,14 +18,18 @@ export default function VehicleTrackingMap({ location, height = 280 }: Props) {
     Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180;
 
   function center() {
-    if (!valid || latitude == null || longitude == null) return;
-    map.current?.animateToRegion({ latitude, longitude, latitudeDelta: 0.008, longitudeDelta: 0.008 }, 400);
+    following.current = true;
+    if (valid && location) map.current?.setCamera({ center: location });
   }
+
   useEffect(() => {
-    if (!valid) hadPosition.current = false;
-    if (ready && valid && !hadPosition.current) {
-      hadPosition.current = true;
-      center();
+    if (!valid || latitude == null || longitude == null) {
+      following.current = true;
+      setReady(false);
+      return;
+    }
+    if (ready && following.current) {
+      map.current?.setCamera({ center: { latitude, longitude } });
     }
   }, [ready, valid, latitude, longitude]);
 
@@ -37,6 +41,7 @@ export default function VehicleTrackingMap({ location, height = 280 }: Props) {
   return <View style={[styles.container, { height }]}>
     <MapView ref={map} style={StyleSheet.absoluteFill}
       initialRegion={{ ...location, latitudeDelta: 0.008, longitudeDelta: 0.008 }}
+      onPanDrag={() => { following.current = false; }}
       onMapReady={() => setReady(true)} showsUserLocation={false} showsCompass>
       <Marker coordinate={location} pinColor="#2563eb" />
     </MapView>

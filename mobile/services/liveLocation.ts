@@ -3,6 +3,14 @@ import { AppState } from "react-native";
 import { apiRequest } from "./api";
 import { getAuthToken } from "./auth";
 
+type VehicleFix = { latitude: number; longitude: number; at: number };
+type VehicleListener = (rideId: string, fix: VehicleFix) => void;
+const listeners = new Set<VehicleListener>();
+export function onVehicleFix(listener: VehicleListener) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
 type Source = "RIDER" | "VEHICLE";
 type UpdateResponse = { ok: boolean; error?: string };
 const SEND_INTERVAL_MS = 5000;
@@ -50,13 +58,17 @@ function createPublisher(source: Source) {
     }
 
     async function send(position: Location.LocationObject): Promise<void> {
-      if (!isCurrent() || !isForeground() || current.sending) return;
-      if (Date.now() - current.lastSentAt < SEND_INTERVAL_MS) return;
+      if (!isCurrent() || !isForeground()) return;
       const age = Date.now() - position.timestamp;
       const { latitude, longitude, accuracy, heading, speed } = position.coords;
       if (!Number.isFinite(age) || age < -5000 || age > MAX_FIX_AGE_MS ||
           !Number.isFinite(latitude) || Math.abs(latitude) > 90 ||
           !Number.isFinite(longitude) || Math.abs(longitude) > 180) return;
+      // Local camera updates do not wait for the server round trip.
+      if (source === "VEHICLE" && (accuracy == null || (accuracy >= 0 && accuracy <= 100))) {
+        listeners.forEach(fn => fn(rideId, { latitude, longitude, at: position.timestamp }));
+      }
+      if (current.sending || Date.now() - current.lastSentAt < SEND_INTERVAL_MS) return;
       current.sending = true;
       try {
         const token = await getAuthToken();

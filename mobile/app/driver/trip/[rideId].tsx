@@ -12,7 +12,7 @@ import {
 
 import { apiRequest } from "../../../services/api";
 import { getAuthToken } from "../../../services/auth";
-import { startVehicleLiveLocation, stopVehicleLiveLocation } from "../../../services/liveLocation";
+import { onVehicleFix, startVehicleLiveLocation, stopVehicleLiveLocation } from "../../../services/liveLocation";
 import DriverBookingChatModal from "../../../components/DriverBookingChatModal";
 import DriverActionButton from "../../../components/DriverActionButton";
 import VehicleTrackingMap from "../../../components/VehicleTrackingMap";
@@ -325,6 +325,22 @@ export default function DriverTripDetailsScreen() {
         ? "VEHICLE"
         : null;
 
+  const [localFix, setLocalFix] = useState<(Position & { trip: string; at: number }) | null>(null);
+  useEffect(() => {
+    setLocalFix(null);
+    if (!rideId || desiredSource !== "VEHICLE") return;
+    let expiry: ReturnType<typeof setTimeout> | undefined;
+    let latest = 0;
+    const unsubscribe = onVehicleFix((trip, fix) => {
+      if (trip !== rideId || fix.at <= latest) return;
+      latest = fix.at;
+      setLocalFix({ trip, ...fix });
+      clearTimeout(expiry);
+      expiry = setTimeout(() => setLocalFix(null), Math.max(0, fix.at + 15000 - Date.now()));
+    });
+    return () => { unsubscribe(); clearTimeout(expiry); };
+  }, [rideId, desiredSource]);
+
   useEffect(() => {
     setMapPosition(null);
     setLocationMessage(null);
@@ -517,7 +533,11 @@ export default function DriverTripDetailsScreen() {
               </Text>
 
               <VehicleTrackingMap
-                location={mapPosition}
+                key={rideId + ":" + desiredSource}
+                location={desiredSource === "VEHICLE" && localFix?.trip === rideId &&
+                  Date.now() - localFix.at <= 15000
+                  ? { latitude: localFix.latitude, longitude: localFix.longitude }
+                  : mapPosition}
                 height={280}
               />
 

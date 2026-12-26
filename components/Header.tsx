@@ -5,7 +5,7 @@
 
 import Link from "next/link";
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { useSession, signIn, signOut } from "next-auth/react";
+import { useSession, signOut } from "next-auth/react";
 import { usePathname, useRouter } from "next/navigation";
 
 type Role = "RIDER" | "DRIVER" | "ADMIN";
@@ -365,8 +365,8 @@ export function Header() {
 
   return (
     <header className="relative z-50 border-b border-slate-200 bg-white">
-      <div className="mx-auto flex h-14 max-w-6xl items-center justify-between px-4">
-        <div className="flex items-center gap-4">
+      <div className="mx-auto flex min-h-14 max-w-6xl flex-wrap items-center justify-between gap-y-1 px-4 py-2 md:h-14 md:flex-nowrap md:py-0">
+        <div className="contents md:flex md:items-center md:gap-4">
           <Link
             href={ROUTES.home}
             className="flex items-center gap-2"
@@ -378,7 +378,7 @@ export function Header() {
             <span className="text-sm font-semibold text-slate-900">HDRIVEN</span>
           </Link>
 
-          <nav className="ml-4 hidden gap-4 md:flex">
+          <nav aria-label="Main" className="order-last flex w-full flex-wrap items-center gap-x-4 gap-y-3 py-2 md:order-none md:ml-4 md:w-auto md:py-0">
             <Link
               href={ROUTES.home}
               className={linkClass(ROUTES.home)}
@@ -433,7 +433,7 @@ export function Header() {
               <button
                 type="button"
                 onClick={() => setOpen((v) => !v)}
-                className="hidden items-center gap-2 rounded-full border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:border-slate-400 hover:bg-slate-50 sm:inline-flex"
+                className="inline-flex min-h-10 items-center gap-2 rounded-full border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:border-slate-400 hover:bg-slate-50 md:min-h-0"
                 aria-haspopup="menu"
                 aria-expanded={open}
                 aria-label="User menu"
@@ -449,14 +449,14 @@ export function Header() {
                   ) : null}
                 </span>
 
-                <span className="max-w-[180px] truncate">{rawName}</span>
+                <span className="hidden max-w-[180px] truncate sm:inline">{rawName}</span>
                 <span className="text-[10px] text-slate-500">▾</span>
               </button>
 
               {open ? (
                 <div
                   role="menu"
-                  className="absolute right-0 z-[9999] mt-2 w-80 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-lg"
+                  className="absolute right-0 z-[9999] mt-2 max-h-[75dvh] w-80 max-w-[calc(100vw-2rem)] overflow-y-auto overscroll-contain rounded-xl border border-slate-200 bg-white shadow-lg"
                 >
                   <div className="px-3 py-2">
                     <div className="truncate text-xs font-semibold text-slate-900">
@@ -565,6 +565,9 @@ export function Header() {
                     <>
                       <div className="h-px bg-slate-200" />
                       <div className="px-1 py-1">
+                        <MenuLink href="/#ride-actions" onClick={closeMenu}>
+                          Available rides
+                        </MenuLink>
                         <MenuLink href={ROUTES.driver.dashboard} onClick={closeMenu}>
                           Driver dashboard
                         </MenuLink>
@@ -617,13 +620,13 @@ export function Header() {
               ) : null}
             </div>
           ) : (
-            <button
-              type="button"
-              onClick={() => signIn()}
-              className="rounded-full border border-slate-300 px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-            >
+            <Link href="/auth/login" className="inline-flex min-h-10 items-center gap-2 rounded-full border border-slate-300 px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 md:min-h-0">
+              <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+                <circle cx="12" cy="8" r="4" />
+                <path d="M4 21v-2a8 5 0 0 1 16 0v2" />
+              </svg>
               Sign in
-            </button>
+            </Link>
           )}
         </div>
       </div>

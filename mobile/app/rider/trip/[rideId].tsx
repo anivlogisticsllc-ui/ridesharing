@@ -1023,6 +1023,24 @@ export default function RiderTripDetailsScreen() {
             Completed {formatDate(booking.tripCompletedAt)}
           </Text>
 
+          {booking.paymentType === "CASH" && !booking.cashNotPaidAt &&
+            !booking.fallbackCardChargedAt && !("cashDiscountRevokedAt" in booking && booking.cashDiscountRevokedAt) &&
+            !("tipAmountCents" in booking && Number(booking.tipAmountCents) > 0) &&
+            typeof normalFare === "number" && normalFare > 0 ? (
+            <View style={{ marginTop: 12, padding: 12, borderRadius: 12, backgroundColor: "#fffbeb" }}>
+              <Text style={{ fontWeight: "700", color: "#78350f" }}>Optional cash tip</Text>
+              <Text style={{ marginTop: 4, color: "#78350f" }}>If you enjoyed your ride, you can tip your driver directly in cash.</Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12, marginVertical: 8 }}>
+                {buildTipOptions(normalFare).map(option => (
+                  <Text key={option.percent} style={{ fontWeight: "600", color: "#78350f" }}>
+                    {option.percent}% · {formatMoney(option.amountCents)}
+                  </Text>
+                ))}
+              </View>
+              <Text style={{ fontSize: 12, color: "#78350f" }}>No tip has been added to your fare.</Text>
+            </View>
+          ) : null}
+
           {booking.bookingId ? (
             <Pressable
               onPress={() =>
