@@ -3,7 +3,7 @@
 import { canFile, filingWindow } from "@/lib/disputeWindow";
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
-import { useParams, useRouter } from "next/navigation";
+import { useParams } from "next/navigation";
 
 type DisputeReason =
   | "CASH_ALREADY_PAID"
@@ -91,7 +91,7 @@ function reasonLabel(v: string | null | undefined) {
 }
 
 export default function RiderDisputeDetailPageClient() {
-  const router = useRouter();
+
   const params = useParams();
 
   const bookingId = useMemo(() => {
@@ -173,7 +173,7 @@ export default function RiderDisputeDetailPageClient() {
     return () => {
       cancelled = true;
     };
-  }, [bookingId]);
+  }, [bookingId, submitSuccess]);
 
   const alreadySubmitted = !!(charge && charge.ok && charge.dispute);
 
@@ -187,9 +187,9 @@ export default function RiderDisputeDetailPageClient() {
       bookingId.length > 0 &&
       statement.trim().length >= 10 &&
       !submitting &&
-      eligible && !alreadySubmitted
+      eligible && !alreadySubmitted && !submitSuccess
     );
-  }, [bookingId, statement, submitting, alreadySubmitted, eligible]);
+  }, [bookingId, statement, submitting, alreadySubmitted, eligible, submitSuccess]);
 
   async function handleSubmit() {
     if (!canSubmit) return;
@@ -221,9 +221,6 @@ export default function RiderDisputeDetailPageClient() {
 
       setSubmitSuccess("Dispute submitted successfully.");
 
-      window.setTimeout(() => {
-        router.refresh();
-      }, 1200);
     } catch (err: unknown) {
       setSubmitError(
         err instanceof Error ? err.message : "Failed to submit dispute."

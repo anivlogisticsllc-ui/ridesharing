@@ -69,6 +69,7 @@ type AdminDisputeDetailResponse =
 
 type UpdateResponse =
   | {
+      verifiedExistingRefund?: boolean;
       ok: true;
       dispute: {
         id: string;
@@ -214,7 +215,9 @@ export default function AdminDisputeDetailPageClient() {
     return `${data.ride.originCity} → ${data.ride.destinationCity}`;
   }, [data]);
 
-  const hasUnsavedChanges =
+  const finalized = data?.ok === true && (!!data.dispute.resolvedAt ||
+    !["OPEN", "UNDER_REVIEW"].includes(data.dispute.status));
+  const hasUnsavedChanges = !finalized &&
     data?.ok === true &&
     (
       status !== data.dispute.status ||
@@ -383,7 +386,8 @@ export default function AdminDisputeDetailPageClient() {
     }
   }, [status]);
 
-  async function handleSave(verifyOnly=false) {
+  async function handleSave() {
+    if (finalized || saving || !hasUnsavedChanges) return;
     if (!disputeId || !data || !data.ok) return;
 
     try {
@@ -391,6 +395,11 @@ export default function AdminDisputeDetailPageClient() {
       setSaveError(null);
       setSaveSuccess(null);
 
+      if (status === "RESOLVED_RIDER" && markRefundIssued &&
+          (!/^\d+$/.test(refundAmountInput.trim()) || !Number.isSafeInteger(Number(refundAmountInput)) ||
+            Number(refundAmountInput) <= 0)) {
+        throw new Error("Enter a positive whole number of cents for the refund.");
+      }
       const parsedRefundAmount =
         status === "RESOLVED_RIDER"
           ? parseRefundCents(refundAmountInput)
@@ -404,9 +413,8 @@ export default function AdminDisputeDetailPageClient() {
       const res = await fetch(
         `/api/admin/disputes/${encodeURIComponent(disputeId)}`,
         {
-          method: verifyOnly ? "POST" : "PATCH",
+          method: "PATCH",
           headers: {
-            ...(verifyOnly ? {"x-hdriven-action":"verify-existing-refund"} : {}),
             "Content-Type": "application/json",
           },
           body: JSON.stringify({
@@ -415,7 +423,7 @@ export default function AdminDisputeDetailPageClient() {
             refundAmountCents,
             markRefundIssued:
               status === "RESOLVED_RIDER" &&
-              (verifyOnly || markRefundIssued),
+              markRefundIssued,
           }),
         }
       );
@@ -440,7 +448,11 @@ export default function AdminDisputeDetailPageClient() {
         );
       }
 
-      setSaveSuccess(verifyOnly ? "Existing Stripe refund verified. Decision saved without a new refund." : "Dispute updated successfully.");
+      const saved = json.dispute;
+      setSaveSuccess(saved.refundIssued && saved.refundAmountCents != null
+        ? (json.verifiedExistingRefund ? "Existing refund verified" : "Refund issued") +
+          " · " + money(saved.refundAmountCents, data.booking.currency) + ". Decision saved."
+        : "Dispute updated successfully.");
 
       setData((prev) => {
         if (!prev || !prev.ok) return prev;
@@ -782,7 +794,8 @@ export default function AdminDisputeDetailPageClient() {
                 Admin action
               </h2>
 
-              <div className="mt-4 space-y-4">
+              {finalized && <p className="mt-3 text-sm font-medium">Final decision · {statusLabel(data.dispute.status)}</p>}
+              <fieldset disabled={finalized || saving} className="mt-4 space-y-4">
                 <div>
                   <label className="mb-1 block text-[11px] font-medium uppercase tracking-wide text-slate-500">
                     Status
@@ -840,9 +853,8 @@ export default function AdminDisputeDetailPageClient() {
                           Issue refund through Stripe
                         </p>
                         <p className="mt-1 text-xs text-slate-500">
-                          Saving this resolution with the checkbox selected
-                          requests an actual Stripe refund. Leave it unchecked
-                          if no refund should be issued.
+                          {finalized ? "Saved refund decision." :
+                            "Save checks Stripe first. A matching refund is reused. A new refund is requested only when no prior refund is found. Leave unchecked to resolve without a refund."}
                         </p>
                       </div>
                     </label>
@@ -862,15 +874,6 @@ export default function AdminDisputeDetailPageClient() {
                   />
                 </div>
 
-                {status==="RESOLVED_RIDER" && (data.dispute.status==="OPEN" || data.dispute.status==="UNDER_REVIEW") && (
-                  <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm">
-                    <p>Did an earlier refund attempt fail to save? Check Stripe and save this decision only if a successful refund already matches this case and amount. This action never issues a new refund.</p>
-                    <button type="button" disabled={saving} onClick={()=>void handleSave(true)}
-                      className="mt-2 rounded-full border border-amber-600 bg-white px-4 py-2 font-semibold disabled:opacity-60">
-                      Verify existing refund and save
-                    </button>
-                  </div>
-                )}
                 {saveError ? (
                   <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">
                     {saveError}
@@ -883,7 +886,7 @@ export default function AdminDisputeDetailPageClient() {
                   </div>
                 ) : null}
 
-                <div className="flex flex-wrap gap-3">
+                {!finalized && <div className="flex flex-wrap gap-3">
                   <button
                     type="button"
                     onClick={()=>void handleSave()}
@@ -899,8 +902,8 @@ export default function AdminDisputeDetailPageClient() {
                   >
                     Cancel
                   </Link>
-                </div>
-              </div>
+                </div>}
+              </fieldset>
             </section>
 
             <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
