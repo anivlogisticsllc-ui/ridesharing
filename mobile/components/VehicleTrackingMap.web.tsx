@@ -10,12 +10,21 @@ type Props = {
   line?: MapPoint[];
   target?: MapPoint | null;
   pickup?: boolean;
+  riderOnly?: boolean;
   rider?: MapPoint | null;
  location: Location | null; height?: number };
 
 const token = process.env.EXPO_PUBLIC_MAPBOX_ACCESS_TOKEN ?? "";
 
-export default function VehicleTrackingMap({ location, height = 280, line, target, pickup, rider }: Props) {
+function movingPin(person=false) {
+  const element=document.createElement("div");
+  element.title=person?"Rider GPS":"Vehicle";
+  element.textContent=person?"🚶":"🚙";
+  element.style.cssText="border:3px solid "+(person?"#d97706":"#2563eb")+";border-radius:50%;font-size:23px;background:white;padding:3px;z-index:1";
+  return new mapboxgl.Marker({element});
+}
+
+export default function VehicleTrackingMap({ location, height = 280, line, target, pickup, rider, riderOnly }: Props) {
   const follow = useRef(true);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<mapboxgl.Map | null>(null);
@@ -43,15 +52,13 @@ export default function VehicleTrackingMap({ location, height = 280, line, targe
         location.latitude,
     ];
 
-    markerRef.current = new mapboxgl.Marker({
-        color: "#2563eb",
-    })
+    markerRef.current = movingPin(riderOnly)
         .setLngLat(coordinates)
         .addTo(map);
 
     map.jumpTo({
         center: coordinates,
-        zoom: 15,
+        zoom: 17,
     });
     }
 
@@ -83,16 +90,20 @@ export default function VehicleTrackingMap({ location, height = 280, line, targe
       location.latitude,
     ];
 
+    if (markerRef.current && markerRef.current.getElement().title !== (riderOnly?"Rider GPS":"Vehicle")) {
+      markerRef.current.remove();
+      markerRef.current=null;
+    }
     if (!markerRef.current) {
-      markerRef.current = new mapboxgl.Marker({ color: "#2563eb" })
+      markerRef.current = movingPin(riderOnly)
         .setLngLat(coordinates)
         .addTo(map);
-      map.jumpTo({ center: coordinates, zoom: 15 });
+      map.jumpTo({ center: coordinates, zoom: 17 });
     } else {
       markerRef.current.setLngLat(coordinates);
       if (follow.current) map.easeTo({ center: coordinates, duration: 600 });
     }
-  }, [location?.latitude, location?.longitude]);
+  }, [location?.latitude, location?.longitude,riderOnly]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -122,7 +133,7 @@ export default function VehicleTrackingMap({ location, height = 280, line, targe
     const pins: mapboxgl.Marker[] = [];
     if (target) pins.push(new mapboxgl.Marker({color: pickup ? "#059669" : "#dc2626"})
       .setLngLat([target.longitude,target.latitude]).addTo(map));
-    if (rider) pins.push(new mapboxgl.Marker({color:"#f59e0b"})
+    if (rider) pins.push(movingPin(true)
       .setLngLat([rider.longitude,rider.latitude]).addTo(map));
     return () => { pins.forEach(pin => pin.remove()); };
   }, [target, pickup, rider]);
@@ -141,7 +152,7 @@ export default function VehicleTrackingMap({ location, height = 280, line, targe
       {target && location ? <div style={{position:"absolute",top:10,left:10,display:"flex",gap:8}}>
         <button type="button" style={{background:"white",padding:10,borderRadius:8}} onClick={() => {
           follow.current = true;
-          mapRef.current?.jumpTo({center:[location.longitude, location.latitude], zoom:15});
+          mapRef.current?.jumpTo({center:[location.longitude, location.latitude], zoom:17});
         }}>Center</button>
         {line?.length ? <button type="button" style={{background:"white",padding:10,borderRadius:8}} onClick={() => {
           follow.current = false;

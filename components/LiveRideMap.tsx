@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { pinElement, selectBrowser } from "./driver/vehicleBrowser";
 import { RoutePreview, type Stops } from "./driver/RoutePreview";
 import "mapbox-gl/dist/mapbox-gl.css";
 
@@ -31,7 +32,22 @@ function Tracking({ rideId, phase, viewer, routeStops }: Props) {
   }, [sharedRoute]);
   const [nativeActive,setNativeActive] = useState(false);
   const [map,setMap] = useState<import("mapbox-gl").Map|null>(null);
-  const [point, setPoint] = useState<Point | null>(null);
+  const [remote, setPoint] = useState<Point | null>(null);
+  const [local,setLocal] = useState<Point|null>(null);
+  useEffect(() => {
+    if (viewer !== "driver" || phase !== "IN_ROUTE" || nativeActive) { setLocal(null); return; }
+    let timer: number;
+    function receive(event: Event) {
+      const fix = (event as CustomEvent).detail;
+      if (fix?.rideId !== rideId || Date.now()-fix.at > 15000) return;
+      setLocal({source:"VEHICLE",latitude:fix.latitude,longitude:fix.longitude,recordedAt:new Date(fix.at).toISOString()});
+      clearTimeout(timer);
+      timer = window.setTimeout(()=>setLocal(null),Math.max(0,fix.at+15000-Date.now()));
+    }
+    window.addEventListener("hdriven:route-fix",receive);
+    return () => { clearTimeout(timer); window.removeEventListener("hdriven:route-fix",receive); };
+  },[rideId,viewer,phase,nativeActive]);
+  const point = nativeActive ? remote : local ?? remote;
   const [notice, setNotice] = useState("Checking GPS…");
   const [sharing, setSharing] = useState("");
   const [pickup, setPickup] = useState(false);
@@ -159,11 +175,15 @@ function Tracking({ rideId, phase, viewer, routeStops }: Props) {
   }, [pickup, rideId, retry]);
 
   return (
-    <section className="my-4 rounded-xl border bg-white p-3 text-sm" aria-label="Trip location">
+    <section className="my-4 select-none rounded-xl border bg-white p-3 text-sm" aria-label="Trip location">
       <div className="flex items-center justify-between">
         <strong>{showRider ? "Rider pickup location" : "Vehicle location"}</strong>
         <button type="button" className="underline" onClick={() => setRetry(n => n + 1)}>Retry GPS</button>
       </div>
+      {viewer==="driver" && <button type="button" className="my-1 underline" onClick={()=>{
+        selectBrowser(rideId);
+        setNotice("Requesting GPS from this device. Fresh app GPS has priority.");
+      }}>Use this browser for vehicle GPS</button>}
       {pickup && <p>{sharing}</p>}
       {notice && <p role="status">{notice}</p>}
       {point && <StreetMap key={retry} driving={viewer==="driver" && phase==="IN_ROUTE"} point={point} onReady={setMap} />}
@@ -172,7 +192,7 @@ function Tracking({ rideId, phase, viewer, routeStops }: Props) {
         : <p className="mt-2 text-xs">Waiting for the driver’s route…</p>)}
       {viewer==="driver" && phase==="IN_ROUTE" && !nativeActive && map && point && <div className="flex gap-3 py-2">
         <button type="button" className="rounded-lg border px-4 py-2" onClick={()=>{
-          overview.delete(map); map.stop().jumpTo({center:[point.longitude,point.latitude],zoom:16});
+          overview.delete(map); map.stop().jumpTo({center:[point.longitude,point.latitude],zoom:17});
         }}>Center</button>
         <button type="button" className="rounded-lg border px-4 py-2" onClick={()=>{
           overview.add(map); window.dispatchEvent(new CustomEvent("hdriven:overview",{detail:rideId}));
@@ -206,7 +226,7 @@ function StreetMap({ point,onReady,driving }: { driving:boolean; point: Point; o
       if (disposed || !container.current) return;
       const instance = new gl.Map({
         container: container.current, accessToken: token,
-        style: "mapbox://styles/mapbox/streets-v12", zoom: 15,
+        style: "mapbox://styles/mapbox/streets-v12", zoom: driving ? 17 : 15,
         center: [latest.current.longitude, latest.current.latitude],
       });
       map = instance;
@@ -217,11 +237,11 @@ function StreetMap({ point,onReady,driving }: { driving:boolean; point: Point; o
       instance.on("error", failed);
       instance.on("load", () => { if (!disposed) {setError("");onReady(instance);} });
       instance.addControl(new gl.NavigationControl());
-      const marker = new gl.Marker({ color: "#2563eb" })
+      const marker = new gl.Marker({ element:pinElement(latest.current.source==="RIDER") })
         .setLngLat([latest.current.longitude, latest.current.latitude]).addTo(instance);
       move.current = p => {
         marker.setLngLat([p.longitude, p.latitude]);
-        if (!instance.isStyleLoaded() && !instance.loaded()) return;
+        if (!driving && !instance.isStyleLoaded() && !instance.loaded()) return;
         if (!overview.has(instance) && (driving || !instance.getLayer("hdriven-directions"))) instance.setCenter([p.longitude, p.latitude]);
       };
     }).catch(failed);
@@ -230,7 +250,7 @@ function StreetMap({ point,onReady,driving }: { driving:boolean; point: Point; o
   return <>
     <p>Last GPS update {new Date(point.recordedAt).toLocaleTimeString()}</p>
     {error && <p role="status">{error}</p>}
-    <div ref={container} className="mt-2 overflow-hidden rounded-lg" style={{ height: error ? 0 : driving ? "80dvh" : 280 }} />
+    <div ref={container} className="mt-2 overflow-hidden rounded-lg" style={{ height: driving ? "65dvh" : 280 }} />
   </>;
 }
 

@@ -7,13 +7,22 @@ type Props = {
   line?: MapPoint[];
   target?: MapPoint | null;
   pickup?: boolean;
+  riderOnly?: boolean;
   rider?: MapPoint | null;
 
   location: { latitude: number; longitude: number } | null;
   height?: number;
 };
 
-export default function VehicleTrackingMap({ location, height = 280, line, target, pickup, rider }: Props) {
+function MovingMarker({point,person}:{point:MapPoint;person:boolean}) {
+  return <Marker coordinate={point} anchor={{x:0.5,y:0.5}} title={person?"Rider GPS":"Vehicle"} zIndex={5}>
+    <View collapsable={false} style={{borderWidth:3,borderColor:person?"#d97706":"#2563eb",backgroundColor:"white",width:42,height:42,borderRadius:21,alignItems:"center",justifyContent:"center"}}>
+      <Text style={{fontSize:23}}>{person?"🚶":"🚙"}</Text>
+    </View>
+  </Marker>;
+}
+
+export default function VehicleTrackingMap({ location, height = 280, line, target, pickup, rider, riderOnly }: Props) {
   const map = useRef<MapView | null>(null);
   const [ready, setReady] = useState(false);
   const following = useRef(true);
@@ -25,7 +34,7 @@ export default function VehicleTrackingMap({ location, height = 280, line, targe
 
   function center() {
     following.current = true;
-    if (valid && location) map.current?.setCamera({ center: { latitude: location.latitude, longitude: location.longitude }, ...(target ? { altitude: 1100, zoom: 15 } : {}) });
+    if (valid && location) map.current?.setCamera({ center: { latitude: location.latitude, longitude: location.longitude }, ...(target ? { altitude: 460, zoom: 17 } : {}) });
   }
 
   useEffect(() => {
@@ -46,13 +55,13 @@ export default function VehicleTrackingMap({ location, height = 280, line, targe
   }
   return <View style={[styles.container, { height }]}>
     <MapView ref={map} style={StyleSheet.absoluteFill}
-      initialRegion={{ ...location, latitudeDelta: 0.008, longitudeDelta: 0.008 }}
+      initialRegion={{ ...location, latitudeDelta: 0.0036, longitudeDelta: 0.0036 }}
       onPanDrag={() => { following.current = false; }}
       onMapReady={() => setReady(true)} showsUserLocation={false} showsCompass>
       {line && line.length > 1 ? <Polyline coordinates={line} strokeColor="#4f46e5" strokeWidth={5} /> : null}
       {target ? <Marker coordinate={target} title={pickup ? "Pickup" : "Destination"} pinColor={pickup ? "#059669" : "#dc2626"} /> : null}
-      {rider ? <Marker coordinate={rider} title="Rider GPS" pinColor="#f59e0b" /> : null}
-      <Marker coordinate={location} pinColor="#2563eb" />
+      {rider ? <MovingMarker point={rider} person /> : null}
+      <MovingMarker point={location} person={!!riderOnly} />
     </MapView>
     {line?.length ? <Pressable accessibilityRole="button" accessibilityLabel="Show full route"
       style={[styles.center, { right: undefined, left: 10, bottom: undefined, top: 10 }]}

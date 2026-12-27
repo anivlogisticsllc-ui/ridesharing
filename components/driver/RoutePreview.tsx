@@ -1,4 +1,5 @@
 "use client";
+import {browserPublisher, selectBrowser, speakDirections, pinElement} from "./vehicleBrowser";
 import {progress,type Step} from "./routeProgress";
 import {useEffect, useRef, useState} from "react";
 
@@ -42,7 +43,7 @@ export function RoutePreview({rideId, pickup, stops, map}:{
     const size = Math.min(2000, coords.length);
     const points = Array.from({length:size}, (_,i) =>
       coords[Math.round(i*(coords.length-1)/(size-1))].map(v => Number(v.toFixed(6))));
-    const body = { rideId, updated, selectedAt: Math.max(Date.now(),updated), points, distance, duration };
+    const body = { rideId, publisher:browserPublisher(), updated, selectedAt: Math.max(Date.now(),updated), points, distance, duration };
     let closed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     async function publish(attempt: number) {
@@ -66,7 +67,23 @@ export function RoutePreview({rideId, pickup, stops, map}:{
   const steps=selected?.legs?.[0]?.steps ?? [];
   const match=fix && fix.accuracy<=40 ? progress([fix.longitude,fix.latitude],steps) : null;
   const nextStep=match && match.gap<=50 ? steps[match.index+1] : null;
-  const [voice,setVoice] = useState(false);
+  const [voice,setVoice] = useState(true);
+  const [routePaused,setRoutePaused]=useState(false);
+  const [audioError,setAudioError] = useState(false);
+  useEffect(()=>{
+    if (!fix) return;
+    const timer = window.setTimeout(()=>setFix(null),Math.max(0,fix.at+15000-Date.now()));
+    return ()=>clearTimeout(timer);
+  },[fix]);
+  useEffect(()=>{
+    if (!pickup || !map || !fix) return;
+    let active=true;
+    let marker:import("mapbox-gl").Marker|undefined;
+    void import("mapbox-gl").then(({default:gl})=>{
+      if (active) marker=new gl.Marker({element:pinElement(false)}).setLngLat([fix.longitude,fix.latitude]).addTo(map);
+    });
+    return ()=>{active=false;marker?.remove()};
+  },[pickup,map,fix]);
   const spoken = useRef(new Map<string,number>());
   const hazard = selected?.legs?.[0]?.incidents?.find(i=>i &&
     (i.closed || ["road_closure","road_hazard","disabled_vehicle","accident","lane_restriction","construction"].includes(i.type)) &&
@@ -78,14 +95,13 @@ export function RoutePreview({rideId, pickup, stops, map}:{
     v.distanceAlongGeometry-match.ahead<65 && typeof v.announcement==="string")
     .sort((a,b)=>a.distanceAlongGeometry-b.distanceAlongGeometry)[0]?.announcement : undefined;
   useEffect(()=>{
-    if (!voice || pickup || !window.speechSynthesis || !fix || Date.now()-fix.at>15000 || !match || match.gap>50) return;
+    if (routePaused || !voice || pickup || !window.speechSynthesis || !fix || Date.now()-fix.at>15000 || !match || match.gap>50) return;
     const now=Date.now();
-    const phrases=[cue,warning].filter((t):t is string=>!!t && now-(spoken.current.get(t)??0)>90000);
+    const phrases=[match.ahead>25 && /you have arrived/i.test(cue??"") ? undefined : cue,warning].filter((t):t is string=>!!t && now-(spoken.current.get(t)??0)>90000);
     if (!phrases.length) return;
     phrases.forEach(t=>spoken.current.set(t,now));
-    window.speechSynthesis.cancel();
-    window.speechSynthesis.speak(new SpeechSynthesisUtterance(phrases.join(". ")));
-  },[cue,warning,fix,voice,pickup,match]);
+    speakDirections(phrases.join(". "),()=>setAudioError(true));
+  },[cue,warning,fix,voice,pickup,match,routePaused]);
   useEffect(()=>()=>{ if(voice) window.speechSynthesis?.cancel(); },[voice]);
   useEffect(()=>{current.current=selected},[selected]);
   useEffect(()=>{
@@ -106,7 +122,7 @@ export function RoutePreview({rideId, pickup, stops, map}:{
     return ()=>{closed=true;markers.forEach(m=>m.remove())};
   },[map,stops.originLat,stops.originLng,stops.destinationLat,stops.destinationLng]);
   useEffect(()=>{
-    if(!enabled || !dest) return;
+    if(!dest) return;
     if(!token?.startsWith("pk.")){setMessage("Check the public Mapbox token.");return}
     let disposed=false, busy=false, next=0, lastFix=0, misses=0, lastRequest=0, lastStamp=0;
     let request:AbortController|undefined;
@@ -117,9 +133,11 @@ export function RoutePreview({rideId, pickup, stops, map}:{
         !(f.accuracy<=100) || !(Math.abs(f.longitude)<=180 && Math.abs(f.latitude)<=90)) return;
       if(f.at<=lastStamp) return;
       lastFix=now;
-      if(busy || document.hidden) return;
+      if(document.hidden) return;
       lastStamp=f.at;
       setFix(f);
+      if (busy) return;
+      if (!enabled) return;
       const routeSteps=current.current?.legs?.[0]?.steps;
       const gap=routeSteps?.length && f.accuracy<=40 ?
         progress([f.longitude,f.latitude],routeSteps).gap : 0;
@@ -146,19 +164,21 @@ export function RoutePreview({rideId, pickup, stops, map}:{
           const list=option.legs?.[0]?.steps;
           if(!Array.isArray(list)||list.some(step=>typeof step?.maneuver?.instruction!=="string")) option.legs=[];
         }
+        if (!options.length) throw Error();
         options.sort((a,b)=>a.duration-b.duration);
         setChoice(0);
+        setRoutePaused(false);
         setRoutes(options);
         setUpdated(Date.now());
         setMessage(options.length?"":"No driving route found. Check the booked address.");
       } catch {
-        if(!disposed){setRoutes([]);setMessage("Route unavailable. Check Mapbox access or retry.")}
+        if(!disposed){setRoutePaused(true);next=Date.now()+10000;setMessage("Route update failed. Retrying automatically.")}
       } finally {clearTimeout(timeout);busy=false}
     }
     window.addEventListener("hdriven:route-fix",handle);
     const timer=setInterval(()=>{
       if(!busy && (!lastFix || Date.now()-lastFix>30000)){
-        setRoutes([]);setMessage("Waiting for accurate vehicle GPS…");next=0;
+        setFix(null);setMessage("Waiting for accurate vehicle GPS…");next=0;
       }
     },10000);
     return ()=>{disposed=true;request?.abort();clearInterval(timer);window.removeEventListener("hdriven:route-fix",handle)};
@@ -194,31 +214,32 @@ export function RoutePreview({rideId, pickup, stops, map}:{
   return <div className="mt-3 space-y-2 rounded-xl bg-indigo-50 p-3 text-slate-900">
     <strong>{pickup?"Route to booked pickup":"Route to destination"}</strong>
     {!pickup && <button type="button" className="ml-3 rounded-lg bg-white px-4 py-2" onClick={()=>{
-      if(!window.speechSynthesis) {setMessage("Voice unavailable in this browser.");return;}
-      if(!voice) window.speechSynthesis.speak(new SpeechSynthesisUtterance("Voice guidance on"));
-      setVoice(!voice);
-    }}>{voice?"Mute":"Voice on"}</button>}
+      setAudioError(false);
+      if(!voice || audioError) speakDirections("Voice guidance on",()=>setAudioError(true));
+      setVoice(audioError || !voice);
+    }} aria-label={voice && !audioError?"Mute directions":"Enable directions"}>{voice && !audioError?"🔊":"🔇"}</button>}
+    {audioError && <p>Tap the speaker to retry audio.</p>}
     {!!warning && <p className="my-2 rounded-lg bg-amber-100 p-3 font-semibold">{warning}</p>}
     {shareFailed && <p>Route sharing unavailable. Refresh route to retry.</p>}
-    {!enabled ? <button type="button" className="block rounded-full bg-indigo-700 px-4 py-2 text-white" onClick={()=>setEnabled(true)}>Navigate to pickup</button> :
+    {!enabled ? <button type="button" className="block rounded-full bg-indigo-700 px-4 py-2 text-white" onClick={()=>{selectBrowser(rideId);setEnabled(true)}}>Navigate to pickup</button> :
     <>
       {selected && <div>
-        {nextStep && match && <div className="mb-2 rounded-lg bg-indigo-900 p-3 text-white">
+        {!routePaused && nextStep && match && <div className="mb-2 rounded-lg bg-indigo-900 p-3 text-white">
           <p className="text-xs">Next · {match.ahead<160 ? Math.round(match.ahead*3.28084)+" ft" : (match.ahead/1609.344).toFixed(1)+" mi"}</p>
-          <strong>{nextStep.maneuver.instruction}</strong>
+          <strong>{match.index+1===steps.length-1 && match.ahead>25 ? (pickup?"Continue to pickup":"Continue to destination") : nextStep.maneuver.instruction}</strong>
         </div>}
         {steps.length>0 && <details className="mb-2"><summary className="cursor-pointer">Turn-by-turn directions</summary>
           <ol className="list-decimal space-y-1 pl-5">{steps.map((step,i)=>
             <li key={i} className={match?.index===i?"font-semibold":""}>{step.maneuver.instruction}</li>)}</ol>
         </details>}
-        <p className="text-lg font-semibold">{Math.ceil(selected.duration/60)} min · {(selected.distance/1609.344).toFixed(1)} mi · ETA {new Date(updated+selected.duration*1000).toLocaleTimeString([],{hour:"numeric",minute:"2-digit"})}</p>
+        {routePaused ? <p>Last route shown. Guidance paused.</p> : <p className="text-lg font-semibold">{Math.ceil(selected.duration/60)} min · {(selected.distance/1609.344).toFixed(1)} mi · ETA {new Date(updated+selected.duration*1000).toLocaleTimeString([],{hour:"numeric",minute:"2-digit"})}</p>}
         {routes.length>1 && routes.map((r,i)=><button key={i} type="button" aria-pressed={choice===i} className={"mr-2 mt-2 rounded-full px-3 py-1 "+(choice===i?"bg-indigo-700 text-white":"bg-white")} onClick={()=>setChoice(i)}>{i?"Option "+(i+1):"Fastest"} · {Math.ceil(r.duration/60)} min</button>)}
         <p className="mt-1 text-xs">Mapbox route estimate · Updated {new Date(updated).toLocaleTimeString()}. Each refresh shows the fastest available route.</p>
       </div>}
       {message && <p role="status">{message}</p>}
       <button type="button" className="underline" onClick={()=>{setRetry(n=>n+1);setMessage("Waiting for vehicle GPS…")}}>Refresh route</button>
     </>}
-    <p className="text-xs">Green · pickup · Red · destination · Blue · {pickup?"rider GPS":"vehicle GPS"}</p>
+    <p className="text-xs">Green · pickup · Red · destination · 🚙 vehicle · 🚶 rider</p>
     <p className="text-xs">{pickup?"Directions use the booked pickup.":"Keep HDRIVEN open for GPS metering. Route estimates do not affect the fare."}</p>
   </div>;
 }

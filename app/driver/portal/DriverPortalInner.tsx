@@ -2,6 +2,7 @@
 
 "use client";
 
+import { browserPublisher, pendingSelection, selectBrowser, selected as acknowledgeSelection, speakDirections } from "@/components/driver/vehicleBrowser";
 import { LiveRideMap } from "@/components/LiveRideMap";
 
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
@@ -736,6 +737,8 @@ export default function DriverPortalInner() {
   async function handleStartRide(rideId: string) {
     if (busyRideId) return;
 
+    // A direct gesture also unlocks speech on browsers with audio restrictions.
+    try { speakDirections("Starting trip"); } catch { /* Audio must never block the meter. */ }
     setRideActionError(null);
     setRideActionBanner(null);
     setBusyRideId(rideId);
@@ -756,6 +759,7 @@ export default function DriverPortalInner() {
         throw new Error(errMsg);
       }
 
+      selectBrowser(rideId);
       const nowIso = new Date().toISOString();
       setAcceptedRides((prev) =>
         prev.map((r) => (r.rideId === rideId ? { ...r, status: "IN_ROUTE", tripStartedAt: r.tripStartedAt ?? nowIso } : r))
@@ -1531,7 +1535,7 @@ function VehicleLocationPublisher({
     let disposed = false;
     let inFlight = false;
     let lastSentAt = 0;
-    const minIntervalMs = 5000;
+    const minIntervalMs = 2500;
     let latestFix = 0;
     let upload: AbortController | undefined;
 
@@ -1559,8 +1563,7 @@ function VehicleLocationPublisher({
         for (const rideId of ids) {
           if (disposed || controller.signal.aborted || Date.now() - position.timestamp > 15000) break;
           if (rejected.has(rideId)) continue;
-          window.dispatchEvent(new CustomEvent("hdriven:route-fix", {detail:{rideId,latitude,longitude,accuracy,at:position.timestamp}}));
-
+          const selection = pendingSelection(rideId);
           const response = await fetch("/api/mobile/location/update", {
             signal: controller.signal,
             method: "POST",
@@ -1568,7 +1571,7 @@ function VehicleLocationPublisher({
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               rideId,
-              source: "VEHICLE",
+              source: "VEHICLE", publisher: browserPublisher(), fixAt: position.timestamp, claim: !!selection,
               latitude,
               longitude,
               accuracyMeters: Number.isFinite(accuracy) && accuracy >= 0 ? accuracy : null,
@@ -1590,6 +1593,15 @@ function VehicleLocationPublisher({
               else setGpsMessage(`Vehicle GPS update failed (HTTP ${response.status}).`);
             }
           } else if (!disposed) {
+            const result = await response.json() as {ignored?: boolean; selectedBrowser?: boolean};
+            if (disposed) break;
+            if (!result.ignored || result.selectedBrowser) acknowledgeSelection(rideId, selection);
+            if (result.ignored) {
+              setGpsMessage(result.selectedBrowser ? "App GPS active. Browser selected as backup." : null);
+              continue;
+            }
+            window.dispatchEvent(new CustomEvent("hdriven:route-fix", {detail:{rideId,latitude,longitude,accuracy,at:position.timestamp}}));
+
             setGpsMessage(null);
           }
         }
@@ -1626,7 +1638,7 @@ function VehicleLocationPublisher({
         } else if (Date.now() - latestFix >= 15000) {
           setGpsMessage("Waiting for fresh vehicle GPS. Retrying automatically.");
         }
-      }, { enableHighAccuracy: false, maximumAge: 0, timeout: 4500 });
+      }, { enableHighAccuracy: true, maximumAge: 0, timeout: 4500 });
     }
     const watchId = navigator.geolocation.watchPosition(
       (position) => { void publish(position); },

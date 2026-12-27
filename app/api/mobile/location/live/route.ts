@@ -104,7 +104,7 @@ export async function GET(req: NextRequest) {
       ? location.sharedRoute as { nativeGps?:boolean; revision?: string; expires?: number } | null : null;
     const route = saved && !!saved.nativeGps === !!location?.nativeGps && saved.expires && saved.expires > Date.now()
       ? (saved.revision === req.nextUrl.searchParams.get("revision") ? undefined : saved) : null;
-    return respond({ ok: true, rideId, rideStatus: ride.status, trackingActive: true, locations, lastKnownLocations, route, nativeGps: location?.nativeGps === true });
+    return respond({ ok: true, rideId, rideStatus: ride.status, trackingActive: true, locations, lastKnownLocations, route, nativeGps: location?.nativeGps === true && Date.now()-location.recordedAt.getTime()<25000 });
   } catch (error) {
     console.error("[mobile/location/live] error:", error);
     return respond({ ok: false, error: "Failed to retrieve live locations." }, 500);
@@ -134,6 +134,7 @@ export async function POST(req: NextRequest) {
         !points.every(p => Array.isArray(p) && p.length === 2 && Number.isFinite(p[0]) &&
           Number.isFinite(p[1]) && Math.abs(p[0]) <= 180 && Math.abs(p[1]) <= 90)) return fail(400);
     const nativeGps = body.nativeGps === true && req.headers.get("authorization")?.startsWith("Bearer ") === true;
+    if (typeof body.publisher !== "string" || !/^[a-zA-Z0-9_-]{10,80}$/.test(body.publisher)) return fail(400);
     const revision = crypto.randomUUID();
     const expires = Math.min(now,updated) + 180000;
     const payload = JSON.stringify({ nativeGps, points, distance, duration, updated, selectedAt, revision, expires });
@@ -142,6 +143,7 @@ export async function POST(req: NextRequest) {
       UPDATE "VehicleLiveLocation" AS v SET "sharedRoute" = ${payload}::jsonb
       FROM "Ride" AS r WHERE v."rideId" = r."id" AND r."id" = ${rideId}
         AND r."driverId" = ${user.userId} AND r."status" = 'IN_ROUTE'
+        AND v."gpsPublisher" = ${body.publisher}
         AND v."nativeGps" = ${nativeGps}
         AND (v."sharedRoute" IS NULL OR v."sharedRoute"->>'nativeGps' IS DISTINCT FROM ${String(nativeGps)} OR (v."sharedRoute"->>'selectedAt')::bigint <= ${selectedAt}::bigint)
     `;

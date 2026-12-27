@@ -17,7 +17,13 @@ type BrowserPoint = Pick<Location.LocationObject, "timestamp"> & {
 };
 
 type Source = "RIDER" | "VEHICLE";
-type UpdateResponse = { ok: boolean; error?: string };
+// A per-runtime identifier coordinates signed-in clients. It is not an auth token.
+export const vehiclePublisherId = "expo_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2);
+let requested: {trip:string; until:number} | undefined;
+export function chooseExpoBrowser(trip: string) {
+  if (Platform.OS === "web") requested = {trip,until:Date.now()+60000};
+}
+type UpdateResponse = { ok: boolean; ignored?: boolean; selectedBrowser?: boolean; error?: string };
 const SEND_INTERVAL_MS = 5000;
 const REFRESH_INTERVAL_MS = 10000;
 const MAX_FIX_AGE_MS = 15000;
@@ -157,9 +163,11 @@ function createPublisher(source: Source) {
         if (!isCurrent()) return;
         if (!token) { report("Sign in again to share vehicle GPS."); stop(); return; }
         if (!isForeground() || Date.now() - position.timestamp > MAX_FIX_AGE_MS) return;
+        const selection = source === "VEHICLE" && requested?.trip === rideId && requested.until>Date.now() ? requested : undefined;
         const result = await apiRequest<UpdateResponse>("/api/mobile/location/update", {
           method: "POST", token, signal: controller.signal,
           body: {
+            fixAt: position.timestamp, publisher: source==="VEHICLE" ? vehiclePublisherId : undefined, claim:!!selection,
             rideId, source, latitude, longitude, nativeGps: Platform.OS === "ios" || Platform.OS === "android",
             accuracyMeters: accuracy != null && Number.isFinite(accuracy) && accuracy >= 0 ? accuracy : null,
             headingDegrees: heading != null && Number.isFinite(heading) && heading >= 0 && heading <= 360 ? heading : null,
@@ -168,6 +176,12 @@ function createPublisher(source: Source) {
         });
         if (!isCurrent()) return;
         if (!result.ok) throw new Error(result.error || "Location update failed.");
+        if (selection && selection===requested && (!result.ignored || result.selectedBrowser)) requested=undefined;
+        if (source==="VEHICLE" && result.ignored) {
+          report("GPS update skipped. Checking the active device and position.");
+          current.lastSentAt=Date.now();
+          return;
+        }
         if (precise) report(null);
         current.lastSentAt = Date.now();
       } catch (error) {
@@ -279,7 +293,7 @@ function createPublisher(source: Source) {
       try {
         const watch = await Location.watchPositionAsync({
           accuracy: source === "VEHICLE" ? Location.Accuracy.High : Location.Accuracy.Balanced,
-          timeInterval: SEND_INTERVAL_MS,
+          timeInterval: source === "VEHICLE" ? 1500 : SEND_INTERVAL_MS,
           distanceInterval: 0,
         }, position => { void send(position); });
         if (!isCurrent()) { watch.remove(); return; }

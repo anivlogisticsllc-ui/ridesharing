@@ -6,6 +6,7 @@ type Props = {
   line?: MapPoint[];
   target?: MapPoint | null;
   pickup?: boolean;
+  riderOnly?: boolean;
   rider?: MapPoint | null;
 
   location: { latitude: number; longitude: number } | null;

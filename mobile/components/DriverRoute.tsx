@@ -1,3 +1,4 @@
+import { vehiclePublisherId } from "../services/liveLocation";
 import { getAuthToken } from "../services/auth";
 import { apiRequest } from "../services/api";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -47,7 +48,19 @@ export default function DriverRoute({ rideId, pickup, lat, lng, fix, shared, mir
   const misses = useRef(0);
   const stamp = useRef(0);
   const {height} = useWindowDimensions();
-  const [voice, setVoice] = useState(Platform.OS !== "web");
+  const [voice, setVoice] = useState(true);
+  const preferredVoice = useRef<string | undefined>(undefined);
+  useEffect(()=>{
+    let active=true;
+    void Speech.getAvailableVoicesAsync().then(voices=>{
+      const us=voices.filter(v=>/^en[-_]US/i.test(v.language));
+      const best=us.find(v=>/premium|natural/i.test(v.name)) ??
+        us.find(v=>/enhanced/i.test(String(v.quality))) ??
+        us.find(v=>/samantha|ava/i.test(v.name));
+      if (active) preferredVoice.current=best?.identifier;
+    }).catch(()=>{ /* The platform default is still available. */ });
+    return ()=>{active=false;};
+  },[]);
   const [voiceError,setVoiceError] = useState(false);
   const spoken = useRef(new Map<string,number>());
   const route = phoneActive ? undefined : routes[choice];
@@ -60,7 +73,7 @@ export default function DriverRoute({ rideId, pickup, lat, lng, fix, shared, mir
     const size = Math.min(2000, coords.length);
     const points = Array.from({length:size}, (_,i) =>
       coords[Math.round(i*(coords.length-1)/(size-1))].map(v => Number(v.toFixed(6))));
-    const body = { rideId, nativeGps:Platform.OS !== "web", updated, selectedAt: Math.max(Date.now(),updated), points, distance, duration };
+    const body = { rideId, publisher:vehiclePublisherId, nativeGps:Platform.OS !== "web", updated, selectedAt: Math.max(Date.now(),updated), points, distance, duration };
     let closed = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     async function publish(attempt: number) {
@@ -133,7 +146,7 @@ export default function DriverRoute({ rideId, pickup, lat, lng, fix, shared, mir
         if (request.current === ctl) {
           last.current = Date.now();
           retryDelay.current = Math.min(120000, retryDelay.current * 2 || 10000);
-          setRoutes([]);
+          // Keep the previous geometry during a temporary request failure.
           setMessage("Directions unavailable. Retrying automatically with fresh GPS.");
         }
       } finally {
@@ -151,7 +164,7 @@ export default function DriverRoute({ rideId, pickup, lat, lng, fix, shared, mir
     !(Date.parse(i.start_time ?? "") > Date.now()) && !(Date.parse(i.end_time ?? "") <= Date.now()));
   const hazard = incident ? (incident.closed ? "Road closure" : incident.type.replace(/_/g," ")) +
     (incident.description ? " · "+incident.description : "") : "";
-  const trusted = !!fix && !!match && match.gap <= 50 && !busy && !pickup && !phoneActive;
+  const trusted = !!fix && !!match && match.gap <= 50 && !busy && !pickup && !phoneActive && !retryDelay.current;
   const cue = trusted && match ? steps?.[match.index]?.voiceInstructions
     ?.filter(v => Number.isFinite(v.distanceAlongGeometry) && v.distanceAlongGeometry >= match.ahead &&
       v.distanceAlongGeometry - match.ahead < 65 && typeof v.announcement === "string")
@@ -159,34 +172,34 @@ export default function DriverRoute({ rideId, pickup, lat, lng, fix, shared, mir
   useEffect(() => {
     if (!voice || !trusted) return;
     const now = Date.now();
-    const phrases = [cue, hazard ? "Reported on route: "+hazard : ""].filter((t):t is string =>
+    const phrases = [match && match.ahead>25 && /you have arrived/i.test(cue??"") ? undefined : cue, hazard ? "Reported on route: "+hazard : ""].filter((t):t is string =>
       !!t && now-(spoken.current.get(t) ?? 0)>90000);
     if (!phrases.length || !fix || Date.now()-fix.at > 15000) return;
     phrases.forEach(t => spoken.current.set(t,now));
-    Speech.speak(phrases.join(". "), {language:"en-US",onError:()=>setVoiceError(true)});
-  },[voice,trusted,cue,hazard,fix]);
+    Speech.speak(phrases.join(". "), {voice:preferredVoice.current, rate:0.96, language:"en-US",onError:()=>setVoiceError(true)});
+  },[voice,trusted,cue,hazard,fix,match]);
   useEffect(() => () => { if (voice) void Speech.stop(); },[voice]);
-  const summary = fallback ?? (fix ? route : undefined);
+  const summary = fallback ?? (fix && !retryDelay.current ? route : undefined);
   const when = fallback?.updated ?? updated;
   const instruction = trusted && next && match ?
-    (match.ahead < 160 ? Math.round(match.ahead * 3.28084)+" ft" : (match.ahead / 1609.344).toFixed(1)+" mi")+" · "+next.maneuver.instruction :
+    (match.ahead < 160 ? Math.round(match.ahead * 3.28084)+" ft" : (match.ahead / 1609.344).toFixed(1)+" mi")+" · "+(match.ahead>25 && next.maneuver.type==="arrive" ? "Continue to destination" : next.maneuver.instruction) :
     phoneActive ? "Phone GPS · Shared view" : status || (!route ? "Checking route…" :
       !match || match.gap > 50 ? "Checking route position…" : "Route to destination");
   return <>
     {!pickup && <View style={{backgroundColor:"#10233e",padding:12,gap:5}}>
       <View style={{flexDirection:"row",alignItems:"center",gap:8}}>
         <Text style={{color:"white",fontSize:19,fontWeight:"700",flex:1}}>{instruction}</Text>
-        {!phoneActive && <Pressable accessibilityRole="button" onPress={()=>{
+        {!phoneActive && <Pressable accessibilityRole="button" accessibilityLabel={voice?"Mute directions":"Enable directions"} onPress={()=>{
           setVoiceError(false); setVoice(!voice);
-          if (!voice) Speech.speak("Voice guidance on",{onError:()=>setVoiceError(true)});
+          if (!voice) Speech.speak("Voice guidance on",{language:"en-US",voice:preferredVoice.current,rate:0.96,onError:()=>setVoiceError(true)});
         }} style={{padding:12,backgroundColor:"#234771",borderRadius:12}}>
-          <Text style={{color:"white"}}>{voice ? "Mute" : "Voice on"}</Text>
+          <Text style={{fontSize:22}}>{voice ? "🔊" : "🔇"}</Text>
         </Pressable>}
       </View>
       {voiceError && <Text style={{color:"#fde68a"}}>Voice unavailable</Text>}
       {!!hazard && fix && <Text style={{color:"#fde68a",fontWeight:"700"}}>Reported on route · {hazard}</Text>}
     </View>}
-    <VehicleTrackingMap location={fix ?? shared} height={pickup ? 280 : Math.round(height*0.8)}
+    <VehicleTrackingMap location={fix ?? shared} riderOnly={pickup && !fix} height={pickup ? 280 : Math.round(height*0.65)}
       line={line} target={end} pickup={pickup} rider={pickup && fix ? shared : null} />
     <View style={{ marginTop: 6, backgroundColor: "#eef2ff", borderRadius: 12, padding: 12, gap: 8 }}>
       <Text style={{ fontWeight: "700" }}>{pickup ? "Route to booked pickup" : "Route to destination"}</Text>
@@ -195,7 +208,7 @@ export default function DriverRoute({ rideId, pickup, lat, lng, fix, shared, mir
       {summary && <Text>{minutes(summary)} min · {(summary.distance / 1609.344).toFixed(1)} mi · ETA {new Date(when + summary.duration * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</Text>}
       {fallback && <Text>Shared route · Updated {new Date(when).toLocaleTimeString()}</Text>}
       {route && fix ? <>
-        {pickup && next && match && !busy && <Text>{next.maneuver.instruction}</Text>}
+        {pickup && next && match && !busy && <Text>{match.ahead>25 && next.maneuver.type==="arrive" ? "Continue to pickup" : next.maneuver.instruction}</Text>}
         {routes.length > 1 ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
           {routes.map((r,i) => <Pressable key={i} accessibilityRole="button" accessibilityState={{selected:i===choice}}
             disabled={busy} onPress={() => { choose(i); misses.current = 0; }} style={{ padding: 10, borderRadius: 12, backgroundColor: choice===i ? "#3730a3" : "white" }}>

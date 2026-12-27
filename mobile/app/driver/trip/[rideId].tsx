@@ -14,7 +14,7 @@ import {
 
 import { apiRequest } from "../../../services/api";
 import { getAuthToken } from "../../../services/auth";
-import { onVehicleFix, startVehicleLiveLocation, stopVehicleLiveLocation } from "../../../services/liveLocation";
+import { chooseExpoBrowser, onVehicleFix, startVehicleLiveLocation, stopVehicleLiveLocation } from "../../../services/liveLocation";
 import { ReportCash } from "../../../components/CashActions";
 import { DriverMenu } from "../../../components/RideMenu";
 import DriverBookingChatModal from "../../../components/DriverBookingChatModal";
@@ -183,6 +183,7 @@ export default function DriverTripDetailsScreen() {
         { token, method: "POST", body: { rideId: targetRideId } }
       );
       if (!result.ok) throw new Error(result.error);
+      if (action === "start-route") chooseExpoBrowser(targetRideId);
       if (action === "complete-ride") { setFinishedId(targetRideId); stopVehicleLiveLocation(); }
       setRefreshKey((value) => value + 1);
     } catch (error) {
@@ -579,7 +580,7 @@ export default function DriverTripDetailsScreen() {
                   <Text accessibilityLiveRegion="polite" style={{flex:1,color:"#854d0e",fontSize:13}}>
                     {gpsNotice || "Waiting for a fresh vehicle position."}
                   </Text>
-                  <Pressable accessibilityRole="button" onPress={() => setGpsAttempt(n => n + 1)}
+                  <Pressable accessibilityRole="button" onPress={() => { chooseExpoBrowser(rideId); setGpsAttempt(n => n + 1); }}
                     style={{padding:14}}>
                     <Text style={{color:"#3730a3",fontWeight:"700"}}>Retry GPS</Text>
                   </Pressable>

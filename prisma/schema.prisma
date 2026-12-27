@@ -346,6 +346,9 @@ model RiderLiveLocation {
 }
 
 model VehicleLiveLocation {
+  gpsPublisher String?
+  gpsBrowser   String?
+  gpsInTrip    Boolean @default(false)
   nativeGps      Boolean  @default(false)
   sharedRoute    Json?
   id             String   @id @default(cuid())
