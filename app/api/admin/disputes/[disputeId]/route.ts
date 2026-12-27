@@ -272,6 +272,12 @@ async function findRefundableRidePayment(args: {
   return candidates.length === 1 ? candidates[0] : null;
 }
 
+function emailEvent(metadata: unknown) {
+  if (!metadata || typeof metadata !== "object" || !("eventType" in metadata)) return null;
+  const event = metadata.eventType;
+  return event === "DISPUTE_EMAIL_SENT" || event === "DISPUTE_EMAIL_DRY_RUN" ? event : null;
+}
+
 export async function GET(_req: NextRequest, context: RouteContext) {
   try {
     const session = await getServerSession(authOptions);
@@ -424,6 +430,7 @@ export async function GET(_req: NextRequest, context: RouteContext) {
       auditLogs: dispute.adminAuditLogs.map((log) => ({
         id: log.id,
         actionType: log.actionType,
+        emailEvent: emailEvent(log.metadata),
         targetType: log.targetType,
         targetId: log.targetId,
         notes: log.notes ?? null,

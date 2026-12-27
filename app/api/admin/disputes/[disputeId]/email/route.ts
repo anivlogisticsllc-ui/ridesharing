@@ -92,9 +92,6 @@ function buildHtmlEmail(args: { lines: string[]; body: string }) {
           </div>
         </div>
 
-        <div style="padding:16px 24px; border-top:1px solid #e2e8f0; background:#f8fafc; font-size:12px; line-height:1.6; color:#64748b;">
-          HDRIVEN Support
-        </div>
       </div>
     </div>
   `;
@@ -200,6 +197,7 @@ export async function POST(req: NextRequest, context: RouteContext) {
       html,
     });
     const wasDryRun = sendResult.dryRun === true;
+    const dryRunReason = sendResult.dryRun ? sendResult.dryRunReason : null;
     await prisma.adminAuditLog.create({
       data: {
         adminUserId: adminId,
@@ -221,6 +219,7 @@ export async function POST(req: NextRequest, context: RouteContext) {
             ? "DISPUTE_EMAIL_DRY_RUN"
             : "DISPUTE_EMAIL_SENT",
           dryRun: wasDryRun,
+          dryRunReason,
         },
       },
     });
@@ -229,7 +228,8 @@ export async function POST(req: NextRequest, context: RouteContext) {
       ok: true,
       sentTo: to,
       subject,
-      dryRun: sendResult.dryRun ?? false,
+      dryRun: wasDryRun,
+      dryRunReason,
     });
   } catch (error) {
     console.error("[POST /api/admin/disputes/[disputeId]/email] error:", error);

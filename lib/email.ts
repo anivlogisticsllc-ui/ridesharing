@@ -117,13 +117,13 @@ async function sendOrLog(args: { to: string; subject: string; html: string; text
   // Allow email delivery to be disabled per environment.
   if (process.env.EMAIL_DELIVERY_ENABLED === "false") {
     console.log("[EMAIL] Delivery disabled for this environment.");
-    return { ok: true as const, dryRun: true as const };
+    return { ok: true as const, dryRun: true as const, dryRunReason: "DELIVERY_DISABLED" as const };
   }
 
   const transporter = getTransport();
   if (!transporter) {
     console.log("[EMAIL] Dry-run: SMTP transport unavailable.");
-    return { ok: true as const, dryRun: true as const };
+    return { ok: true as const, dryRun: true as const, dryRunReason: "SMTP_MISSING" as const };
   }
 
   const info = await transporter.sendMail({

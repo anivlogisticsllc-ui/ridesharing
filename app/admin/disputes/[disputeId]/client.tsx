@@ -11,6 +11,7 @@ import { useParams, useRouter } from "next/navigation";
 type AuditLogItem = {
   id: string;
   actionType: string;
+  emailEvent?: string | null;
   targetType: string;
   targetId: string;
   notes: string | null;
@@ -93,6 +94,7 @@ type SendEmailResponse =
       sentTo: string;
       subject: string;
       dryRun: boolean;
+      dryRunReason?: "DELIVERY_DISABLED" | "SMTP_MISSING" | null;
     }
   | {
       ok: false;
@@ -168,6 +170,8 @@ function statusLabel(v: string | null | undefined) {
 
 function auditActionLabel(v: string | null | undefined) {
   if (!v) return "Unknown action";
+  if (v === "DISPUTE_EMAIL_SENT") return "Email submitted to SMTP";
+  if (v === "DISPUTE_EMAIL_DRY_RUN") return "Email skipped (dry run)";
   if (v === "DISPUTE_MARKED_UNDER_REVIEW") return "Marked under review";
   if (v === "DISPUTE_RESOLVED_RIDER") return "Resolved in rider's favor";
   if (v === "DISPUTE_RESOLVED_DRIVER") return "Resolved in driver's favor";
@@ -550,10 +554,12 @@ export default function AdminDisputeDetailPageClient() {
 
       if (json.dryRun === true) {
         setEmailSuccess(null);
-        setEmailError(
-          `Email was not sent to ${json.sentTo}. ` +
-          "Delivery is disabled or SMTP is unavailable in this environment."
-        );
+        const reason = json.dryRunReason === "DELIVERY_DISABLED"
+          ? "EMAIL_DELIVERY_ENABLED is set to false on this deployment."
+          : json.dryRunReason === "SMTP_MISSING"
+            ? "This deployment is missing SMTP_HOST, SMTP_USER, or SMTP_PASS."
+            : "Delivery is disabled or SMTP is unavailable in this environment.";
+        setEmailError(`Email was not sent to ${json.sentTo}. ${reason}`);
       } else if (json.dryRun === false) {
         setEmailSuccess(
           `Email submitted to SMTP for ${json.sentTo}.`
@@ -1022,7 +1028,7 @@ export default function AdminDisputeDetailPageClient() {
                       <div className="flex flex-col gap-2 md:flex-row md:items-start md:justify-between">
                         <div className="min-w-0">
                           <p className="text-sm font-medium text-slate-900">
-                            {auditActionLabel(log.actionType)}
+                            {auditActionLabel(log.emailEvent ?? log.actionType)}
                           </p>
                           <p className="mt-1 text-xs text-slate-500">
                             Admin: {log.adminUserName || "Unknown"}
