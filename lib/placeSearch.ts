@@ -60,3 +60,28 @@ export function displaySuggestion(s: {detail?:string; label:string; state:string
   }
   return {...s, detail: detail.replace(/, California(?= |$)/i, ", CA")};
 }
+
+// Street queries must not rank unrelated POIs solely by their house number.
+export function numberedStreet(query: string) {
+  return /^\d+[a-z]?(?:-\d+)?\s+\S/i.test(query.trim());
+}
+
+export function rankSuggestions<T extends {
+  streetNumber: string; streetName: string; city: string; label: string;
+  preview?: boolean; venue?: string;
+}>(query: string, rows: T[]): T[] {
+  if (!numberedStreet(query)) return rows;
+  const normalize = (s: string) => s.toLowerCase().replace(/[.,]/g, " ").trim().replace(/\s+/g, " ");
+  const input = normalize(query.split(",")[0]);
+  const number = input.split(" ")[0];
+  const rank = (row: T) => {
+    const street = normalize(row.streetNumber + " " + row.streetName);
+    const address = street.startsWith(input) || normalize(row.label).startsWith(input) ||
+      normalize(street + " " + row.city).startsWith(input);
+    if (address && !row.preview && !row.venue) return 0;
+    if (address || normalize(row.venue || "").startsWith(input)) return 1;
+    if (row.preview || row.venue) return 4;
+    return row.streetNumber === number ? 2 : 3;
+  };
+  return rows.filter(row => rank(row) < 4).sort((a,b) => rank(a) - rank(b));
+}

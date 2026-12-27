@@ -29,16 +29,22 @@ function createPublisher(source: Source) {
     rideId: string;
     watch: Location.LocationSubscription | null;
     timer: ReturnType<typeof setInterval> | null;
+    cleanup?: () => void;
+    upload?: AbortController;
     sending: boolean;
     acquiring: boolean;
     lastSentAt: number;
     lastWarningAt: number;
   };
   let session: Session | null = null;
+  let previousFix: { rideId: string; at: number } | null = null;
+  let nativeReadRide = "";
 
   function stop(): void {
     const previous = session;
     session = null;
+    previous?.cleanup?.();
+    previous?.upload?.abort();
     previous?.watch?.remove();
     if (previous?.timer) clearInterval(previous.timer);
     // Backend ride-status checks reject any already submitted late updates.
@@ -65,6 +71,53 @@ function createPublisher(source: Source) {
       console.warn(`[${source} GPS]`, error);
     }
 
+    let latestFix = previousFix?.rideId === rideId ? previousFix.at : 0;
+    let lastSignal = Date.now();
+    // Run a standard-accuracy request alongside a continuous high-accuracy
+    // watch. Both must pass the same freshness and accuracy checks.
+    let tryBalanced = true;
+    let readDeadline: ReturnType<typeof setTimeout> | undefined;
+    let readSequence = 0;
+
+    // Recreate the subscription on resume, or if both watch and polling go silent.
+    // The old session's callbacks become inert before the replacement starts.
+    function armRecovery() {
+      if (source !== "VEHICLE") return;
+      const restart = () => {
+        if (!isCurrent() || !isForeground()) return;
+        stop();
+        void start(rideId, notify);
+      };
+      const subscription = AppState.addEventListener("change", state => {
+        if (state === "active") restart();
+      });
+      const web = Platform.OS === "web" ? globalThis as unknown as {
+        addEventListener?: (name: string, fn: () => void) => void;
+        removeEventListener?: (name: string, fn: () => void) => void;
+      } : null;
+      web?.addEventListener?.("online", restart);
+      current.cleanup = () => {
+        subscription.remove();
+        web?.removeEventListener?.("online", restart);
+        clearTimeout(readDeadline);
+      };
+    }
+
+    function poll(read: () => void) {
+      lastSignal = Date.now();
+      current.timer = setInterval(() => {
+        if (!isCurrent() || !isForeground()) return;
+        if (source === "VEHICLE" && Date.now() - lastSignal >= 30000) {
+          report("No GPS response. Restarting vehicle location.");
+          stop();
+          void start(rideId, notify);
+          return;
+        }
+        read();
+      }, source === "VEHICLE" && Platform.OS === "web" ? 5000 : REFRESH_INTERVAL_MS);
+      read();
+    }
+
     async function send(position: BrowserPoint): Promise<void> {
       if (!isCurrent() || !isForeground()) return;
       const age = Date.now() - position.timestamp;
@@ -72,8 +125,21 @@ function createPublisher(source: Source) {
       if (!Number.isFinite(age) || age < -5000 || age > MAX_FIX_AGE_MS ||
           !Number.isFinite(latitude) || Math.abs(latitude) > 90 ||
           !Number.isFinite(longitude) || Math.abs(longitude) > 180) {
+        if (Date.now() - latestFix < MAX_FIX_AGE_MS) return;
         report("The location reading is stale or invalid. Waiting for a fresh position.");
         return;
+      }
+      if (source === "VEHICLE") {
+        if (position.timestamp <= latestFix) return;
+        if (accuracy == null || !Number.isFinite(accuracy) || accuracy < 0 || accuracy > 100) {
+          if (Date.now() - latestFix >= MAX_FIX_AGE_MS)
+            report("Waiting for vehicle GPS accurate to 100 m or better. Retrying automatically.");
+          return;
+        }
+        latestFix = position.timestamp;
+        previousFix = { rideId, at: latestFix };
+        lastSignal = Date.now();
+        tryBalanced = false;
       }
       const precise = accuracy == null || (accuracy >= 0 && accuracy <= 100);
       if (!precise) report("Location accuracy is worse than 100 m. Try a device with precise GPS.");
@@ -84,6 +150,7 @@ function createPublisher(source: Source) {
       if (current.sending || Date.now() - current.lastSentAt < SEND_INTERVAL_MS) return;
       current.sending = true;
       const controller = new AbortController();
+      current.upload = controller;
       const timeout = setTimeout(() => controller.abort(), 12000);
       try {
         const token = await getAuthToken();
@@ -99,6 +166,7 @@ function createPublisher(source: Source) {
             speedMetersSec: speed != null && Number.isFinite(speed) && speed >= 0 ? speed : null,
           },
         });
+        if (!isCurrent()) return;
         if (!result.ok) throw new Error(result.error || "Location update failed.");
         if (precise) report(null);
         current.lastSentAt = Date.now();
@@ -111,11 +179,15 @@ function createPublisher(source: Source) {
           report("Could not share vehicle GPS with HDRIVEN. Check your connection. Retrying.");
           warn(error);
         }
-      } finally { clearTimeout(timeout); current.sending = false; }
+      } finally { clearTimeout(timeout); current.upload = undefined; current.sending = false; }
     }
 
     async function acquireFreshPosition(): Promise<void> {
       if (!isCurrent() || !isForeground() || current.acquiring) return;
+      // Expo one-shot requests have no cancellation handle. Keep at most
+      // one outstanding while replacement watches recover independently.
+      if (source === "VEHICLE" && nativeReadRide === rideId) return;
+      if (source === "VEHICLE") nativeReadRide = rideId;
       current.acquiring = true;
       try {
         // Obtain a new fix, including while stationary. Never renew a cached
@@ -125,7 +197,10 @@ function createPublisher(source: Source) {
         });
         await send(position);
       } catch (error) { warn(error); }
-      finally { current.acquiring = false; }
+      finally {
+        current.acquiring = false;
+        if (nativeReadRide === rideId) nativeReadRide = "";
+      }
     }
 
     try {
@@ -143,13 +218,13 @@ function createPublisher(source: Source) {
           stop();
           return;
         }
-        const opts = { enableHighAccuracy: true, maximumAge: 0, timeout: 9000 };
+        const opts = { enableHighAccuracy: true, maximumAge: 0, timeout: 25000 };
         const fail = ({code}: {code: number}) => {
           if (!isCurrent()) return;
           if (code === 1) {
             report("Location blocked. Allow location for this site and browser, then tap Retry GPS.");
             stop();
-          } else if (Date.now() - current.lastSentAt >= MAX_FIX_AGE_MS) {
+          } else if (Date.now() - Math.max(latestFix, current.lastSentAt) >= MAX_FIX_AGE_MS) {
             report(code === 3 ? "GPS timed out. Retrying automatically."
               : "Position unavailable. Check device location services. Retrying automatically.");
           }
@@ -157,15 +232,32 @@ function createPublisher(source: Source) {
         const read = () => {
           if (!isCurrent() || !isForeground() || current.acquiring) return;
           current.acquiring = true;
+          const sequence = ++readSequence;
+          const finish = () => {
+            if (!isCurrent() || sequence !== readSequence) return false;
+            ++readSequence;
+            clearTimeout(readDeadline);
+            current.acquiring = false;
+            return true;
+          };
+          const failed = (error: {code: number}) => {
+            if (!finish()) return;
+            if (Date.now() - latestFix >= MAX_FIX_AGE_MS) tryBalanced = true;
+            fail(error);
+          };
+          // Some browsers suspend the geolocation timeout. Release the poll
+          // independently and ignore a delayed callback from that request.
+          readDeadline = setTimeout(() => failed({code: 3}), 4800);
           try {
             geo.getCurrentPosition(point => {
-              current.acquiring = false;
+              if (!finish()) return;
+              tryBalanced = false;
               void send(point);
-            }, error => { current.acquiring = false; fail(error); }, opts);
-          } catch { current.acquiring = false; fail({code: 2}); }
+            }, failed, { ...opts, timeout: 4500, enableHighAccuracy: !tryBalanced });
+          } catch { failed({code: 2}); }
         };
-        current.timer = setInterval(read, REFRESH_INTERVAL_MS);
-        read();
+        armRecovery();
+        poll(read);
         if (!isCurrent()) return;
         try {
           const id = geo.watchPosition(point => { void send(point); }, fail, opts);
@@ -182,8 +274,8 @@ function createPublisher(source: Source) {
       const enabled = await Location.hasServicesEnabledAsync();
       if (!isCurrent()) return;
       if (!enabled) { report("Enable device location services, then tap Retry GPS."); warn("Location services are disabled."); stop(); return; }
-      current.timer = setInterval(() => { void acquireFreshPosition(); }, REFRESH_INTERVAL_MS);
-      void acquireFreshPosition();
+      armRecovery();
+      poll(() => { void acquireFreshPosition(); });
       try {
         const watch = await Location.watchPositionAsync({
           accuracy: source === "VEHICLE" ? Location.Accuracy.High : Location.Accuracy.Balanced,

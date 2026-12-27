@@ -47,6 +47,12 @@ type LiveLocationResponse =
       rideStatus: string;
       trackingActive: boolean;
       route?: SharedRoute | null;
+      lastKnownLocations?: Array<{
+        source: "RIDER" | "VEHICLE";
+        latitude: number;
+        longitude: number;
+        recordedAt: string;
+      }>;
       locations: Array<{
         source: "RIDER" | "VEHICLE";
         latitude: number;
@@ -396,18 +402,26 @@ export default function RiderTripDetailsScreen() {
 
     let active = true;
     let pending = false;
+    let request: AbortController | undefined;
+    let expiry: ReturnType<typeof setTimeout> | undefined;
+    let hasPoint = false;
+    setLocationMessage("Waiting for vehicle GPS…");
 
     const fetchVehicleLocation = async () => {
       if (pending) return;
 
       pending = true;
+      const controller = new AbortController();
+      request = controller;
+      const timeout = setTimeout(() => controller.abort(), 10000);
 
       try {
         const token = await getAuthToken();
+        if (!active || controller.signal.aborted) return;
 
         const response = await apiRequest<LiveLocationResponse>(
           `/api/mobile/location/live?rideId=${encodeURIComponent(rideId)}&revision=${encodeURIComponent(revision)}`,
-          { token }
+          { token, signal: controller.signal }
         );
 
         if (!active) return;
@@ -423,6 +437,8 @@ export default function RiderTripDetailsScreen() {
         if (!response.trackingActive || response.rideId !== rideId || response.rideStatus !== booking?.rideStatus) {
           setSharedRoute(null);
           revision = "";
+          clearTimeout(expiry);
+          hasPoint = false;
           // Tracking has ended.
           setVehicleLocation(null);
           setLocationMessage(null);
@@ -433,12 +449,13 @@ export default function RiderTripDetailsScreen() {
           revision = response.route?.revision ?? "";
           setSharedRoute(response.route);
         }
-        const vehicle = response.locations.find(
-          (location) => location.source === "VEHICLE"
-        );
+        const live = response.locations.find(item => item.source === "VEHICLE");
+        const vehicle = live ?? response.lastKnownLocations?.find(item => item.source === "VEHICLE");
+        const age = vehicle ? Date.now() - Date.parse(vehicle.recordedAt) : Infinity;
+        clearTimeout(expiry);
 
         if (
-          vehicle &&
+          vehicle && Number.isFinite(age) && age < 120000 &&
           Number.isFinite(vehicle.latitude) &&
           Number.isFinite(vehicle.longitude)
         ) {
@@ -457,34 +474,48 @@ export default function RiderTripDetailsScreen() {
             };
           });
 
-          setLocationMessage(null);
+          hasPoint = true;
+          const time = new Date(vehicle.recordedAt).toLocaleTimeString();
+          setLocationMessage(live ? null : "Last vehicle update " + time + ". Waiting for fresh GPS.");
+          expiry = setTimeout(() => {
+            if (!active) return;
+            hasPoint = false;
+            setVehicleLocation(null);
+            setLocationMessage("Waiting for fresh vehicle GPS.");
+          }, 120000 - Math.max(0,age));
         } else {
-          // GPS may temporarily be stale or unavailable.
-          // Preserve the last known position.
-          setLocationMessage(
-            "Vehicle GPS temporarily unavailable. Showing last known location."
-          );
+          hasPoint = false;
+          setVehicleLocation(null);
+          setLocationMessage("Waiting for fresh vehicle GPS.");
         }
       } catch {
         if (active) {
           // Network errors should not destroy the map.
           setLocationMessage(
-            "Unable to refresh GPS. Showing last known location."
+            hasPoint ? "Connection interrupted. Showing last known vehicle location."
+              : "Unable to refresh vehicle location. Retrying."
           );
         }
       } finally {
+        clearTimeout(timeout);
         pending = false;
       }
     };
 
     void fetchVehicleLocation();
 
+    const resume = AppState.addEventListener("change", state => {
+      if (state === "active") void fetchVehicleLocation();
+    });
     const interval = setInterval(() => {
       void fetchVehicleLocation();
     }, 5000);
 
     return () => {
       active = false;
+      request?.abort();
+      clearTimeout(expiry);
+      resume.remove();
       clearInterval(interval);
     };
   }, [rideId, booking?.rideStatus]);
@@ -955,7 +986,7 @@ export default function RiderTripDetailsScreen() {
               marginBottom: 10,
             }}
           >
-            Live vehicle location
+            Vehicle location
           </Text>
 
       <VehicleTrackingMap

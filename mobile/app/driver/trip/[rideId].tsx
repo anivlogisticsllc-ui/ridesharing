@@ -332,7 +332,9 @@ export default function DriverTripDetailsScreen() {
   const [localFix, setLocalFix] = useState<(Position & { trip: string; at: number; accuracy: number | null }) | null>(null);
   useEffect(() => {
     setLocalFix(null);
-    if (!rideId || !desiredSource) return;
+    // The vehicle source stays the same from pickup to meter start.
+    // Preserve an unexpired fix until its original 15-second deadline.
+    if (!rideId || !sharing) return;
     let expiry: ReturnType<typeof setTimeout> | undefined;
     let latest = 0;
     const unsubscribe = onVehicleFix((trip, fix) => {
@@ -343,7 +345,7 @@ export default function DriverTripDetailsScreen() {
       expiry = setTimeout(() => setLocalFix(null), Math.max(0, fix.at + 15000 - Date.now()));
     });
     return () => { unsubscribe(); clearTimeout(expiry); };
-  }, [rideId, desiredSource]);
+  }, [rideId, sharing]);
 
   useEffect(() => {
     setMapPosition(null);

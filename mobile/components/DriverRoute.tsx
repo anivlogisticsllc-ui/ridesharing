@@ -42,6 +42,7 @@ export default function DriverRoute({ rideId, pickup, lat, lng, fix, shared, mir
   const [busy, setBusy] = useState(false);
   const request = useRef<AbortController | null>(null);
   const last = useRef(0);
+  const retryDelay = useRef(0);
   const manual = useRef(0);
   const misses = useRef(0);
   const stamp = useRef(0);
@@ -102,7 +103,8 @@ export default function DriverRoute({ rideId, pickup, lat, lng, fix, shared, mir
     }
     const forced = retry !== manual.current;
     const offRoute = misses.current >= 2;
-    if (!forced && now - last.current < (offRoute ? 30000 : 120000)) return;
+    const wait = retryDelay.current || (offRoute ? 30000 : 120000);
+    if (!forced && now - last.current < wait) return;
     manual.current = retry;
     last.current = now;
     misses.current = 0;
@@ -122,14 +124,17 @@ export default function DriverRoute({ rideId, pickup, lat, lng, fix, shared, mir
         const list = Array.isArray(data.routes) ? data.routes.filter(valid).sort((a,b) => a.duration-b.duration) : [];
         if (!list.length) throw Error();
         if (request.current !== ctl) return;
+        retryDelay.current = 0;
         setRoutes(list);
         choose(0);
         setUpdated(Date.now());
         setMessage("");
       } catch {
         if (request.current === ctl) {
+          last.current = Date.now();
+          retryDelay.current = Math.min(120000, retryDelay.current * 2 || 10000);
           setRoutes([]);
-          setMessage("Directions unavailable. Check your connection and Mapbox settings, then retry.");
+          setMessage("Directions unavailable. Retrying automatically with fresh GPS.");
         }
       } finally {
         clearTimeout(timeout);

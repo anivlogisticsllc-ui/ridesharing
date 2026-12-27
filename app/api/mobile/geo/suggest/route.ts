@@ -1,4 +1,4 @@
-import { places, displaySuggestion } from "@/lib/placeSearch";
+import { places, displaySuggestion, numberedStreet, rankSuggestions } from "@/lib/placeSearch";
 // app/api/mobile/geo/suggest/route.ts
 
 import { NextRequest, NextResponse } from "next/server";
@@ -111,9 +111,9 @@ export async function GET(req: NextRequest) {
 
   const matches = searchParams.get("places")==="1" ? await places(q,token,nearLat,nearLng,
     makeBoundingBox(nearLat,nearLng,MAX_RADIUS_MILES)) : [];
-  const respond = (rows: Suggestion[]) => NextResponse.json({ok:true,suggestions:rows.map(displaySuggestion)},
+  const respond = (rows: Suggestion[]) => NextResponse.json({ok:true,suggestions:rankSuggestions(q, rows).map(displaySuggestion)},
     {headers:{...corsHeaders,"Cache-Control":"private, no-store"}});
-  if (matches.some(m=>!m.preview)) return respond(matches);
+  if (!numberedStreet(q) && matches.some(m=>!m.preview)) return respond(matches);
   try {
     const url = new URL(
       `https://api.mapbox.com/geocoding/v5/mapbox.places/${encodeURIComponent(q)}.json`

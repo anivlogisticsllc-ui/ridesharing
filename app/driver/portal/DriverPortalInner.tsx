@@ -1532,23 +1532,37 @@ function VehicleLocationPublisher({
     let inFlight = false;
     let lastSentAt = 0;
     const minIntervalMs = 5000;
+    let latestFix = 0;
+    let upload: AbortController | undefined;
 
     async function publish(position: GeolocationPosition) {
-      if (disposed || inFlight || Date.now() - lastSentAt < minIntervalMs) return;
+      if (disposed || inFlight || document.hidden || Date.now() - lastSentAt < minIntervalMs) return;
+      const age = Date.now() - position.timestamp;
+      if (!Number.isFinite(age) || age < -5000 || age > 15000 || position.timestamp <= latestFix) return;
 
       const { latitude, longitude, accuracy, heading, speed } = position.coords;
-      if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return;
+      if (!Number.isFinite(latitude) || !Number.isFinite(longitude) ||
+          Math.abs(latitude) > 90 || Math.abs(longitude) > 180) return;
+      if (!Number.isFinite(accuracy) || accuracy < 0 || accuracy > 100) {
+        if (Date.now() - latestFix >= 15000) setGpsMessage("Waiting for vehicle GPS accurate to 100 m or better.");
+        return;
+      }
+      latestFix = position.timestamp;
+      const controller = new AbortController();
+      upload = controller;
+      const deadline = window.setTimeout(() => controller.abort(), 12000);
 
       inFlight = true;
       lastSentAt = Date.now();
 
       try {
         for (const rideId of ids) {
-          if (disposed) break;
+          if (disposed || controller.signal.aborted || Date.now() - position.timestamp > 15000) break;
           if (rejected.has(rideId)) continue;
           window.dispatchEvent(new CustomEvent("hdriven:route-fix", {detail:{rideId,latitude,longitude,accuracy,at:position.timestamp}}));
 
           const response = await fetch("/api/mobile/location/update", {
+            signal: controller.signal,
             method: "POST",
             credentials: "same-origin",
             headers: { "Content-Type": "application/json" },
@@ -1583,14 +1597,43 @@ function VehicleLocationPublisher({
         console.warn("[vehicle GPS] Unable to publish position:", error);
         if (!disposed) setGpsMessage("Vehicle GPS connection failed. Retrying.");
       } finally {
+        window.clearTimeout(deadline);
+        upload = undefined;
         inFlight = false;
       }
     }
 
+    // Stationary browsers may stop firing watch callbacks. Request a new
+    // reading separately, without re-publishing cached coordinates.
+    let blocked = false;
+    let pendingUntil = 0;
+    let sequence = 0;
+    function poll() {
+      if (disposed || blocked || document.hidden || rejected.size === ids.length ||
+          Date.now() < pendingUntil || Date.now() - latestFix < 4500) return;
+      const request = ++sequence;
+      pendingUntil = Date.now() + 4900;
+      navigator.geolocation.getCurrentPosition(position => {
+        if (disposed || request !== sequence) return;
+        pendingUntil = 0;
+        void publish(position);
+      }, error => {
+        if (disposed || request !== sequence) return;
+        pendingUntil = 0;
+        if (error.code === 1) {
+          blocked = true;
+          setGpsMessage("Allow location access and reload the driver portal.");
+        } else if (Date.now() - latestFix >= 15000) {
+          setGpsMessage("Waiting for fresh vehicle GPS. Retrying automatically.");
+        }
+      }, { enableHighAccuracy: false, maximumAge: 0, timeout: 4500 });
+    }
     const watchId = navigator.geolocation.watchPosition(
       (position) => { void publish(position); },
       (error) => {
         if (disposed) return;
+        if (error.code === 1) blocked = true;
+        else if (Date.now() - latestFix < 15000) return;
         console.warn("[vehicle GPS] Browser location error:", error.message);
         setGpsMessage(
           error.code === 1
@@ -1598,11 +1641,19 @@ function VehicleLocationPublisher({
             : `Vehicle GPS unavailable: ${error.message}`
         );
       },
-      { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 25000 }
     );
+    poll();
+    const timer = window.setInterval(poll, 5000);
+    document.addEventListener("visibilitychange", poll);
+    window.addEventListener("online", poll);
 
     return () => {
       disposed = true;
+      upload?.abort();
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", poll);
+      window.removeEventListener("online", poll);
       navigator.geolocation.clearWatch(watchId);
     };
   }, [enabled, rideIdsKey]);

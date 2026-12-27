@@ -43,6 +43,8 @@ function Tracking({ rideId, phase, viewer, routeStops }: Props) {
     const { signal } = controller;
     let timer: number;
     let revision = "";
+    let expires = 0;
+    let expiry: number | undefined;
     async function refresh() {
       const request = new AbortController();
       const abort = () => request.abort();
@@ -52,6 +54,13 @@ function Tracking({ rideId, phase, viewer, routeStops }: Props) {
         const response = await fetch("/api/mobile/location/live?rideId=" + encodeURIComponent(rideId) + "&revision=" + encodeURIComponent(revision), {
           cache: "no-store", credentials: "same-origin", signal: request.signal,
         });
+        if (signal.aborted) return;
+        if (response.status === 401 || response.status === 403 || response.status === 404) {
+          expires = 0;
+          window.clearTimeout(expiry);
+          setSharedRoute(null);
+          revision = "";
+        }
         if (!response.ok) throw new Error("GPS request failed (" + response.status + ").");
         const data = await response.json();
         if (signal.aborted) return;
@@ -68,15 +77,27 @@ function Tracking({ rideId, phase, viewer, routeStops }: Props) {
         const valid = active && current && current.source === (showRider ? "RIDER" : "VEHICLE")
           && Number.isFinite(current.latitude) && Number.isFinite(current.longitude)
           && Math.abs(current.latitude) <= 90 && Math.abs(current.longitude) <= 180;
+        window.clearTimeout(expiry);
+        expires = valid && current ? Date.parse(current.recordedAt) + 120000 : 0;
         setPoint(valid && current ? current : null);
+        if (expires > 0) {
+          expiry = window.setTimeout(() => {
+            setPoint(null);
+            setNotice("Waiting for fresh GPS.");
+          }, Math.max(0, Math.min(120000, expires - Date.now())));
+        }
         setNotice(!active ? "Trip status changed. Waiting for portal refresh." :
           !valid ? "Waiting for a fresh GPS position…" : fresh ? "" : "Last known position. Waiting for live GPS…");
         if (!data.trackingActive) return;
       } catch (error) {
         if (signal.aborted) return;
-        setPoint(null);
+        if (expires > Date.now()) {
+          setNotice("Connection interrupted. Showing last known position.");
+        } else {
+          setPoint(null);
+          setNotice(error instanceof Error ? error.message : "GPS unavailable.");
+        }
         setPickup(false);
-        setNotice(error instanceof Error ? error.message : "GPS unavailable.");
       } finally {
         window.clearTimeout(timeout);
         signal.removeEventListener("abort", abort);
@@ -84,7 +105,11 @@ function Tracking({ rideId, phase, viewer, routeStops }: Props) {
       if (!signal.aborted) timer = window.setTimeout(refresh, 5000);
     }
     void refresh();
-    return () => { controller.abort(); window.clearTimeout(timer); };
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      window.clearTimeout(expiry);
+    };
   }, [rideId, phase, viewer, showRider, retry]);
 
   useEffect(() => {
