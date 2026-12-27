@@ -157,6 +157,16 @@ export default async function handler(
   req: NextApiRequest,
   res: NextApiResponse<ApiResponse>
 ) {
+  const trace = process.env.NODE_ENV === "development" && !process.env.VERCEL;
+  if (trace && req.method === "GET" && req.query.probe === "10a2") {
+    const at = new Date();
+    console.info("[10A2] local completion handler", {
+      testKey: process.env.STRIPE_SECRET_KEY?.startsWith("sk_test_") === true,
+      tipMinutes: (usesShortWindow(at) ? tipWindowMs : TIP_WINDOW_MS) / 60000,
+      pricingEnabled: useSandboxPricing(at),
+      cardFeeEnabled: process.env.HDRIVEN_CARD_FEE_SANDBOX === "true",
+    });
+  }
   if (prepareDriverRoute(req, res)) return;
 
   const requestStartedAt = Date.now();
@@ -429,6 +439,13 @@ export default async function handler(
       return res.status(result.status).json({ ok: false, error: result.error });
     }
 
+    if (trace) {
+      console.info("[10A2] completion result", result.alreadyCompleted ?
+        {alreadyCompleted:true} :
+        {alreadyCompleted:false, fare:result.receipt.finalAmountCents,
+          fee:result.usageFeeCents, hasAuthorization:!!result.authorizedId,
+          tipMinutes:(usesShortWindow(result.completionTime) ? tipWindowMs : TIP_WINDOW_MS)/60000});
+    }
     if (result.alreadyCompleted) {
       mark("already completed response");
       return res.status(200).json({

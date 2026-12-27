@@ -3,6 +3,7 @@
 
 "use client";
 
+import { disputeDraft, paymentSummary } from "@/lib/disputeEmail";
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
@@ -40,6 +41,7 @@ type AdminDisputeDetailResponse =
         paymentType: string | null;
         cashNotPaidAt: string | null;
         fallbackCardChargedAt: string | null;
+        stripePaymentIntentId?: string | null;
         cashNotPaidReason: string | null;
         cashNotPaidNote: string | null;
         baseAmountCents: number | null;
@@ -97,6 +99,16 @@ type SendEmailResponse =
     };
 
 type EmailRecipientKind = "RIDER" | "DRIVER" | "CUSTOM";
+
+function disputeTime(value: string) {
+  const instant = new Date(value);
+  if (!Number.isFinite(instant.getTime())) return "Unknown";
+  const format = (timeZone:string) => instant.toLocaleString("en-US", {
+    timeZone, year:"numeric",month:"short",day:"numeric",hour:"numeric",
+    minute:"2-digit",second:"2-digit",timeZoneName:"short"
+  });
+  return format("America/Los_Angeles")+" · "+format("UTC");
+}
 
 function money(cents: number | null | undefined, currency?: string | null) {
   const amount = (typeof cents === "number" ? cents : 0) / 100;
@@ -165,34 +177,6 @@ function auditActionLabel(v: string | null | undefined) {
   }
   if (v === "DISPUTE_EMAIL_SENT") return "Email sent";
   return v;
-}
-
-function buildDefaultSubject(routeLabel: string) {
-  return `HDRIVEN dispute update: ${routeLabel}`;
-}
-
-function buildDefaultMessage(args: {
-  recipientName: string | null | undefined;
-  routeLabel: string;
-  status: string;
-  adminNotes: string;
-}) {
-  const name = args.recipientName?.trim() || "there";
-  const notes = args.adminNotes.trim();
-
-  return [
-    `Hello ${name},`,
-    "",
-    "This is an update regarding the HDRIVEN fallback charge dispute.",
-    "",
-    `Route: ${args.routeLabel}`,
-    `Current status: ${statusLabel(args.status)}`,
-    ...(notes ? ["", "Admin notes:", notes] : []),
-    "",
-    "If you have any supporting details, you may reply to this message.",
-    "",
-    "HDRIVEN Admin",
-  ].join("\n");
 }
 
 export default function AdminDisputeDetailPageClient() {
@@ -279,15 +263,9 @@ export default function AdminDisputeDetailPageClient() {
       setEmailTo(getRecipientEmail(kind));
     }
 
-    setEmailSubject(buildDefaultSubject(routeLabel));
-    setEmailBody(
-      buildDefaultMessage({
-        recipientName: getRecipientName(kind),
-        routeLabel,
-        status: data.dispute.status,
-        adminNotes: data.dispute.adminNotes || "",
-      })
-    );
+    const draft = disputeDraft(kind, getRecipientName(kind), routeLabel, data.dispute, data.booking);
+    setEmailSubject(draft.subject);
+    setEmailBody(draft.body);
     setEmailError(null);
     setEmailSuccess(null);
   }
@@ -362,15 +340,9 @@ export default function AdminDisputeDetailPageClient() {
 
           setEmailRecipientKind("CUSTOM");
           setEmailTo("");
-          setEmailSubject(buildDefaultSubject(nextRouteLabel));
-          setEmailBody(
-            buildDefaultMessage({
-              recipientName: json.ride.riderName,
-              routeLabel: nextRouteLabel,
-              status: json.dispute.status,
-              adminNotes: json.dispute.adminNotes || "",
-            })
-          );
+          const draft = disputeDraft("CUSTOM", null, nextRouteLabel, json.dispute, json.booking);
+          setEmailSubject(draft.subject);
+          setEmailBody(draft.body);
         }
 
         await markRelatedNotificationsRead(json.dispute.id, json.dispute.bookingId);
@@ -400,15 +372,9 @@ export default function AdminDisputeDetailPageClient() {
     if (!data || !data.ok) return;
     if (emailRecipientKind === "CUSTOM") return;
 
-    setEmailSubject(buildDefaultSubject(routeLabel));
-    setEmailBody(
-      buildDefaultMessage({
-        recipientName: getRecipientName(emailRecipientKind),
-        routeLabel,
-        status: data.dispute.status,
-        adminNotes: data.dispute.adminNotes || "",
-      })
-    );
+    const draft = disputeDraft(emailRecipientKind, getRecipientName(emailRecipientKind), routeLabel, data.dispute, data.booking);
+    setEmailSubject(draft.subject);
+    setEmailBody(draft.body);
   }, [data, emailRecipientKind, routeLabel]);
 
   useEffect(() => {
@@ -417,7 +383,7 @@ export default function AdminDisputeDetailPageClient() {
     }
   }, [status]);
 
-  async function handleSave() {
+  async function handleSave(verifyOnly=false) {
     if (!disputeId || !data || !data.ok) return;
 
     try {
@@ -438,8 +404,9 @@ export default function AdminDisputeDetailPageClient() {
       const res = await fetch(
         `/api/admin/disputes/${encodeURIComponent(disputeId)}`,
         {
-          method: "PATCH",
+          method: verifyOnly ? "POST" : "PATCH",
           headers: {
+            ...(verifyOnly ? {"x-hdriven-action":"verify-existing-refund"} : {}),
             "Content-Type": "application/json",
           },
           body: JSON.stringify({
@@ -448,7 +415,7 @@ export default function AdminDisputeDetailPageClient() {
             refundAmountCents,
             markRefundIssued:
               status === "RESOLVED_RIDER" &&
-              markRefundIssued,
+              (verifyOnly || markRefundIssued),
           }),
         }
       );
@@ -473,7 +440,7 @@ export default function AdminDisputeDetailPageClient() {
         );
       }
 
-      setSaveSuccess("Dispute updated successfully.");
+      setSaveSuccess(verifyOnly ? "Existing Stripe refund verified. Decision saved without a new refund." : "Dispute updated successfully.");
 
       setData((prev) => {
         if (!prev || !prev.ok) return prev;
@@ -504,16 +471,9 @@ export default function AdminDisputeDetailPageClient() {
       );
 
       // Regenerate the email using the confirmed saved decision.
-      setEmailSubject(buildDefaultSubject(routeLabel));
-
-      setEmailBody(
-        buildDefaultMessage({
-          recipientName: getRecipientName(emailRecipientKind),
-          routeLabel,
-          status: json.dispute.status,
-          adminNotes: json.dispute.adminNotes || "",
-        })
-      );
+      const draft = disputeDraft(emailRecipientKind, getRecipientName(emailRecipientKind), routeLabel, json.dispute, data.booking);
+      setEmailSubject(draft.subject);
+      setEmailBody(draft.body);
 
       setEmailSuccess(null);
       setEmailError(null);
@@ -561,6 +521,7 @@ export default function AdminDisputeDetailPageClient() {
             to: emailTo.trim(),
             subject: emailSubject.trim(),
             body: emailBody.trim(),
+            snapshot: paymentSummary(data.dispute, data.booking).snapshot,
           }),
         }
       );
@@ -680,7 +641,7 @@ export default function AdminDisputeDetailPageClient() {
                     Created at
                   </p>
                   <p className="mt-1 text-sm text-slate-700">
-                    {new Date(data.dispute.createdAt).toLocaleString()}
+                    {disputeTime(data.dispute.createdAt)}
                   </p>
                 </div>
 
@@ -690,7 +651,7 @@ export default function AdminDisputeDetailPageClient() {
                   </p>
                   <p className="mt-1 text-sm text-slate-700">
                     {data.dispute.resolvedAt
-                      ? new Date(data.dispute.resolvedAt).toLocaleString()
+                      ? disputeTime(data.dispute.resolvedAt)
                       : "Not resolved"}
                   </p>
                 </div>
@@ -720,11 +681,11 @@ export default function AdminDisputeDetailPageClient() {
 
                 <div className="md:col-span-2">
                   <p className="text-xs font-medium uppercase tracking-wide text-slate-500">
-                    Refund issued at
+                    Refund recorded at
                   </p>
                   <p className="mt-1 text-sm text-slate-700">
                     {data.dispute.refundIssuedAt
-                      ? new Date(data.dispute.refundIssuedAt).toLocaleString()
+                      ? disputeTime(data.dispute.refundIssuedAt)
                       : "Not recorded"}
                   </p>
                 </div>
@@ -735,6 +696,10 @@ export default function AdminDisputeDetailPageClient() {
               <h2 className="text-sm font-semibold text-slate-900">
                 Original charge
               </h2>
+              <div className="mt-3 space-y-1 break-all rounded-lg bg-slate-50 p-3 text-sm text-slate-700">
+                <p>Booking ID <code>{data.booking.id}</code></p>
+                <p>Stripe payment ID <code>{data.booking.stripePaymentIntentId || "Not recorded"}</code></p>
+              </div>
 
               <div className="mt-4 grid gap-4 md:grid-cols-2">
                 <div>
@@ -770,9 +735,7 @@ export default function AdminDisputeDetailPageClient() {
                   </p>
                   <p className="mt-1 text-sm text-slate-700">
                     {data.booking.fallbackCardChargedAt
-                      ? new Date(
-                          data.booking.fallbackCardChargedAt
-                        ).toLocaleString()
+                      ? disputeTime(data.booking.fallbackCardChargedAt)
                       : "Unknown"}
                   </p>
                 </div>
@@ -899,6 +862,15 @@ export default function AdminDisputeDetailPageClient() {
                   />
                 </div>
 
+                {status==="RESOLVED_RIDER" && (data.dispute.status==="OPEN" || data.dispute.status==="UNDER_REVIEW") && (
+                  <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm">
+                    <p>Did an earlier refund attempt fail to save? Check Stripe and save this decision only if a successful refund already matches this case and amount. This action never issues a new refund.</p>
+                    <button type="button" disabled={saving} onClick={()=>void handleSave(true)}
+                      className="mt-2 rounded-full border border-amber-600 bg-white px-4 py-2 font-semibold disabled:opacity-60">
+                      Verify existing refund and save
+                    </button>
+                  </div>
+                )}
                 {saveError ? (
                   <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">
                     {saveError}
@@ -914,8 +886,8 @@ export default function AdminDisputeDetailPageClient() {
                 <div className="flex flex-wrap gap-3">
                   <button
                     type="button"
-                    onClick={handleSave}
-                    disabled={saving}
+                    onClick={()=>void handleSave()}
+                    disabled={saving || !hasUnsavedChanges}
                     className="rounded-full bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60"
                   >
                     {saving ? "Saving…" : "Save changes"}
@@ -1000,6 +972,11 @@ export default function AdminDisputeDetailPageClient() {
                   />
                 </div>
 
+                <div className="rounded-xl bg-indigo-50 p-4 text-sm text-indigo-950">
+                  <strong>Payment details included below your message</strong>
+                  {paymentSummary(data.dispute, data.booking).lines.map(line => <div key={line}>{line}</div>)}
+                </div>
+
                 {emailError ? (
                   <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">
                     {emailError}
@@ -1055,7 +1032,7 @@ export default function AdminDisputeDetailPageClient() {
                         </div>
 
                         <div className="shrink-0 text-xs text-slate-500">
-                          {new Date(log.createdAt).toLocaleString()}
+                          {disputeTime(log.createdAt)}
                         </div>
                       </div>
                     </div>

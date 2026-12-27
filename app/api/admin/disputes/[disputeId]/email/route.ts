@@ -7,6 +7,7 @@ import { AdminActionType, AdminTargetType, UserRole } from "@prisma/client";
 
 import { authOptions } from "@/pages/api/auth/[...nextauth]";
 import { prisma } from "@/lib/prisma";
+import { paymentSummary } from "@/lib/disputeEmail";
 import { sendEmail } from "@/lib/email";
 
 type SessionUser = {
@@ -22,6 +23,7 @@ type RouteContext = {
 
 type Body = {
   to?: string;
+  snapshot?: string;
   subject?: string;
   body?: string;
 };
@@ -39,7 +41,7 @@ function escapeHtml(value: string) {
     .replaceAll("'", "&#039;");
 }
 
-function buildHtmlEmail(args: { subject: string; body: string }) {
+function buildHtmlEmail(args: { lines: string[]; body: string }) {
   const lines = args.body
     .split(/\r?\n/)
     .map((line) => line.trim());
@@ -78,16 +80,20 @@ function buildHtmlEmail(args: { subject: string; body: string }) {
             HDRIVEN
           </div>
           <div style="margin-top:8px; font-size:24px; line-height:1.35; font-weight:700;">
-            ${escapeHtml(args.subject)}
+            Ride dispute update
           </div>
         </div>
 
         <div style="padding:24px;">
           ${htmlParts.join("")}
+          <div style="background:#eef2ff;color:#1e1b4b;padding:16px;border-radius:12px;font-size:15px;line-height:1.7;">
+            <strong>Payment details</strong>
+            ${args.lines.map(line => `<div>${escapeHtml(line)}</div>`).join("")}
+          </div>
         </div>
 
         <div style="padding:16px 24px; border-top:1px solid #e2e8f0; background:#f8fafc; font-size:12px; line-height:1.6; color:#64748b;">
-          This message was sent from the HDRIVEN admin dispute console.
+          HDRIVEN Support
         </div>
       </div>
     </div>
@@ -159,6 +165,10 @@ export async function POST(req: NextRequest, context: RouteContext) {
         id: true,
         bookingId: true,
         rideId: true,
+        status: true,
+        refundIssued: true,
+        refundAmountCents: true,
+        booking: { select: { finalAmountCents: true, currency: true } },
       },
     });
 
@@ -169,15 +179,24 @@ export async function POST(req: NextRequest, context: RouteContext) {
       );
     }
 
+    const summary = paymentSummary(dispute, dispute.booking);
+    if (summary.invalid || body.snapshot !== summary.snapshot) {
+      return NextResponse.json({
+        ok: false,
+        error: summary.invalid ? "Check the saved refund amount before emailing."
+          : "The case changed. Refresh and review the email before sending.",
+      }, { status: 409 });
+    }
+    const text = [messageBody, "", "Payment details", ...summary.lines].join("\n");
     const html = buildHtmlEmail({
-      subject,
+      lines: summary.lines,
       body: messageBody,
     });
 
     const sendResult = await sendEmail({
       to,
       subject,
-      text: messageBody,
+      text,
       html,
     });
     const wasDryRun = sendResult.dryRun === true;
@@ -197,7 +216,7 @@ export async function POST(req: NextRequest, context: RouteContext) {
           rideId: dispute.rideId,
           emailTo: to,
           emailSubject: subject,
-          emailBody: messageBody,
+          emailBody: text,
           eventType: wasDryRun
             ? "DISPUTE_EMAIL_DRY_RUN"
             : "DISPUTE_EMAIL_SENT",

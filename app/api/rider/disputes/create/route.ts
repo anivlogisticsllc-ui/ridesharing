@@ -1,6 +1,8 @@
+import { canFile } from "@/lib/disputeWindow";
 // OATH: Clean replacement file
 // FILE: app/api/rider/disputes/create/route.ts
 
+import { rideAccount, rideHeaders } from "@/lib/mobile/rideAccount";
 import { NextRequest, NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
 import {
@@ -44,10 +46,23 @@ function isValidReason(v: unknown): v is Body["reason"] {
   );
 }
 
+export function OPTIONS() {
+  return new NextResponse(null,{status:204,headers:rideHeaders});
+}
+
 export async function POST(req: NextRequest) {
+  const response = await submitDispute(req);
+  if (req.headers.has("authorization")) {
+    for (const [key,value] of Object.entries(rideHeaders)) response.headers.set(key,value);
+  }
+  return response;
+}
+
+async function submitDispute(req: NextRequest) {
   try {
-    const session = await getServerSession(authOptions);
-    const user = session?.user as SessionUser | undefined;
+    const user = req.headers.has("authorization")
+      ? await rideAccount(req)
+      : (await getServerSession(authOptions))?.user as SessionUser | undefined;
 
     const riderId = typeof user?.id === "string" ? user.id.trim() : "";
     if (!riderId) {
@@ -149,27 +164,8 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const existingOpen = await prisma.dispute.findFirst({
-      where: {
-        bookingId: booking.id,
-        riderId,
-        status: {
-          in: [DisputeStatus.OPEN, DisputeStatus.UNDER_REVIEW],
-        },
-      },
-      select: {
-        id: true,
-      },
-    });
-
-    if (existingOpen) {
-      return NextResponse.json(
-        {
-          ok: false,
-          error: "An open dispute already exists for this charge.",
-        },
-        { status: 409 }
-      );
+    if (!canFile(booking.fallbackCardChargedAt)) {
+      return NextResponse.json({ok:false,error:"The 72-hour filing window has ended. Existing cases remain available."},{status:410});
     }
 
     const ridePayment = await prisma.ridePayment.findFirst({
@@ -188,6 +184,12 @@ export async function POST(req: NextRequest) {
     });
 
     const created = await prisma.$transaction(async (tx) => {
+      // One case per booking, including cases that have already been resolved.
+      const prior = await tx.dispute.findFirst({
+        where: { bookingId: booking.id },
+        select: { id: true },
+      });
+      if (prior) return null;
       const dispute = await tx.dispute.create({
         data: {
           rideId: booking.ride.id,
@@ -267,7 +269,13 @@ export async function POST(req: NextRequest) {
       }
 
       return dispute;
-    });
+    }, { isolationLevel: "Serializable" });
+    if (!created) {
+      return NextResponse.json(
+        { ok:false, error:"This charge already has a dispute. Refresh to see its status." },
+        { status:409 }
+      );
+    }
 
     return NextResponse.json({
       ok: true,
@@ -281,6 +289,9 @@ export async function POST(req: NextRequest) {
       },
     });
   } catch (err) {
+    if ((err as {code?:string}|null)?.code === "P2034") {
+      return NextResponse.json({ok:false,error:"The case changed. Refresh to check its status."},{status:409});
+    }
     console.error("[POST /api/rider/disputes/create] error:", err);
 
     return NextResponse.json(

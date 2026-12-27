@@ -1,7 +1,7 @@
 //mobile/app/driver/index.tsx
 
 import { useEffect, useRef, useState } from "react";
-import { useRouter } from "expo-router";
+import { useRouter, useLocalSearchParams } from "expo-router";
 import { ActivityIndicator, Pressable, ScrollView, Text, View } from "react-native";
 import { RideMenu } from "../../components/RideMenu";
 import DriverActionButton from "../../components/DriverActionButton";
@@ -73,6 +73,11 @@ function completion(ride: DriverRide) {
 export default function DriverDashboardScreen() {
   const router = useRouter();
   const [section, setSection] = useState<typeof sections[number]>("Available");
+  const {section:requested,visit}=useLocalSearchParams<{section?:string;visit?:string}>();
+  useEffect(()=>{
+    const target=sections.find(label=>label===requested);
+    if(target){setSection(target);list.current?.scrollTo({y:0,animated:false});}
+  },[requested,visit]);
   const list = useRef<ScrollView>(null);
   const [accepted, setAccepted] = useState<DriverRide[]>([]);
   const [completed, setCompleted] = useState<DriverRide[]>([]);
@@ -182,6 +187,8 @@ export default function DriverDashboardScreen() {
       </> : null}
       {ride.unreadCount > 0 ? <Text style={{ marginTop: 8, color: "#b91c1c", fontWeight: "700" }}>{ride.unreadCount} unread message(s)</Text> : null}
       {ride.status === "ACCEPTED" ? <Button green loading={busyRide === ride.rideId} title={busyRide === ride.rideId ? "Starting..." : "Start trip / Start meter"} disabled={busyRide !== null} onPress={() => void rideAction(ride.rideId, "start-route")} /> : null}
+      {ride.status==="COMPLETED" && ride.paymentType==="CASH" && completion(ride)<=Date.now() && completion(ride)>Date.now()-600000 &&
+        <Button secondary compact title="Report unpaid cash" onPress={()=>openRide(ride.rideId)} />}
       <Button secondary compact title={ride.status === "IN_ROUTE" ? "Open running meter" : "View trip details"} onPress={() => openRide(ride.rideId)} />
     </View>;
   }
@@ -191,9 +198,6 @@ export default function DriverDashboardScreen() {
   const rows = section==="Today" ? today : completed;
   return <>
     <RideMenu role="driver"
-      alerts={accepted.filter(r=>r.unreadCount>0).map(r=>({
-        rideId:r.rideId,count:r.unreadCount,label:r.riderName || "Rider message"
-      }))}
       items={sections.map(label=>({label,selected:section===label,select:()=>{
       setSection(label);
       list.current?.scrollTo({y:0,animated:false});

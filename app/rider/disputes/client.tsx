@@ -1,5 +1,6 @@
 "use client";
 
+import { canFile, filingWindow } from "@/lib/disputeWindow";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 
@@ -48,6 +49,11 @@ function reasonLabel(v: string | null | undefined) {
 }
 
 function statusLabel(v: string | null | undefined) {
+  if(v==="AVAILABLE")return "Ready to dispute";
+  if(v==="EXPIRED")return "Filing expired · No dispute filed";
+  if(v==="RESOLVED_RIDER")return "Resolved in rider’s favor";
+  if(v==="RESOLVED_DRIVER")return "Resolved in driver’s favor";
+  if(v==="CLOSED")return "Closed";
   if (!v) return "Charge recorded";
   if (v === "OPEN") return "Open";
   if (v === "UNDER_REVIEW") return "Under review";
@@ -98,12 +104,31 @@ export default function RiderDisputesListPageClient() {
     }
 
     void load();
-
+    function refreshVisible(){ if(document.visibilityState==="visible")void load(); }
+    window.addEventListener("focus",refreshVisible);
     return () => {
+      window.removeEventListener("focus",refreshVisible);
       cancelled = true;
     };
   }, []);
 
+  const [filter,setFilter]=useState("All");
+  const [search,setSearch]=useState("");
+  const [now,setNow]=useState(Date.now);
+  useEffect(()=>{const t=setInterval(()=>setNow(Date.now()),10000);return ()=>clearInterval(t);},[]);
+  const rows=items.map(i=>({...i,disputeStatus:i.disputeStatus||(canFile(i.fallbackCardChargedAt,now)?"AVAILABLE":"EXPIRED")}));
+  function group(status:string|null){
+    if(status==="AVAILABLE")return "Ready to dispute";
+    if(status==="EXPIRED")return "Expired";
+    if(status==="OPEN")return "Open";
+    if(status==="UNDER_REVIEW")return "Under review";
+    if(status==="CLOSED")return "Closed";
+    return "Resolved";
+  }
+  const visible=rows.filter(i=>(filter==="All"||group(i.disputeStatus)===filter)
+    && i.routeLabel.toLowerCase().includes(search.trim().toLowerCase()))
+    .sort((a,b)=>Number(b.disputeStatus==="AVAILABLE")-Number(a.disputeStatus==="AVAILABLE")||
+      Number(a.disputeStatus==="EXPIRED")-Number(b.disputeStatus==="EXPIRED"));
   return (
     <main className="min-h-[calc(100vh-4rem)] bg-slate-50">
       <div className="mx-auto max-w-4xl space-y-6 px-4 py-10">
@@ -123,6 +148,12 @@ export default function RiderDisputesListPageClient() {
           </Link>
         </div>
 
+        <div className="flex flex-wrap gap-2">
+          <input className="w-full rounded-xl border bg-white px-3 py-2" aria-label="Search route" placeholder="Search pickup or destination" value={search} onChange={e=>setSearch(e.target.value)}/>
+          {["All","Ready to dispute","Expired","Open","Under review","Resolved","Closed"].map(f=>
+            <button key={f} aria-pressed={filter===f} onClick={()=>setFilter(f)}
+              className={"rounded-full border px-3 py-2 text-sm "+(filter===f?"bg-indigo-700 text-white":"bg-white")}>{f}</button>)}
+        </div>
         {loading ? (
           <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
             <p className="text-sm text-slate-500">Loading dispute cases…</p>
@@ -132,7 +163,7 @@ export default function RiderDisputesListPageClient() {
             <p className="text-sm font-medium text-rose-700">Could not load disputes</p>
             <p className="mt-1 text-sm text-rose-700">{error}</p>
           </section>
-        ) : items.length === 0 ? (
+        ) : items.length>0 && !visible.length ? <p>No matching cases.</p> : items.length === 0 ? (
           <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
             <h2 className="text-sm font-semibold text-slate-900">No disputes yet</h2>
             <p className="mt-2 text-sm text-slate-600">
@@ -141,11 +172,14 @@ export default function RiderDisputesListPageClient() {
           </section>
         ) : (
           <div className="space-y-4">
-            {items.map((item) => (
+            {visible.map((item) => (
               <Link
                 key={item.bookingId}
                 href={`/rider/disputes/${encodeURIComponent(item.bookingId)}`}
-                className="block rounded-2xl border border-slate-200 bg-white p-5 shadow-sm transition hover:border-slate-300 hover:shadow"
+                className={"block rounded-2xl border p-5 shadow-sm transition hover:shadow " +
+                  (["AVAILABLE","OPEN","UNDER_REVIEW"].includes(item.disputeStatus ?? "")
+                    ? "border-yellow-400 bg-amber-50 hover:border-amber-500"
+                    : "border-slate-200 bg-white hover:border-slate-300")}
               >
                 <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
                   <div className="min-w-0">
@@ -180,7 +214,7 @@ export default function RiderDisputesListPageClient() {
                       {money(item.amountCents, item.currency)}
                     </div>
                     <div className="mt-2 text-xs text-slate-500">
-                      {item.riderDisputedAt ? "Dispute submitted" : "Open case"}
+                      {item.disputeStatus==="AVAILABLE" ? "File by "+new Date(Date.parse(item.fallbackCardChargedAt!)+filingWindow).toLocaleString() : "View details"}
                     </div>
                   </div>
                 </div>

@@ -928,6 +928,10 @@ export default function RiderTripDetailsScreen() {
           >
             The cash discount was revoked and your saved card was charged.
           </Text>
+          <Pressable accessibilityRole="button" style={{paddingVertical:14}}
+            onPress={()=>router.push({pathname:"/rider/records",params:{bookingId:booking.bookingId||""}})}>
+            <Text style={{color:"#3730a3",fontWeight:"700"}}>View charge and case status</Text>
+          </Pressable>
         </View>
       ) : null}
 

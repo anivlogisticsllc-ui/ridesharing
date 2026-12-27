@@ -484,11 +484,13 @@ export function Header() {
                       ) : null}
                     </div>
 
+                    {(isRider || isDriver) && <CaseReminders role={isDriver?"driver":"rider"}
+                      unread={notifications} close={()=>setOpen(false)}/>}
                     {notifLoading ? (
                       <div className="py-2 text-xs text-slate-500">Loading…</div>
                     ) : notifications.length === 0 ? (
                       <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-500">
-                        No notifications yet.
+                        No unread notifications.
                       </div>
                     ) : (
                       <div className="max-h-72 space-y-2 overflow-y-auto">
@@ -653,4 +655,30 @@ function MenuLink({
       {children}
     </Link>
   );
+}
+
+type Reminder={bookingId:string;title:string;route:string;deadline:number|null};
+function CaseReminders({role,unread,close}:{role:"rider"|"driver";unread:NotificationItem[];close:()=>void}){
+  const [rows,setRows]=useState<Reminder[]>([]);
+  useEffect(()=>{
+    let live=true;
+    const load=async()=>{
+      try{
+        const res=await fetch("/api/dispute-reminders",{cache:"no-store"});
+        const data=await res.json();
+        if(live && res.ok && data.ok)setRows(data.reminders);
+      }catch{/* Keep ordinary notifications available. */}
+    };
+    void load();
+    const timer=setInterval(load,30000);
+    return ()=>{live=false;clearInterval(timer);};
+  },[role]);
+  return <div className="max-h-48 overflow-y-auto">
+    {rows.filter(r=>!unread.some(n=>n.bookingId===r.bookingId &&
+      (n.type==="CASH_UNPAID_FALLBACK_CHARGED"||isDisputeNotification(n.type)))).map(r=>
+      <Link key={r.bookingId} onClick={close} href={"/"+role+"/disputes/"+encodeURIComponent(r.bookingId)}
+        className="mb-2 block rounded-lg bg-indigo-50 p-3 text-xs text-indigo-900">
+        <strong>{r.title} ›</strong><div>{r.route}</div>
+      </Link>)}
+  </div>;
 }

@@ -66,7 +66,7 @@ function statusLabel(v: string | null | undefined) {
 
 function statusBadgeClass(v: string | null | undefined) {
   if (v === "OPEN") {
-    return "bg-rose-100 text-rose-700 border border-rose-200";
+    return "bg-yellow-100 text-yellow-900 border border-yellow-300";
   }
   if (v === "UNDER_REVIEW") {
     return "bg-amber-100 text-amber-700 border border-amber-200";
@@ -82,10 +82,10 @@ function statusBadgeClass(v: string | null | undefined) {
 
 function cardClass(v: string | null | undefined) {
   if (v === "OPEN") {
-    return "border-rose-300 bg-rose-50/70 hover:border-rose-400";
+    return "border-yellow-400 bg-amber-50 hover:border-amber-500";
   }
   if (v === "UNDER_REVIEW") {
-    return "border-amber-300 bg-amber-50/70 hover:border-amber-400";
+    return "border-yellow-400 bg-amber-50 hover:border-amber-500";
   }
   if (v === "RESOLVED_RIDER" || v === "RESOLVED_DRIVER") {
     return "border-slate-200 bg-white hover:border-slate-300";
@@ -97,7 +97,7 @@ function cardClass(v: string | null | undefined) {
 }
 
 function leftAccentClass(v: string | null | undefined) {
-  if (v === "OPEN") return "bg-rose-500";
+  if (v === "OPEN") return "bg-yellow-500";
   if (v === "UNDER_REVIEW") return "bg-amber-500";
   if (v === "RESOLVED_RIDER" || v === "RESOLVED_DRIVER") return "bg-emerald-500";
   if (v === "CLOSED") return "bg-slate-300";

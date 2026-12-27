@@ -1,5 +1,6 @@
 //mobile/app/driver/_layout.tsx
 
+import { DriverMenu } from "../../components/RideMenu";
 import { Stack, usePathname, useRouter } from "expo-router";
 import { useEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
@@ -75,6 +76,7 @@ export default function DriverLayout() {
       {connectionMessage ? <View accessibilityLiveRegion="polite" style={{ padding: 10, backgroundColor: "#fffbeb", borderBottomWidth: 1, borderColor: "#fde68a" }}>
         <Text style={{ color: "#92400e", fontSize: 12 }}>{connectionMessage}</Text>
       </View> : null}
+      {pathname.replace(/\/+$/, "")!=="/driver" && !pathname.startsWith("/driver/trip/") && <DriverMenu />}
       <Stack screenOptions={{ headerShown: false }} />
     </View>
   );

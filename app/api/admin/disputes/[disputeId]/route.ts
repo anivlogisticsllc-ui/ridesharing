@@ -391,6 +391,7 @@ export async function GET(_req: NextRequest, context: RouteContext) {
       },
       booking: {
         id: dispute.booking.id,
+        stripePaymentIntentId: dispute.booking.stripePaymentIntentId ?? null,
         paymentType: dispute.booking.paymentType ?? null,
         cashNotPaidAt: dispute.booking.cashNotPaidAt
           ? dispute.booking.cashNotPaidAt.toISOString()
@@ -441,6 +442,19 @@ export async function GET(_req: NextRequest, context: RouteContext) {
 }
 
 export async function PATCH(req: NextRequest, context: RouteContext) {
+  return saveDecision(req,context,false);
+}
+
+// A separate method prevents an older PATCH handler from treating recovery as a new refund.
+export async function POST(req: NextRequest, context: RouteContext) {
+  if(req.headers.get("x-hdriven-action")!=="verify-existing-refund" ||
+     !req.headers.get("content-type")?.startsWith("application/json")){
+    return NextResponse.json({ok:false,error:"Invalid verification request."},{status:400});
+  }
+  return saveDecision(req,context,true);
+}
+
+async function saveDecision(req: NextRequest, context: RouteContext, reconcileOnly:boolean) {
   try {
     const session = await getServerSession(authOptions);
     const user = session?.user as SessionUser | undefined;
@@ -551,7 +565,11 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
         nextStatus === DisputeStatus.RESOLVED_RIDER &&
         body.markRefundIssued === true;
 
-    if (existing.refundIssued && nextStatus !== existing.status) {
+    if (reconcileOnly && (!wantsRefund || existing.resolvedAt ||
+        (existing.status !== DisputeStatus.OPEN && existing.status !== DisputeStatus.UNDER_REVIEW))) {
+      throw new DisputeConflictError("Only an active rider-favored refund decision can be reconciled.");
+    }
+    if (!reconcileOnly && existing.refundIssued && nextStatus !== existing.status) {
       return NextResponse.json(
         { ok: false, error: "A dispute with an issued refund cannot change status without reconciliation." },
         { status: 409 }
@@ -586,7 +604,7 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
       }
     }
 
-    if (wantsRefund && !existing.refundIssued) {
+    if (wantsRefund && (!existing.refundIssued || reconcileOnly)) {
       const resolvedRefundAmountRaw =
         requestedRefundAmount !== null
           ? requestedRefundAmount
@@ -648,6 +666,42 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
         );
       }
 
+      if (reconcileOnly) {
+        const local=refundablePayment.refunds[0];
+        const expected=buildPendingProviderRef(buildRefundIdempotencyKey({
+          disputeId:existing.id,ridePaymentId:refundablePayment.id,amountCents:resolvedRefundAmount
+        }));
+        const intent=refundablePayment.stripePaymentIntentId;
+        const paid=refundablePayment.finalAmountCents ?? refundablePayment.amountCents;
+        if (!intent || refundablePayment.refunds.length!==1 || !local ||
+            local.provider!=="STRIPE" || local.amountCents!==resolvedRefundAmount ||
+            local.currency.toLowerCase()!==refundablePayment.currency.toLowerCase() ||
+            local.status===RefundStatus.FAILED || resolvedRefundAmount>paid ||
+            (existing.refundAmountCents!=null && existing.refundIssued && existing.refundAmountCents!==resolvedRefundAmount)) {
+          throw new DisputeConflictError("No unambiguous local refund match. Check the payment and refund records before continuing.");
+        }
+        const list=await stripe.refunds.list({payment_intent:intent,limit:2});
+        const match=list.data[0];
+        const pi=typeof match?.payment_intent==="string"?match.payment_intent:match?.payment_intent?.id;
+        const charge=typeof match?.charge==="string"?match.charge:match?.charge?.id;
+        if (list.has_more || list.data.length!==1 || !match || match.status!=="succeeded" ||
+            pi!==intent || !charge || (refundablePayment.stripeChargeId && charge!==refundablePayment.stripeChargeId) ||
+            match.amount!==resolvedRefundAmount || match.currency.toLowerCase()!==local.currency.toLowerCase() ||
+            match.metadata?.disputeId!==existing.id || match.metadata?.ridePaymentId!==refundablePayment.id ||
+            match.metadata?.rideId!==existing.rideId || match.metadata?.bookingId!==existing.bookingId ||
+            match.metadata?.riderId!==existing.riderId ||
+            (local.providerRef!==match.id && !(local.status===RefundStatus.PENDING && local.providerRef===expected))) {
+          throw new DisputeConflictError("No single successful Stripe refund matches this case. No new refund was requested.");
+        }
+        stripeRefundResult={
+          id:match.id,status:"succeeded",amount:match.amount,ridePaymentId:refundablePayment.id,
+          ridePaymentFinalAmountCents:paid,processorFeeLostCents:local.processorFeeLostCents ??
+            await resolveProcessorFeeLostCentsFromChargeRefund({refund:match})
+        };
+        nextRefundIssued=true;
+        nextRefundAmountCents=match.amount;
+        nextRefundIssuedAt=existing.refundIssuedAt ?? new Date(match.created*1000);
+      } else {
       const unresolvedRefund = refundablePayment.refunds.find(
         (r) =>
           r.status === RefundStatus.PENDING ||
@@ -981,6 +1035,7 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
           );
         }
       }
+      }
     } else if (nextStatus !== DisputeStatus.RESOLVED_RIDER) {
       nextRefundIssued = existing.refundIssued;
       nextRefundAmountCents = existing.refundAmountCents;
@@ -1079,6 +1134,7 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
               bookingId: dispute.bookingId,
               rideId: dispute.rideId,
               status: dispute.status,
+              ...(reconcileOnly ? { verifiedExistingRefund: true, providerRef: stripeRefundResult?.id ?? null } : {}),
             },
           },
         });
@@ -1093,51 +1149,30 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
           })
         );
 
-        const existingStripeRefundRow = await tx.refund.findFirst({
-          where: {
-            ridePaymentId: stripeRefundResult.ridePaymentId,
-            provider: "STRIPE",
-            providerRef: stripeRefundResult.id,
-          },
-          orderBy: { createdAt: "desc" },
+        // The original claim is committed before Stripe is called. Either this
+        // transaction or the webhook can promote it. Never insert a second row.
+        const result=stripeRefundResult;
+        const rows=await tx.refund.findMany({
+          where:{ridePaymentId:result.ridePaymentId},take:2
         });
-
-        if (!existingStripeRefundRow) {
-          const pendingRow = await tx.refund.findFirst({
-            where: {
-              ridePaymentId: stripeRefundResult.ridePaymentId,
-              provider: "STRIPE",
-              providerRef: pendingProviderRef,
-            },
-            orderBy: { createdAt: "desc" },
-          });
-
-          if (pendingRow) {
-            await tx.refund.update({
-              where: { id: pendingRow.id },
-              data: {
-                status: normalizeRefundStatus(stripeRefundResult.status),
-                providerRef: stripeRefundResult.id,
-                ...(stripeRefundResult.processorFeeLostCents != null
-                  ? {
-                      processorFeeLostCents:
-                        stripeRefundResult.processorFeeLostCents,
-                    }
-                  : {}),
-              },
-            });
-          } else {
-            await tx.refund.create({
-              data: {
-                ridePaymentId: stripeRefundResult.ridePaymentId,
-                amountCents: stripeRefundResult.amount,
-                currency: (existing.booking?.currency ?? "USD").toUpperCase(),
-                status: normalizeRefundStatus(stripeRefundResult.status),
-                provider: "STRIPE",
-                providerRef: stripeRefundResult.id,
-                processorFeeLostCents: stripeRefundResult.processorFeeLostCents,
-              },
-            });
+        const row=rows[0];
+        if (rows.length!==1 || !row || row.provider!=="STRIPE" ||
+            row.amountCents!==result.amount || row.status===RefundStatus.FAILED ||
+            (row.providerRef!==result.id && !(row.providerRef===pendingProviderRef && row.status===RefundStatus.PENDING))) {
+          throw new DisputeConflictError("Refund records changed. Verify the existing Stripe refund before saving.");
+        }
+        const promoted=await tx.refund.updateMany({
+          where:{id:row.id,ridePaymentId:result.ridePaymentId,provider:"STRIPE",
+            amountCents:result.amount,providerRef:row.providerRef,status:row.status},
+          data:{status:RefundStatus.SUCCEEDED,providerRef:result.id,
+            ...(result.processorFeeLostCents!=null?{processorFeeLostCents:result.processorFeeLostCents}:{})}
+        });
+        if(promoted.count!==1){
+          const synced=await tx.refund.findUnique({where:{providerRef:result.id}});
+          if(!synced || synced.id!==row.id || synced.ridePaymentId!==result.ridePaymentId ||
+             synced.provider!=="STRIPE" || synced.amountCents!==result.amount ||
+             synced.currency!==row.currency || synced.status!==RefundStatus.SUCCEEDED){
+            throw new DisputeConflictError("Refund changed during save. Refresh and verify the existing refund.");
           }
         }
 
@@ -1253,6 +1288,9 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
         });
       }
 
+      // Notes-only edits and repeat saves do not announce the same decision again.
+      if (existing.status === nextStatus) return dispute;
+
       const msg = statusMessage(nextStatus);
       const notifType = mapNotificationType(nextStatus);
 
@@ -1314,12 +1352,15 @@ export async function PATCH(req: NextRequest, context: RouteContext) {
     if (error instanceof DisputeConflictError) {
       return NextResponse.json({ ok: false, error: error.message }, { status: 409 });
     }
+    if ((error as {code?:string}|null)?.code==="P2002") {
+      return NextResponse.json({ok:false,error:"Duplicate record detected. Refresh and verify the existing refund before continuing."},{status:409});
+    }
     console.error("[PATCH /api/admin/disputes/[disputeId]] error:", error);
 
     return NextResponse.json(
       {
         ok: false,
-        error: error instanceof Error ? error.message : "Internal server error",
+        error: "Could not save the decision. Verify the payment and refund status before trying again.",
       },
       { status: 500 }
     );

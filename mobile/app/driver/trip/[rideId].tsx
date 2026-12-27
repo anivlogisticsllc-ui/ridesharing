@@ -15,6 +15,8 @@ import {
 import { apiRequest } from "../../../services/api";
 import { getAuthToken } from "../../../services/auth";
 import { onVehicleFix, startVehicleLiveLocation, stopVehicleLiveLocation } from "../../../services/liveLocation";
+import { ReportCash } from "../../../components/CashActions";
+import { DriverMenu } from "../../../components/RideMenu";
 import DriverBookingChatModal from "../../../components/DriverBookingChatModal";
 import DriverActionButton from "../../../components/DriverActionButton";
 import DriverRoute, { type Mirror } from "../../../components/DriverRoute";
@@ -129,30 +131,10 @@ function DetailRow({
   value: string;
 }) {
   return (
-    <View
-      style={{
-        padding: 14,
-        borderWidth: 1,
-        borderColor: "#e5e7eb",
-        borderRadius: 12,
-        backgroundColor: "#ffffff",
-        marginBottom: 10,
-      }}
-    >
-      <Text style={{ fontSize: 12, color: "#6b7280" }}>
-        {label}
-      </Text>
-
-      <Text
-        style={{
-          fontSize: 16,
-          color: "#111827",
-          fontWeight: "600",
-          marginTop: 4,
-        }}
-      >
-        {value}
-      </Text>
+    <View style={{flexDirection:"row",alignItems:"center",gap:12,paddingVertical:9,
+      borderBottomWidth:1,borderBottomColor:"#e2e8f0"}}>
+      <Text style={{width:"31%",maxWidth:140,fontSize:13,color:"#52627a"}}>{label}</Text>
+      <Text selectable style={{flex:1,fontSize:14,color:"#111827",fontWeight:"600"}}>{value}</Text>
     </View>
   );
 }
@@ -319,12 +301,18 @@ export default function DriverTripDetailsScreen() {
     currentRide?.status === "ACCEPTED" ||
     currentRide?.status === "IN_ROUTE";
 
+  const [gpsNotice, setGpsNotice] = useState<string | null>(null);
+  const [gpsAttempt, setGpsAttempt] = useState(0);
+  const [finishedId,setFinishedId] = useState("");
+  const sharing = trackingActive && finishedId !== rideId;
+
   // Foreground vehicle sharing belongs to this trip screen, including its chat modal.
   useEffect(() => {
-    if (rideId && trackingActive) void startVehicleLiveLocation(rideId);
+    setGpsNotice(null);
+    if (rideId && sharing) void startVehicleLiveLocation(rideId, setGpsNotice);
     else stopVehicleLiveLocation();
     return () => stopVehicleLiveLocation();
-  }, [rideId, trackingActive]);
+  }, [rideId, sharing, gpsAttempt]);
 
   const desiredSource: LocationSource | null =
     currentRide?.status === "ACCEPTED"
@@ -336,7 +324,6 @@ export default function DriverTripDetailsScreen() {
   const [mirror,setMirror] = useState<Mirror | null>(null);
   const [phoneActive,setPhoneActive] = useState(false);
   const [confirmStop,setConfirmStop] = useState(false);
-  const [finishedId,setFinishedId] = useState("");
   useEffect(()=>{ setConfirmStop(false); },[rideId,isLive]);
   const tripScroll = useRef<ScrollView>(null);
   useEffect(() => {
@@ -483,6 +470,7 @@ export default function DriverTripDetailsScreen() {
 
   return (
     <>
+    {!isLive && <DriverMenu />}
     <DriverBookingChatModal visible={chatOpen} conversationId={chatConversationId} prefill={chatPrefill} onClose={closeChat} />
     {isLive && <SafeAreaView edges={["top"]} style={{backgroundColor:"#10233e",paddingHorizontal:12,paddingVertical:8,gap:6}}>
       <View style={{flexDirection:"row",alignItems:"center",gap:10}}>
@@ -584,6 +572,17 @@ export default function DriverTripDetailsScreen() {
                   : "Live vehicle location"}
               </Text>}
 
+              {sharing && !phoneActive && (gpsNotice || !localFix) && (
+                <View style={{flexDirection:"row",alignItems:"center",paddingHorizontal:12,backgroundColor:"#fffbeb"}}>
+                  <Text accessibilityLiveRegion="polite" style={{flex:1,color:"#854d0e",fontSize:13}}>
+                    {gpsNotice || "Waiting for a fresh vehicle position."}
+                  </Text>
+                  <Pressable accessibilityRole="button" onPress={() => setGpsAttempt(n => n + 1)}
+                    style={{padding:14}}>
+                    <Text style={{color:"#3730a3",fontWeight:"700"}}>Retry GPS</Text>
+                  </Pressable>
+                </View>
+              )}
               <DriverRoute
                 mirror={isLive && mirror?.trip === rideId && mirror.expires > Date.now() ? mirror : null}
                 phoneActive={phoneActive}
@@ -611,6 +610,7 @@ export default function DriverTripDetailsScreen() {
             </View>
           ) : null}
 
+          {isLive && <DriverMenu />}
           {isLive && <Pressable onPress={() => router.canGoBack() ? router.back() : router.replace("/driver")} style={{padding:14}}><Text style={{color:"#1d4ed8"}}>← Back</Text></Pressable>}
           {actionError && !isLive ? <Text style={{ color: "#b91c1c", marginBottom: 12 }}>{actionError}</Text> : null}
 
@@ -761,7 +761,7 @@ export default function DriverTripDetailsScreen() {
                 <View style={{ marginTop: 14 }}>
                   <Text style={{ color: "#374151", marginBottom: 12 }}>Start the meter when the rider is aboard and the trip begins.</Text>
                   <DriverActionButton
-                    title={actionBusy ? "Starting..." : "Start trip / Start meter"}
+                    compact title={actionBusy ? "Starting..." : "Start trip / Start meter"}
                     variant="start" loading={actionBusy}
                     onPress={() => void performRideAction("start-route")}
                   />
@@ -779,9 +779,12 @@ export default function DriverTripDetailsScreen() {
               <DetailRow label="Payment status" value={currentRide.payment?.status ?? "Not available"} />
               <DetailRow label="Total charged" value={currentRide.payment?.totalChargedCents != null ? formatMoney(currentRide.payment.totalChargedCents) : "Not confirmed"} />
               {currentRide.payment?.capturedAt ? <DetailRow label="Payment captured" value={new Date(currentRide.payment.capturedAt).toLocaleString()} /> : null}
+              {currentRide.paymentType==="CASH" && <ReportCash key={currentRide.rideId}
+                rideId={currentRide.rideId} completed={currentRide.tripCompletedAt}
+                done={()=>setRefreshKey(v=>v+1)} />}
               {currentRide.bookingId ? (
                 <DriverActionButton
-                  title="View receipt" variant="primary"
+                  title="View receipt" compact variant="primary"
                   onPress={() => router.push(`/driver/receipt/${encodeURIComponent(currentRide.bookingId!)}`)}
                 />
               ) : <Text style={{ color: "#6b7280" }}>Receipt unavailable for this ride.</Text>}

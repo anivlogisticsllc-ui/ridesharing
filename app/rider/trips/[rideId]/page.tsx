@@ -803,6 +803,17 @@ async function handleRequestDriverStopMeter() {
         </div>
       )}
 
+      {booking.bookingId && booking.cashNotPaidAt && booking.fallbackCardChargedAt && (
+        <section className="my-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm">
+          <strong>Cash payment reported unpaid</strong>
+          <p>Your saved card was charged. Review the charge and any existing dispute below.</p>
+          <a className="inline-block py-2 font-semibold underline"
+            href={`/rider/disputes/${encodeURIComponent(booking.bookingId)}`}>
+            View charge and case status
+          </a>
+        </section>
+      )}
+
       {cashTipVisible && booking.rideStatus === "COMPLETED" && booking.paymentType === "CASH" &&
         !tripCancelled && !hasTip && !booking.cashNotPaidAt && !booking.fallbackCardChargedAt &&
         !booking.cashDiscountRevokedAt && typeof totalChargedCents === "number" && totalChargedCents > 0 && (

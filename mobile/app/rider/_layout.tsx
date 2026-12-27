@@ -1,8 +1,8 @@
 // mobile/app/rider/_layout.tsx
 
-import { RiderMenu, type RideAlert } from "../../components/RideMenu";
+import { RiderMenu } from "../../components/RideMenu";
 import { Stack, usePathname, useRouter } from "expo-router";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 
 import { apiRequest } from "../../services/api";
 import { getAuthToken } from "../../services/auth";
@@ -47,7 +47,6 @@ type ChatNotificationsResponse =
 export default function RiderLayout() {
   const router = useRouter();
   const pathname = usePathname();
-  const [alerts,setAlerts] = useState<RideAlert[]>([]);
 
   const seenRideStateRef = useRef(new Map<string, string>());
   const seenMessageRef = useRef(new Set<string>());
@@ -69,7 +68,6 @@ export default function RiderLayout() {
 
         if (!token) {
           stopRiderLiveLocation();
-          setAlerts([]);
           seenRideStateRef.current.clear();
           seenMessageRef.current.clear();
           return;
@@ -98,13 +96,6 @@ export default function RiderLayout() {
           notificationsRequest.status === "fulfilled"
             ? notificationsRequest.value
             : null;
-
-        if (notificationsResult?.ok) {
-          setAlerts(notificationsResult.notifications.flatMap(item =>
-            item.rideId && item.unreadCount > 0 && item.senderType === "DRIVER"
-              ? [{rideId:item.rideId,count:item.unreadCount,label:"Driver message"}] : []
-          ));
-        }
 
         const activeRide =
           activityResult?.ok ? activityResult.activeRide : null;
@@ -207,9 +198,8 @@ export default function RiderLayout() {
     };
   }, [router]);
 
-  const page = pathname.replace(/\/+$/, "");
   return <>
-    {["/rider", "/rider/request", "/rider/bookings"].includes(page) && <RiderMenu alerts={alerts} />}
+    <RiderMenu />
     <Stack screenOptions={{ headerShown: false }} />
   </>;
 }

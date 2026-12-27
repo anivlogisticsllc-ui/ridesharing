@@ -25,6 +25,12 @@ export async function GET() {
       );
     }
 
+    const unfiled=await prisma.booking.findMany({
+      where:{riderId,status:"COMPLETED",paymentType:"CARD",cashNotPaidAt:{not:null},fallbackCardChargedAt:{not:null},disputes:{none:{}}},
+      orderBy:{fallbackCardChargedAt:"desc"},
+      select:{id:true,rideId:true,cashNotPaidReason:true,fallbackCardChargedAt:true,finalAmountCents:true,currency:true,
+        ride:{select:{originCity:true,destinationCity:true,driver:{select:{name:true}}}}}
+    });
     const disputes = await prisma.dispute.findMany({
       where: { riderId },
       orderBy: { createdAt: "desc" },
@@ -57,7 +63,12 @@ export async function GET() {
 
     return NextResponse.json({
       ok: true,
-      disputes: disputes.map((d) => ({
+      disputes: [...unfiled.map(b=>({
+        bookingId:b.id,rideId:b.rideId,disputeStatus:null,riderDisputedAt:null,
+        routeLabel:b.ride.originCity+" → "+b.ride.destinationCity,driverName:b.ride.driver?.name??null,
+        amountCents:b.finalAmountCents,currency:b.currency,driverReportedReason:b.cashNotPaidReason,
+        fallbackCardChargedAt:b.fallbackCardChargedAt?.toISOString()??null
+      })), ...disputes.map((d) => ({
         bookingId: d.bookingId,
         rideId: d.rideId,
         disputeStatus: d.status,
@@ -72,7 +83,7 @@ export async function GET() {
         fallbackCardChargedAt: d.booking?.fallbackCardChargedAt
           ? d.booking.fallbackCardChargedAt.toISOString()
           : null,
-      })),
+      }))],
     });
   } catch (error) {
     console.error("[GET /api/rider/disputes] error:", error);

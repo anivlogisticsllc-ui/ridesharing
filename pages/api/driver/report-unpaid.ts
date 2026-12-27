@@ -1,6 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from "next";
-import { getServerSession } from "next-auth";
-import { authOptions } from "../auth/[...nextauth]";
+import { getDriverRouteUser, prepareDriverRoute } from "@/lib/mobile/driverRouteAuth";
 import { prisma } from "@/lib/prisma";
 import { sendEmail } from "@/lib/email";
 import {
@@ -182,14 +181,14 @@ async function sendFallbackChargeAlertEmailSafe(args: {
 }
 
 export default async function handler(req: NextApiRequest, res: NextApiResponse<ApiResponse>) {
+  if (prepareDriverRoute(req, res)) return;
   if (req.method !== "POST") {
     res.setHeader("Allow", "POST");
     return res.status(405).json({ ok: false, error: "Method not allowed" });
   }
 
   try {
-    const session = await getServerSession(req, res, authOptions);
-    const user = session?.user as { id?: unknown; role?: unknown } | undefined;
+    const user = await getDriverRouteUser(req, res);
 
     if (!user?.id) {
       return res.status(401).json({ ok: false, error: "Not authenticated" });

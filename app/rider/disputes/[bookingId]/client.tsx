@@ -1,5 +1,6 @@
 "use client";
 
+import { canFile, filingWindow } from "@/lib/disputeWindow";
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
@@ -176,14 +177,19 @@ export default function RiderDisputeDetailPageClient() {
 
   const alreadySubmitted = !!(charge && charge.ok && charge.dispute);
 
+  const [now,setNow]=useState(Date.now);
+  useEffect(()=>{const t=setInterval(()=>setNow(Date.now()),1000);return ()=>clearInterval(t);},[]);
+  const charged=charge?.ok?charge.booking.fallbackCardChargedAt:null;
+  const eligible=canFile(charged,now);
+  const remaining = Math.max(0, 10 - statement.trim().length);
   const canSubmit = useMemo(() => {
     return (
       bookingId.length > 0 &&
       statement.trim().length >= 10 &&
       !submitting &&
-      !alreadySubmitted
+      eligible && !alreadySubmitted
     );
-  }, [bookingId, statement, submitting, alreadySubmitted]);
+  }, [bookingId, statement, submitting, alreadySubmitted, eligible]);
 
   async function handleSubmit() {
     if (!canSubmit) return;
@@ -236,7 +242,7 @@ export default function RiderDisputeDetailPageClient() {
               Dispute fallback card charge
             </h1>
             <p className="mt-1 text-sm text-slate-600">
-              Review this case and submit your response if the fallback charge is incorrect.
+              {alreadySubmitted?"Review the submitted case and its status.":"You have 72 hours from the backup card charge to file a dispute."}
             </p>
           </div>
 
@@ -450,8 +456,11 @@ export default function RiderDisputeDetailPageClient() {
                     ) : null}
                   </div>
                 </div>
+              ) : !eligible ? (
+                <p className="mt-3 text-sm">Filing unavailable. A first dispute must be submitted within 72 hours of the card charge.</p>
               ) : (
                 <div className="mt-4 space-y-4">
+                  <p className="text-sm font-semibold">File by {new Date(Date.parse(charged!)+filingWindow).toLocaleString()}</p>
                   <div>
                     <label className="mb-1 block text-[11px] font-medium uppercase tracking-wide text-slate-500">
                       Dispute reason
@@ -476,14 +485,16 @@ export default function RiderDisputeDetailPageClient() {
                       Explain what happened
                     </label>
                     <textarea
+                      maxLength={3000}
                       value={statement}
                       onChange={(e) => setStatement(e.target.value)}
                       rows={7}
                       placeholder="Describe why you believe this charge is incorrect. Include any useful details."
                       className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                     />
-                    <p className="mt-1 text-xs text-slate-500">
-                      Minimum 10 characters.
+                    <p aria-live="polite" className={"mt-1 text-sm "+(remaining?"text-amber-800":"text-emerald-800")}>
+                      {remaining ? "Minimum 10 characters · "+remaining+" more "+(remaining===1?"character":"characters")+" needed"
+                        : "Statement length met · "+statement.trim().length+" / 3000"}
                     </p>
                   </div>
 
