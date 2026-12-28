@@ -7,6 +7,7 @@
     "expo": "~57.0.17",
     "expo-constants": "~57.0.25",
     "expo-dev-client": "~57.0.22",
+    "expo-keep-awake": "~57.0.2",
     "expo-linking": "~57.0.14",
     "expo-location": "~57.0.24",
     "expo-router": "~57.0.32",

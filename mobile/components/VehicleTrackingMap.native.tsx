@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { Pressable, StyleSheet, View } from "react-native";
+import { AppState, Pressable, StyleSheet, View } from "react-native";
 import { Text } from "./DisplaySize";
 import MapView, { Marker, Polyline } from "react-native-maps";
 
 type MapPoint = { latitude: number; longitude: number };
 type Props = {
+  navigation?: { heading: number | null; near: boolean; highway: boolean };
   line?: MapPoint[];
   target?: MapPoint | null;
   pickup?: boolean;
@@ -15,18 +16,22 @@ type Props = {
   height?: number;
 };
 
-function MovingMarker({point,person}:{point:MapPoint;person:boolean}) {
+function MovingMarker({point,person,arrow}:{arrow?:boolean;point:MapPoint;person:boolean}) {
   return <Marker coordinate={point} anchor={{x:0.5,y:0.5}} title={person?"Rider GPS":"Vehicle"} zIndex={5}>
     <View collapsable={false} style={{borderWidth:3,borderColor:person?"#d97706":"#2563eb",backgroundColor:"white",width:42,height:42,borderRadius:21,alignItems:"center",justifyContent:"center"}}>
-      <Text allowFontScaling={false} style={{fontSize:23}}>{person?"🚶":"🚙"}</Text>
+      <Text allowFontScaling={false} style={{fontSize:23,color:"#1d4ed8"}}>{arrow?"▲":person?"🚶":"🚙"}</Text>
     </View>
   </Marker>;
 }
 
-export default function VehicleTrackingMap({ location, height = 280, line, target, pickup, rider, riderOnly }: Props) {
+export default function VehicleTrackingMap({ location, height = 280, line, target, pickup, rider, riderOnly, navigation }: Props) {
   const map = useRef<MapView | null>(null);
   const [ready, setReady] = useState(false);
-  const following = useRef(true);
+  const [paused, pause] = useState(false);
+  const [revision, refresh] = useState(0);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const driving = !!navigation;
+  const {heading, near, highway} = navigation ?? {};
   const latitude = location?.latitude;
   const longitude = location?.longitude;
   const valid = latitude != null && longitude != null &&
@@ -34,20 +39,41 @@ export default function VehicleTrackingMap({ location, height = 280, line, targe
     Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180;
 
   function center() {
-    following.current = true;
-    if (valid && location) map.current?.setCamera({ center: { latitude: location.latitude, longitude: location.longitude }, ...(target ? { altitude: 460, zoom: 17 } : {}) });
+    clearTimeout(timer.current);
+    pause(false);
+    refresh(n=>n+1);
   }
-
-  useEffect(() => {
+  function explore() {
+    pause(true);
+    clearTimeout(timer.current);
+    if (driving) timer.current=setTimeout(center, 12000);
+  }
+  useEffect(()=>{
+    const sub=driving ? AppState.addEventListener("change", state=>{
+      if (state==="active") center();
+    }) : undefined;
+    return ()=>{ sub?.remove(); clearTimeout(timer.current); };
+  },[driving]);
+  useEffect(()=>{
     if (!valid || latitude == null || longitude == null) {
-      following.current = true;
+      pause(false);
       setReady(false);
       return;
     }
-    if (ready && following.current) {
-      map.current?.setCamera({ center: { latitude, longitude } });
+    if (!ready || paused) return;
+    if (!driving) {
+      map.current?.setCamera({center:{latitude,longitude}, ...(revision && target ? {altitude:460,zoom:17} : {})});
+      return;
     }
-  }, [ready, valid, latitude, longitude]);
+    const angle=(heading ?? 0)*Math.PI/180;
+    const lead=heading == null ? 0 : near ? 22 : highway ? 85 : 40;
+    const centerPoint={
+      latitude: latitude+lead*Math.cos(angle)/111320,
+      longitude: longitude+lead*Math.sin(angle)/(111320*Math.max(0.1,Math.cos(latitude*Math.PI/180)))
+    };
+    map.current?.setCamera({center:centerPoint,heading:heading ?? 0,pitch:0,
+      altitude:near ? 330 : highway ? 1150 : 580, zoom:near ? 17.5 : highway ? 15.5 : 16.5});
+  },[ready,valid,latitude,longitude,driving,heading,near,highway,paused,revision,height,!!target]);
 
   if (!valid || !location) {
     return <View style={[styles.waiting, { height }]}>
@@ -57,23 +83,23 @@ export default function VehicleTrackingMap({ location, height = 280, line, targe
   return <View style={[styles.container, { height }]}>
     <MapView ref={map} style={StyleSheet.absoluteFill}
       initialRegion={{ ...location, latitudeDelta: 0.0036, longitudeDelta: 0.0036 }}
-      onPanDrag={() => { following.current = false; }}
+      onPanDrag={explore} rotateEnabled={!driving}
       onMapReady={() => setReady(true)} showsUserLocation={false} showsCompass>
       {line && line.length > 1 ? <Polyline coordinates={line} strokeColor="#4f46e5" strokeWidth={5} /> : null}
       {target ? <Marker coordinate={target} title={pickup ? "Pickup" : "Destination"} pinColor={pickup ? "#059669" : "#dc2626"} /> : null}
       {rider ? <MovingMarker point={rider} person /> : null}
-      <MovingMarker point={location} person={!!riderOnly} />
+      <MovingMarker point={location} arrow={!paused && heading != null && !riderOnly} person={!!riderOnly} />
     </MapView>
     {line?.length ? <Pressable accessibilityRole="button" accessibilityLabel="Show full route"
       style={[styles.center, { right: undefined, left: 10, bottom: undefined, top: 10 }]}
       onPress={() => {
-        following.current = false;
+        explore();
         map.current?.fitToCoordinates(line, { edgePadding: { top: 55, bottom: 65, left: 35, right: 35 }, animated: true });
       }}>
       <Text style={styles.centerText}>Overview</Text>
     </Pressable> : null}
     <Pressable accessibilityRole="button" accessibilityLabel="Center map on shared location"
-      onPress={center} style={styles.center}>
+      onPress={center} style={[styles.center, driving && {bottom:48}]}>
       <Text style={styles.centerText}>Recenter</Text>
     </Pressable>
   </View>;

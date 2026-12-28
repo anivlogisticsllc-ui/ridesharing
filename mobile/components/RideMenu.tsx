@@ -159,7 +159,7 @@ export function RideMenu({items,role}: {items:Tab[];role:Role}) {
         <View style={s.logo}><Text allowFontScaling={false} style={s.monogram}>H</Text></View>
         <View style={{flexShrink:1}}>
           <Text maxFontSizeMultiplier={1.15} numberOfLines={1} style={s.word}>HDRIVEN</Text>
-          <Text maxFontSizeMultiplier={1.3} style={s.small}>{title} · 16I</Text>
+          <Text maxFontSizeMultiplier={1.3} style={s.small}>{title} · 16J</Text>
         </View>
       </Pressable>
       <Pressable accessibilityRole="button" accessibilityLabel={"Account menu for "+name+(unread>0?", "+unread+" unread notifications":"")}
@@ -246,7 +246,7 @@ export function RideMenu({items,role}: {items:Tab[];role:Role}) {
                 </View>
               </View>)}
             </> : <>
-              <Text style={s.info}>HDRIVEN · Mobile UI 10D3.16I{buildLabel ? " · Build " + buildLabel : ""}</Text>
+              <Text style={s.info}>HDRIVEN · Mobile UI 10D3.16J{buildLabel ? " · Build " + buildLabel : ""}</Text>
               <Pressable accessibilityRole="button" accessibilityLabel={"Notifications, "+unread+" unread"}
                 onPress={()=>setPanel("alerts")} style={s.row}>
                 <View accessible={false} style={s.envelope}><View style={s.flap}/></View>

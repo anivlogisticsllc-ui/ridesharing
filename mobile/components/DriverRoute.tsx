@@ -6,16 +6,16 @@ import * as Speech from "expo-speech";
 import { Pressable, View, Platform, useWindowDimensions } from "react-native";
 import { Text } from "./DisplaySize";
 import VehicleTrackingMap from "./VehicleTrackingMap";
+import { course, cueKey, laneGuide, limitMph, mph, type Fix, type Lane, type Limit } from "./navigation";
 import { progress, type Step } from "./routeProgress";
 
 type Point = { latitude: number; longitude: number };
-type Fix = Point & { at: number; accuracy: number | null };
 export type Mirror = {trip?:string; points:[number,number][]; duration:number; distance:number; revision:string; expires:number; updated:number};
 type Incident = {type:string; description?:string; closed?:boolean; start_time?:string; end_time?:string};
 type Route = {
   distance: number; duration: number;
   geometry: { coordinates: [number, number][] };
-  legs: { steps: (Step & { distance?:number; duration?:number; voiceInstructions?: {distanceAlongGeometry:number; announcement:string}[] })[]; incidents?:Incident[] }[];
+  legs: { annotation?: { maxspeed?: Limit[] }; steps: (Step & { intersections?: {lanes?:Lane[]}[]; distance?:number; duration?:number; voiceInstructions?: {distanceAlongGeometry:number; announcement:string}[] })[]; incidents?:Incident[] }[];
 };
 const token = process.env.EXPO_PUBLIC_MAPBOX_ACCESS_TOKEN?.trim();
 function valid(r: Route) {
@@ -64,6 +64,16 @@ export default function DriverRoute({ address, rideId, pickup, lat, lng, fix, sh
   const misses = useRef(0);
   const stamp = useRef(0);
   const {height} = useWindowDimensions();
+  const [banner, setBanner] = useState(115);
+  const [heading, setHeading] = useState<number|null>(null);
+  const previous = useRef<Fix|null>(null);
+  useEffect(()=>{
+    const before=previous.current;
+    if (!fix) { previous.current=null; setHeading(null); return; }
+    setHeading(last=>course(fix,before,last));
+    if (!before || fix.at-before.at>=4000 || (fix.heading ?? -1)>=0 && (fix.speed ?? -1)>=0)
+      previous.current=fix;
+  },[fix]);
   const [voice, setVoice] = useState(true);
   const preferredVoice = useRef<string | undefined>(undefined);
   useEffect(()=>{
@@ -147,7 +157,8 @@ export default function DriverRoute({ address, rideId, pickup, lat, lng, fix, sh
       "?alternatives=true&steps=true&voice_instructions=true&voice_units=imperial&language=en&geometries=geojson&overview=full&access_token=" + encodeURIComponent(token);
     void (async () => {
       try {
-        const res = await fetch(url, { signal: ctl.signal });
+        let res = await fetch(url + "&annotations=maxspeed", { signal: ctl.signal });
+        if (res.status===422) res = await fetch(url, { signal: ctl.signal });
         if (res.status === 401 || res.status === 403) {
           if (request.current === ctl) {
             retryDelay.current = 120000;
@@ -196,16 +207,36 @@ export default function DriverRoute({ address, rideId, pickup, lat, lng, fix, sh
   useEffect(() => {
     if (!voice || !trusted) return;
     const now = Date.now();
-    const phrases = [match && match.ahead>25 && /you have arrived/i.test(cue??"") ? undefined : cue, hazard ? "Reported on route: "+hazard : ""].filter((t):t is string =>
-      !!t && now-(spoken.current.get(t) ?? 0)>90000);
-    if (!phrases.length || !fix || Date.now()-fix.at > 15000) return;
-    phrases.forEach(t => spoken.current.set(t,now));
+    if (!fix || now-fix.at>15000) return;
+    const phrases:string[]=[];
+    if (cue && match && next && !(match.ahead>25 && /you have arrived/i.test(cue))) {
+      const key=cueKey(next,match.ahead);
+      if (!spoken.current.has(key) && now-(spoken.current.get("phrase:"+cue) ?? 0)>12000) {
+        spoken.current.set("phrase:"+cue,now);
+        spoken.current.set(key,now);
+        phrases.push(cue);
+      }
+    }
+    if (hazard && now-(spoken.current.get("hazard:"+hazard) ?? 0)>90000) {
+      spoken.current.set("hazard:"+hazard,now);
+      phrases.push("Reported on route: "+hazard);
+    }
+    if (!phrases.length) return;
     Speech.speak(phrases.join(". "), {voice:preferredVoice.current, rate:0.96, language:"en-US",onError:()=>setVoiceError(true)});
-  },[voice,trusted,cue,hazard,fix,match]);
+  },[voice,trusted,cue,hazard,fix,match,next]);
   useEffect(() => () => { if (voice) void Speech.stop(); },[voice]);
   const summary = fallback ?? (fix && !retryDelay.current ? route : undefined);
   const when = fallback?.updated ?? updated;
   const guided = trusted && next && match;
+  const speed=mph(fix,Date.now());
+  const highway=(speed ?? 0)>=45;
+  const close=!!next && !!match && match.gap<=15 && speed!=null && (fix?.accuracy ?? Infinity)<=15 && !retryDelay.current;
+  const near=close && !!match && match.ahead<=(highway ? 155 : 105);
+  const lanes=close && match && match.ahead<=(highway ? 650 : 175)
+    ? laneGuide(next?.intersections?.[0]?.lanes) : null;
+  const limit=useMemo(()=>fix && route && speed!=null && match && match.gap<=15 && !retryDelay.current
+    ? limitMph(fix,route.geometry.coordinates,route.legs[0]?.annotation?.maxspeed) : null,
+    [fix,route,speed,match,message]);
   const distanceLabel = guided ? (guided.ahead < 160 ? Math.round(guided.ahead * 3.28084)+" ft" :
     (guided.ahead / 1609.344).toFixed(1)+" mi") : "";
   const instruction = guided && next ?
@@ -220,7 +251,7 @@ export default function DriverRoute({ address, rideId, pickup, lat, lng, fix, sh
   const gps = phoneActive ? "Shared view" : !fix ? "Waiting for GPS" :
     fix.accuracy == null || fix.accuracy>40 ? "Low GPS accuracy" : "GPS active";
   return <>
-    {!pickup && <View style={{backgroundColor:"#233d70",paddingHorizontal:14,paddingVertical:10,gap:5}}>
+    {!pickup && <View onLayout={e=>setBanner(Math.ceil(e.nativeEvent.layout.height))} style={{backgroundColor:"#233d70",paddingHorizontal:14,paddingVertical:10,gap:5}}>
       <View style={{flexDirection:"row",alignItems:"center",gap:10}}>
         <View style={{flex:1,gap:3}}>
           <Text maxFontSizeMultiplier={1.4} style={{color:"#bfdbfe",fontSize:13,fontWeight:"700"}}>
@@ -242,8 +273,27 @@ export default function DriverRoute({ address, rideId, pickup, lat, lng, fix, sh
       {voiceError && <Text style={{color:"#fde68a"}}>Voice unavailable</Text>}
       {!!hazard && fix && <Text style={{color:"#fde68a",fontWeight:"700"}}>Reported on route · {hazard}</Text>}
     </View>}
-    <VehicleTrackingMap location={fix ?? shared} riderOnly={pickup && !fix} height={pickup ? 280 : Math.max(260,Math.round(height*0.69))}
+    <View>
+    <VehicleTrackingMap location={fix ?? shared} riderOnly={pickup && !fix}
+      navigation={Platform.OS==="web" ? undefined : {heading:fix ? heading : null, near, highway}}
+      height={pickup ? 280 : Math.max(245,Math.round(height*0.80)-banner)}
       line={line} target={end} pickup={pickup} rider={pickup && fix ? shared : null} />
+    {Platform.OS!=="web" && speed!=null && <View pointerEvents="none" style={{position:"absolute",top:10,right:10,flexDirection:"row",gap:5}}>
+      {limit!=null && <View style={{backgroundColor:"white",borderColor:"#111827",borderWidth:2,borderRadius:7,minWidth:52,padding:4,alignItems:"center"}}>
+        <Text allowFontScaling={false} style={{color:"#111827",fontWeight:"800",fontSize:11}}>LIMIT</Text>
+        <Text allowFontScaling={false} style={{color:"#111827",fontWeight:"800",fontSize:22}}>{limit}</Text>
+      </View>}
+      <View style={{backgroundColor:"#10233e",borderRadius:10,minWidth:56,padding:6,alignItems:"center"}}>
+        <Text allowFontScaling={false} style={{color:"#bfdbfe",fontWeight:"700",fontSize:11}}>MPH</Text>
+        <Text allowFontScaling={false} style={{color:"white",fontWeight:"800",fontSize:22}}>{speed}</Text>
+      </View>
+    </View>}
+    {Platform.OS!=="web" && lanes && <View pointerEvents="none" style={{position:"absolute",top:75,alignSelf:"center",flexDirection:"row",gap:3,backgroundColor:"#10233e",padding:5,borderRadius:12}}>
+      {lanes.map((lane,i)=><View key={i} style={{width:30,alignItems:"center",borderRadius:7,backgroundColor:lane.selected?"#a7f3d0":"#334155"}}>
+        <Text allowFontScaling={false} style={{fontWeight:"800",fontSize:23,color:lane.selected?"#10233e":"#cbd5e1"}}>{lane.arrow}</Text>
+      </View>)}
+    </View>}
+    </View>
     <View style={{ marginTop: 6, backgroundColor: "#eef2ff", borderRadius: 12, padding: 12, gap: 8 }}>
       <Text style={{ fontWeight: "700" }}>{pickup ? "Route to booked pickup" : "Route to destination"}</Text>
       {!!address && <Text style={{color:"#334155"}}>{address}</Text>}

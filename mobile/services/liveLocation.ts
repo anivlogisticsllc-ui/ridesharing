@@ -3,7 +3,7 @@ import { AppState, Platform } from "react-native";
 import { apiRequest } from "./api";
 import { getAuthToken } from "./auth";
 
-type VehicleFix = { latitude: number; longitude: number; accuracy: number | null; at: number };
+type VehicleFix = { speed?: number | null; heading?: number | null; latitude: number; longitude: number; accuracy: number | null; at: number };
 type VehicleListener = (rideId: string, fix: VehicleFix) => void;
 const listeners = new Set<VehicleListener>();
 export function onVehicleFix(listener: VehicleListener) {
@@ -151,7 +151,7 @@ function createPublisher(source: Source) {
       if (!precise) report("Location accuracy is worse than 100 m. Try a device with precise GPS.");
       // Local camera updates do not wait for the server round trip.
       if (source === "VEHICLE" && precise) {
-        listeners.forEach(fn => fn(rideId, { latitude, longitude, accuracy: accuracy ?? null, at: position.timestamp }));
+        listeners.forEach(fn => fn(rideId, { speed, heading, latitude, longitude, accuracy: accuracy ?? null, at: position.timestamp }));
       }
       if (current.sending || Date.now() - current.lastSentAt < SEND_INTERVAL_MS) return;
       current.sending = true;

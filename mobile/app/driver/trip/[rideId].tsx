@@ -1,3 +1,4 @@
+import { useKeepAwake } from "expo-keep-awake";
 import { BackgroundStatus } from "../../../components/BackgroundStatus";
 import { stopBackground } from "../../../services/vehicleBackground";
 import { ScreenButton } from "../../../components/ScreenButton";
@@ -134,6 +135,11 @@ function DetailRow({
       <Text selectable style={{flex:1,fontSize:14,color:"#111827",fontWeight:"600"}}>{value}</Text>
     </View>
   );
+}
+
+function MeterAwake() {
+  useKeepAwake();
+  return null;
 }
 
 export default function DriverTripDetailsScreen() {
@@ -328,7 +334,7 @@ export default function DriverTripDetailsScreen() {
   useEffect(() => {
     if (isLive) tripScroll.current?.scrollTo({y:0,animated:false});
   }, [isLive,rideId]);
-  const [localFix, setLocalFix] = useState<(Position & { trip: string; at: number; accuracy: number | null }) | null>(null);
+  const [localFix, setLocalFix] = useState<(Position & { speed?: number | null; heading?: number | null; trip: string; at: number; accuracy: number | null }) | null>(null);
   useEffect(() => {
     setLocalFix(null);
     // The vehicle source stays the same from pickup to meter start.
@@ -471,6 +477,7 @@ export default function DriverTripDetailsScreen() {
 
   return (
     <>
+    {isLive && sharing && Platform.OS !== "web" && <MeterAwake />}
     {!isLive && <DriverMenu />}
     <DriverBookingChatModal visible={chatOpen} conversationId={chatConversationId} prefill={chatPrefill} onClose={closeChat} />
     {isLive && <SafeAreaView edges={["top"]} style={{backgroundColor:"#10233e",paddingHorizontal:12,paddingVertical:8,gap:6}}>
