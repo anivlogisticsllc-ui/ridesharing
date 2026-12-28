@@ -1,3 +1,4 @@
+import { stopBackground } from "./vehicleBackground";
 import { Platform } from "react-native";
 import * as SecureStore from "expo-secure-store";
 
@@ -70,6 +71,7 @@ export async function readMenuUser(): Promise<MobileUser | null> {
 }
 
 export async function clearAuth(): Promise<void> {
+  stopBackground();
   await Promise.all([
     removeItem(TOKEN_STORAGE_KEY),
     removeItem(USER_STORAGE_KEY),

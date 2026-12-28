@@ -1,3 +1,5 @@
+import { BackgroundStatus } from "../../../components/BackgroundStatus";
+import { stopBackground } from "../../../services/vehicleBackground";
 import { ScreenButton } from "../../../components/ScreenButton";
 //mobile/app/driver/trip/[rideId].tsx
 
@@ -179,7 +181,7 @@ export default function DriverTripDetailsScreen() {
       );
       if (!result.ok) throw new Error(result.error);
       if (action === "start-route") chooseExpoBrowser(targetRideId);
-      if (action === "complete-ride") { setFinishedId(targetRideId); stopVehicleLiveLocation(); }
+      if (action === "complete-ride") { setFinishedId(targetRideId); stopBackground(targetRideId); stopVehicleLiveLocation(); }
       setRefreshKey((value) => value + 1);
     } catch (error) {
       setActionError(error instanceof Error ? error.message : "Unable to update ride. Please retry.");
@@ -261,6 +263,7 @@ export default function DriverTripDetailsScreen() {
         );
 
         if (!found) {
+          setRide(null);
           setError("Ride not found.");
           return;
         }
@@ -568,6 +571,7 @@ export default function DriverTripDetailsScreen() {
                   : "Live vehicle location"}
               </Text>}
 
+              {sharing && !!rideId && <BackgroundStatus rideId={rideId} />}
               {sharing && !phoneActive && (gpsNotice || !localFix) && (
                 <View style={{flexDirection:"row",alignItems:"center",paddingHorizontal:12,backgroundColor:"#fffbeb"}}>
                   <Text accessibilityLiveRegion="polite" style={{flex:1,color:"#854d0e",fontSize:13}}>

@@ -162,21 +162,17 @@ async function updateVehicleLocationAndMeter(input: {
       }
 
       const [old] = await tx.$queryRaw<PreviousFix[]>`
-        SELECT "gpsPublisher", "gpsBrowser", "gpsInTrip", "nativeGps",
+        SELECT "gpsPublisher", "gpsBrowser", "gpsInTrip", "nativeGps", "speedMetersSec", "accuracyMeters",
           "latitude", "longitude", "recordedAt"
         FROM "VehicleLiveLocation" WHERE "rideId" = ${rideId}
       `;
       const inTrip = eligible[0].status === "IN_ROUTE";
-      // Register an explicitly selected fallback without advancing the clock,
-      // location, history or meter while the native phone is fresh.
-      if (old?.nativeGps && !nativeGps && claim && recordedAt >= old.recordedAt &&
-          recordedAt.getTime()-old.recordedAt.getTime()<25000) {
-        await tx.$executeRaw`UPDATE "VehicleLiveLocation" SET "gpsBrowser"=${publisher}
-          WHERE "rideId"=${rideId}`;
+      // Acknowledge and consume early requests without enrolling a standby device.
+      if (old?.nativeGps && !nativeGps && claim && recordedAt.getTime()-old.recordedAt.getTime()<90000) {
         return [{id:rideId,standby:true}];
       }
       if (!allowVehicleFix(old, { publisher, nativeGps, claim, inTrip, latitude, longitude, recordedAt })) return [];
-      const browser = !nativeGps && claim ? publisher : old?.gpsBrowser ?? null;
+      const browser = nativeGps ? null : claim ? publisher : old?.gpsBrowser ?? null;
 
       // Preserve the existing atomic live-location and
       // location-history write behavior.
@@ -246,6 +242,8 @@ async function updateVehicleLocationAndMeter(input: {
           latitude,
           longitude,
           accuracyMeters: accuracy,
+          speedMetersSec: speed,
+          previousLive: old?.gpsInTrip && old.gpsPublisher === publisher && old.nativeGps === nativeGps ? old : null,
           recordedAt,
         },
         recordedAt

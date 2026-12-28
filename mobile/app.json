@@ -39,8 +39,9 @@
         "expo-location",
         {
           "locationWhenInUsePermission": "HDRIVEN uses your location during an accepted ride to help your assigned driver find your pickup location and to show the vehicle's position.",
-          "isIosBackgroundLocationEnabled": false,
-          "isAndroidBackgroundLocationEnabled": false
+          "isIosBackgroundLocationEnabled": true,
+          "isAndroidBackgroundLocationEnabled": false,
+          "locationAlwaysAndWhenInUsePermission": "During an accepted or metered trip, HDRIVEN shares vehicle location with your rider and measures trip distance while the screen is locked or you use another app."
         }
       ],
       "expo-secure-store"

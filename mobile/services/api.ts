@@ -55,7 +55,7 @@ export async function apiRequest<T>(
         ? (data as { error: string }).error
         : `Request failed with status ${res.status}`;
 
-    throw new Error(message);
+    throw Object.assign(new Error(message), { status: res.status });
   }
 
   return data as T;

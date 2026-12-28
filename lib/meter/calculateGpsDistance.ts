@@ -7,11 +7,14 @@ export type MeterGpsPoint = {
   longitude: number;
   accuracyMeters?: number | null;
   recordedAt: Date | string;
+  speedMetersSec?: number | null;
+  previousLive?: MeterGpsPoint | null;
 };
 
 export type GpsDistanceResult = {
   distanceMiles: number;
   accepted: boolean;
+  holdAnchor?: boolean;
   reason:
     | "INITIAL_POINT"
     | "MOVEMENT"
@@ -139,12 +142,33 @@ export function calculateGpsDistance(
     current.longitude
   );
 
-  if (distanceMeters < MIN_MOVEMENT_METERS) {
-    return {
-      distanceMiles: 0,
-      accepted: true,
-      reason: "STATIONARY",
-    };
+  // Keep a billing anchor across short steps. Live map points remain independent.
+  // New sessions and gaps never connect two unrelated positions for a charge.
+  const last = current.previousLive === undefined ? previous : current.previousLive;
+  const gap = last ? (currentTime - new Date(last.recordedAt).getTime()) / 1000 : Infinity;
+  const stationary = (holdAnchor = false): GpsDistanceResult => ({
+    distanceMiles: 0, accepted: true, reason: "STATIONARY", holdAnchor,
+  });
+  if (!last || !(gap > 0 && gap <= 25) || elapsedSeconds > 60) return stationary();
+  const accuracy = Math.max(current.accuracyMeters ?? 100, last.accuracyMeters ?? current.accuracyMeters ?? 100);
+  if (accuracy > 35) return stationary();
+  const speed = current.speedMetersSec;
+  const priorSpeed = last.speedMetersSec;
+  const moving = (speed ?? 0) >= 0.5;
+  const wasMoving = (priorSpeed ?? 0) >= 0.5;
+  if (speed != null && !moving && !wasMoving) return stationary();
+  const step = haversineMeters(last.latitude,last.longitude,current.latitude,current.longitude);
+  if (step > gap * MAX_REASONABLE_SPEED_MPS + accuracy) return stationary();
+  if (moving && wasMoving) {
+    // Reject location spikes inconsistent with both reported speeds.
+    if (step > Math.max(speed ?? 0,priorSpeed ?? 0) * gap * 2 + accuracy + 5) return stationary();
+    if (distanceMeters < Math.max(4,accuracy * 0.8)) return stationary(true);
+  } else {
+    // Without two speed observations, require a second, forward-moving leg.
+    const first = haversineMeters(previous.latitude,previous.longitude,last.latitude,last.longitude);
+    const minimum = Math.max(MIN_MOVEMENT_METERS,accuracy * 1.5);
+    if (distanceMeters < minimum || first < 2 || step < 2) return stationary(true);
+    if (distanceMeters < (first + step) * 0.85) return stationary();
   }
 
   const speedMetersPerSecond = distanceMeters / elapsedSeconds;

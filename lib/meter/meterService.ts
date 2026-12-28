@@ -247,9 +247,11 @@ export async function processVehicleMeterGps(
       distanceMiles,
       elapsedSeconds: calculated.elapsedSeconds,
       fareCents: calculated.fareCents,
-      lastLatitude: currentPoint.latitude,
-      lastLongitude: currentPoint.longitude,
-      lastGpsRecordedAt: new Date(currentPoint.recordedAt),
+      ...(result.holdAnchor ? {} : {
+        lastLatitude: currentPoint.latitude,
+        lastLongitude: currentPoint.longitude,
+        lastGpsRecordedAt: new Date(currentPoint.recordedAt),
+      }),
     },
   });
 
