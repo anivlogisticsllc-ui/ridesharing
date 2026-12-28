@@ -12,11 +12,16 @@ export async function GET(req:NextRequest){
     if(!user) return NextResponse.json({ok:false,error:"Sign in again."},{status:401,headers});
     const view=req.nextUrl.searchParams.get("view");
     if(view==="payouts" && user.role==="DRIVER"){
+    const rawPage=req.nextUrl.searchParams.get("filterPage");
+    const page=Number(rawPage??0);
+    if(!Number.isSafeInteger(page)||page<0||page>1000000)
+      return NextResponse.json({ok:false,error:"Invalid page."},{status:400});
+    const skip=page*50;
       const payouts=await prisma.payout.findMany({
-        where:{driverId:user.id}, orderBy:{createdAt:"desc"}, take:50,
+        where:{driverId:user.id}, orderBy:[{createdAt:"desc"},{id:"desc"}], skip, take:50,
         select:{id:true,status:true,amountCents:true,currency:true,createdAt:true,executedAt:true,payoutWeekKey:true},
       });
-      return NextResponse.json({ok:true,payouts},{headers});
+      return NextResponse.json({ok:true,payouts,more:payouts.length===50},{headers});
     }
     if(view!=="disputes") return NextResponse.json({ok:false,error:"Unavailable."},{status:403,headers});
     const bookingId=req.nextUrl.searchParams.get("bookingId");

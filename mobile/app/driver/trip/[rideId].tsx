@@ -244,7 +244,7 @@ export default function DriverTripDetailsScreen() {
         }
 
         const response = await apiRequest<DriverActivityResponse>(
-          "/api/mobile/driver/activity",
+          "/api/mobile/driver/activity?completedRideId="+encodeURIComponent(rideId),
           { token }
         );
 

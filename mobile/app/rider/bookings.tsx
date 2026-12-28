@@ -1,11 +1,13 @@
+import RecordFilters,{useFilters} from "../../components/RecordFilters";
+import {filterRows} from "../../components/recordFilter";
 // mobile/app/rider/bookings.tsx
 
 import { useRouter } from "expo-router";
 import { useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, View } from "react-native";
-import { Text, TextInput } from "../../components/DisplaySize";
+import { Text } from "../../components/DisplaySize";
 
-import DateField from "../../components/DateField";
+
 import { apiRequest } from "../../services/api";
 import { getAuthToken } from "../../services/auth";
 import type {
@@ -20,15 +22,6 @@ type FilterKey =
   | "COMPLETED"
   | "CANCELLED";
 
-type DateFilter = "LAST_7" | "LAST_30" | "ALL" | "CUSTOM";
-
-function safeDate(value?: string | null): Date | null {
-  if (!value) return null;
-
-  const d = new Date(value);
-  return Number.isNaN(d.getTime()) ? null : d;
-}
-
 function formatDate(value: string) {
   const d = new Date(value);
 
@@ -36,7 +29,7 @@ function formatDate(value: string) {
     return "Unknown date";
   }
 
-  return d.toLocaleString();
+  return d.toLocaleString("en-US",{timeZone:"America/Los_Angeles"})+" PT";
 }
 
 function formatMoney(cents?: number | null) {
@@ -130,22 +123,6 @@ export default function RiderBookingsScreen() {
   const [activeFilter, setActiveFilter] =
     useState<FilterKey>("ALL");
 
-  // "All" should really mean all rides by default.
-  const [allDateFilter, setAllDateFilter] =
-    useState<DateFilter>("ALL");
-
-  // Match the web completed-history default.
-  const [completedDateFilter, setCompletedDateFilter] =
-    useState<DateFilter>("LAST_30");
-
-  const [searchText, setSearchText] = useState("");
-
-  const [customFrom, setCustomFrom] = useState("");
-  const [customTo, setCustomTo] = useState("");
-
-  const [customFromDraft, setCustomFromDraft] = useState("");
-  const [customToDraft, setCustomToDraft] = useState("");
-
   async function loadBookings(opts?: { silent?: boolean; showRefreshing?: boolean }) {
     try {
       if (opts?.showRefreshing) {
@@ -215,134 +192,16 @@ export default function RiderBookingsScreen() {
     [bookings]
   );
 
-  function matchesDateAndSearch(
-    booking: RiderBooking,
-    dateFilter: DateFilter
-  ) {
-    const now = new Date();
-
-    const rideDate =
-      safeDate(booking.tripCompletedAt) ||
-      safeDate(booking.departureTime);
-
-    if (rideDate) {
-      if (dateFilter === "LAST_7") {
-        const cutoff = new Date(now);
-        cutoff.setDate(cutoff.getDate() - 7);
-
-        if (rideDate < cutoff || rideDate > now) {
-          return false;
-        }
-      }
-
-      if (dateFilter === "LAST_30") {
-        const cutoff = new Date(now);
-        cutoff.setDate(cutoff.getDate() - 30);
-
-        if (rideDate < cutoff || rideDate > now) {
-          return false;
-        }
-      }
-
-      if (dateFilter === "CUSTOM") {
-        let from = customFrom ? new Date(customFrom) : null;
-        let to = customTo ? new Date(customTo) : null;
-
-        if (from && Number.isNaN(from.getTime())) {
-          from = null;
-        }
-
-        if (to && Number.isNaN(to.getTime())) {
-          to = null;
-        }
-
-        if (from && rideDate < from) {
-          return false;
-        }
-
-        if (to) {
-          const end = new Date(to);
-          end.setHours(23, 59, 59, 999);
-
-          if (rideDate > end) {
-            return false;
-          }
-        }
-      }
-    }
-
-    const query = searchText.trim().toLowerCase();
-
-    if (query) {
-      const searchable =
-        `${booking.originCity} ${booking.destinationCity}`.toLowerCase();
-
-      if (!searchable.includes(query)) {
-        return false;
-      }
-    }
-
-    return true;
-  }
-
-  const filteredAll = useMemo(
-    () =>
-      bookings.filter((booking) =>
-        matchesDateAndSearch(booking, allDateFilter)
-      ),
-    [
-      bookings,
-      allDateFilter,
-      searchText,
-      customFrom,
-      customTo,
-    ]
-  );
-
-  const filteredCompleted = useMemo(
-    () =>
-      completedRides.filter((booking) =>
-        matchesDateAndSearch(
-          booking,
-          completedDateFilter
-        )
-      ),
-    [
-      completedRides,
-      completedDateFilter,
-      searchText,
-      customFrom,
-      customTo,
-    ]
-  );
-
-  const filteredBookings = useMemo(() => {
-    if (activeFilter === "ACTIVE") {
-      return activeRides;
-    }
-
-    if (activeFilter === "UPCOMING") {
-      return upcomingRides;
-    }
-
-    if (activeFilter === "COMPLETED") {
-      return filteredCompleted;
-    }
-
-    if (activeFilter === "CANCELLED") {
-      return cancelledRides;
-    }
-
-    return filteredAll;
-  }, [
-    activeFilter,
-    activeRides,
-    upcomingRides,
-    filteredCompleted,
-    cancelledRides,
-    filteredAll,
-  ]);
-
+  const model=useFilters("rider."+activeFilter,activeFilter==="COMPLETED"?"Last 30 days":"All time");
+  const base=activeFilter==="ACTIVE"?activeRides:activeFilter==="UPCOMING"?upcomingRides:
+    activeFilter==="COMPLETED"?completedRides:activeFilter==="CANCELLED"?cancelledRides:bookings;
+  const filteredBookings=filterRows(base,model.value,b=>({
+    at:Date.parse(b.tripCompletedAt||b.departureTime||""),
+    method:(b as RiderBooking & {paymentType?:string|null}).paymentType,
+    state:b.status,search:[b.originCity,b.destinationCity,b.driverName].join(" "),
+    miles:b.distanceMiles,value:getFareCents(b)
+  }),model.today);
+  const filteredCompleted=filteredBookings.filter(isCompletedRide);
   const completedStats = useMemo(() => {
     const ridesShown = filteredCompleted.length;
 
@@ -366,19 +225,6 @@ export default function RiderBookingsScreen() {
       averageMiles,
     };
   }, [filteredCompleted]);
-
-  function applyCustomRange() {
-    setCustomFrom(customFromDraft);
-    setCustomTo(customToDraft);
-  }
-
-  function clearCustomRange() {
-    setCustomFrom("");
-    setCustomTo("");
-
-    setCustomFromDraft("");
-    setCustomToDraft("");
-  }
 
   if (loading) {
     return (
@@ -525,41 +371,11 @@ export default function RiderBookingsScreen() {
         cancelled={cancelledRides.length}
       />
 
-      {(activeFilter === "ALL" ||
-        activeFilter === "COMPLETED") && (
-        <HistoryFilters
-          dateFilter={
-            activeFilter === "ALL"
-              ? allDateFilter
-              : completedDateFilter
-          }
-          setDateFilter={
-            activeFilter === "ALL"
-              ? setAllDateFilter
-              : setCompletedDateFilter
-          }
-          searchText={searchText}
-          setSearchText={setSearchText}
-          customFromDraft={customFromDraft}
-          setCustomFromDraft={setCustomFromDraft}
-          customToDraft={customToDraft}
-          setCustomToDraft={setCustomToDraft}
-          applyCustomRange={applyCustomRange}
-          clearCustomRange={clearCustomRange}
-          showCompletedStats={
-            activeFilter === "COMPLETED"
-          }
-          ridesShown={
-            activeFilter === "ALL"
-              ? filteredAll.length
-              : completedStats.ridesShown
-          }
-          totalMiles={completedStats.totalMiles}
-          totalFareCents={completedStats.totalFareCents}
-          averageMiles={completedStats.averageMiles}
-        />
-      )}
-
+      <RecordFilters key={activeFilter} model={model} count={filteredBookings.length} total={base.length}
+        methods distance placeholder="Search route or driver" statuses={activeFilter==="ALL"?base.map(b=>b.status):undefined}
+        note="Completion date when available, otherwise departure date."
+        summary={activeFilter==="COMPLETED"&&completedStats.ridesShown?
+          (formatMoney(completedStats.totalFareCents)??"")+" · "+completedStats.totalMiles.toFixed(2)+" mi · Avg "+completedStats.averageMiles.toFixed(2)+" mi":undefined}/>
       {filteredBookings.length === 0 ? (
         <Text
           style={{
@@ -745,269 +561,6 @@ function FilterTabs(props: {
         );
       })}
     </ScrollView>
-  );
-}
-
-function HistoryFilters(props: {
-  dateFilter: DateFilter;
-  setDateFilter: (filter: DateFilter) => void;
-
-  searchText: string;
-  setSearchText: (value: string) => void;
-
-  customFromDraft: string;
-  setCustomFromDraft: (value: string) => void;
-
-  customToDraft: string;
-  setCustomToDraft: (value: string) => void;
-
-  applyCustomRange: () => void;
-  clearCustomRange: () => void;
-
-  showCompletedStats: boolean;
-  ridesShown: number;
-  totalMiles: number;
-  totalFareCents: number;
-  averageMiles: number;
-}) {
-  return (
-    <View style={{ marginTop: 16 }}>
-      <TextInput
-        value={props.searchText}
-        onChangeText={props.setSearchText}
-        placeholder="Search by address"
-        autoCapitalize="none"
-        style={{
-          borderWidth: 1,
-          borderColor: "#d1d5db",
-          borderRadius: 12,
-          paddingVertical: 10,
-          paddingHorizontal: 12,
-          backgroundColor: "#ffffff",
-          marginBottom: 10,
-        }}
-      />
-
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        contentContainerStyle={{
-          gap: 8,
-        }}
-      >
-        <DateFilterButton
-          label="Last 7 days"
-          active={props.dateFilter === "LAST_7"}
-          onPress={() =>
-            props.setDateFilter("LAST_7")
-          }
-        />
-
-        <DateFilterButton
-          label="Last 30 days"
-          active={props.dateFilter === "LAST_30"}
-          onPress={() =>
-            props.setDateFilter("LAST_30")
-          }
-        />
-
-        <DateFilterButton
-          label="All time"
-          active={props.dateFilter === "ALL"}
-          onPress={() =>
-            props.setDateFilter("ALL")
-          }
-        />
-
-        <DateFilterButton
-          label="Custom"
-          active={props.dateFilter === "CUSTOM"}
-          onPress={() =>
-            props.setDateFilter("CUSTOM")
-          }
-        />
-      </ScrollView>
-
-      {props.dateFilter === "CUSTOM" ? (
-        <View
-          style={{
-            marginTop: 10,
-            flexDirection: "row",
-            flexWrap: "wrap",
-            alignItems: "center",
-            gap: 8,
-          }}
-        >
-          <DateField
-            label="From"
-            value={props.customFromDraft}
-            onChange={props.setCustomFromDraft}
-          />
-
-          <DateField
-            label="To"
-            value={props.customToDraft}
-            onChange={props.setCustomToDraft}
-          />
-
-          <Pressable
-            onPress={props.applyCustomRange}
-            style={{
-              minHeight: 38,
-              justifyContent: "center",
-              backgroundColor: "#111827",
-              borderRadius: 999,
-              paddingHorizontal: 14,
-            }}
-          >
-            <Text
-              style={{
-                color: "#ffffff",
-                fontWeight: "500",
-                fontSize: 13,
-              }}
-            >
-              Apply
-            </Text>
-          </Pressable>
-
-          <Pressable
-            onPress={props.clearCustomRange}
-            style={{
-              minHeight: 38,
-              justifyContent: "center",
-              borderWidth: 1,
-              borderColor: "#d1d5db",
-              backgroundColor: "#ffffff",
-              borderRadius: 999,
-              paddingHorizontal: 14,
-            }}
-          >
-            <Text
-              style={{
-                color: "#111827",
-                fontSize: 13,
-              }}
-            >
-              Clear
-            </Text>
-          </Pressable>
-        </View>
-      ) : null}
-
-      {props.showCompletedStats ? (
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{
-            gap: 8,
-            marginTop: 12,
-          }}
-        >
-          <MiniStat
-            label="Rides shown"
-            value={String(props.ridesShown)}
-          />
-
-          <MiniStat
-            label="Total miles"
-            value={props.totalMiles.toFixed(2)}
-          />
-
-          <MiniStat
-            label="Total spent"
-            value={`$${(
-              props.totalFareCents / 100
-            ).toFixed(2)}`}
-          />
-
-          <MiniStat
-            label="Avg. miles / ride"
-            value={props.averageMiles.toFixed(2)}
-          />
-        </ScrollView>
-      ) : (
-        <View style={{ marginTop: 12 }}>
-          <MiniStat
-            label="Rides shown"
-            value={String(props.ridesShown)}
-          />
-        </View>
-      )}
-    </View>
-  );
-}
-
-function DateFilterButton(props: {
-  label: string;
-  active: boolean;
-  onPress: () => void;
-}) {
-  return (
-    <Pressable
-      onPress={props.onPress}
-      style={{
-        borderWidth: 1,
-        borderColor: props.active
-          ? "#111827"
-          : "#d1d5db",
-        backgroundColor: props.active
-          ? "#111827"
-          : "#ffffff",
-        borderRadius: 999,
-        paddingVertical: 7,
-        paddingHorizontal: 12,
-      }}
-    >
-      <Text
-        style={{
-          color: props.active
-            ? "#ffffff"
-            : "#374151",
-          fontSize: 13,
-          fontWeight: "500",
-        }}
-      >
-        {props.label}
-      </Text>
-    </Pressable>
-  );
-}
-
-function MiniStat(props: {
-  label: string;
-  value: string;
-}) {
-  return (
-    <View
-      style={{
-        borderWidth: 1,
-        borderColor: "#e5e7eb",
-        backgroundColor: "#ffffff",
-        borderRadius: 999,
-        paddingVertical: 7,
-        paddingHorizontal: 11,
-        alignSelf: "flex-start",
-      }}
-    >
-      <Text
-        style={{
-          fontSize: 12,
-          color: "#6b7280",
-        }}
-      >
-        {props.label}:{" "}
-
-        <Text
-          style={{
-            color: "#111827",
-            fontWeight: "600",
-          }}
-        >
-          {props.value}
-        </Text>
-      </Text>
-    </View>
   );
 }
 

@@ -1,7 +1,9 @@
+import RecordFilters,{useFilters} from "../../components/RecordFilters";
+import {filterRows,dayKey,pages} from "../../components/recordFilter";
 //mobile/app/driver/index.tsx
 
-import { useEffect, useRef, useState } from "react";
-import { useRouter, useLocalSearchParams } from "expo-router";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useFocusEffect, useRouter, useLocalSearchParams } from "expo-router";
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { Text } from "../../components/DisplaySize";
 import { RideMenu } from "../../components/RideMenu";
@@ -21,6 +23,7 @@ type DriverRide = {
   unreadCount: number;
   paymentType: string | null;
   fareCents: number;
+  distanceMiles?:number|null;
   meter?: { elapsedSeconds: number; distanceMiles: number; fareCents: number } | null;
 };
 type AvailableRide = {
@@ -35,7 +38,7 @@ type AvailableRide = {
   estimatedFareCents: number;
 };
 type ActivityResponse =
-  | { ok: true; accepted: DriverRide[]; completed: DriverRide[] }
+  | { ok: true; accepted: DriverRide[]; completed: DriverRide[]; more?:boolean }
   | { ok: false; error: string };
 type AvailableResponse =
   | { ok: true; rides: AvailableRide[] }
@@ -102,7 +105,7 @@ function RideSummary({ride,completedAt}:{ride:AvailableRide|DriverRide;completed
   const date=new Date(completedAt ?? ride.departureTime);
   const time=Number.isFinite(date.getTime())?date.toLocaleString("en-US",{
     month:"short",day:"numeric",year:"numeric",hour:"numeric",minute:"2-digit",
-    ...(completedAt?{timeZone:"America/Los_Angeles"}:{})
+    timeZone:"America/Los_Angeles"
   }):"Time unavailable";
   return <>
     <View style={ui.row}>
@@ -119,8 +122,6 @@ function RideSummary({ride,completedAt}:{ride:AvailableRide|DriverRide;completed
   </>;
 }
 
-const day = new Intl.DateTimeFormat("en-US", {timeZone:"America/Los_Angeles",
-  year:"numeric",month:"2-digit",day:"2-digit"});
 const sections = ["Available", "Active", "Today", "History"] as const;
 
 function completion(ride: DriverRide) {
@@ -251,17 +252,46 @@ export default function DriverDashboardScreen() {
     </View>;
   }
 
-  const todayKey = day.format(new Date());
-  const today = completed.filter(r=>completion(r)>0 && day.format(completion(r))===todayKey);
+  const model=useFilters("driver."+section);
+  const history=section==="History"||section==="Today";
+  const [archive,setArchive]=useState<DriverRide[]|null>(null);
+  const [issue,setIssue]=useState("");
+  const newest=completed[0]?.rideId;
+  useFocusEffect(useCallback(()=>{
+    if(!history)return;
+    let active=true;
+    setArchive(null);
+    setIssue("");
+    async function fetchHistory(){
+      const token=await getAuthToken();
+      if(!token)throw new Error("Sign in again.");
+      const all=await pages<{completed:DriverRide[];more?:boolean},DriverRide>(
+        async page=>{
+          const part=await apiRequest<ActivityResponse>("/api/mobile/driver/activity?filterPage="+page,{token});
+          if(!part.ok)throw new Error(part.error);
+          return part;
+        },part=>part.completed,r=>r.rideId,()=>active);
+      if(active)setArchive(all.sort((a,b)=>completion(b)-completion(a)));
+    }
+    void fetchHistory().catch(e=>{if(active)setIssue(e instanceof Error?e.message:"Could not load history.");});
+    return ()=>{active=false;};
+  },[history,refreshKey,newest]));
+  const all=archive??completed;
+  const base=section==="Active"?accepted:section==="Today"?all.filter(r=>completion(r)>0&&dayKey(completion(r))===model.today):all;
   const title = section==="Today" ? "Completed today · PT" : section==="History" ? "Ride history" : section+" rides";
-  const rows = section==="Today" ? today : completed;
+  const rows=filterRows(base,model.value,r=>({at:history?completion(r)||undefined:Date.parse(r.departureTime),
+    search:[r.originCity,r.destinationCity,r.riderName].join(" "),method:r.paymentType,
+    value:r.fareCents,state:r.status,miles:r.meter?.distanceMiles??r.distanceMiles}),model.today);
+  const offers=filterRows(available,model.value,r=>({at:Date.parse(r.departureTime),
+    search:r.originCity+" "+r.destinationCity,method:r.paymentType,value:r.estimatedFareCents,miles:r.distanceMiles}),model.today);
+  const liveRide=accepted.find(r=>r.status==="IN_ROUTE");
   return <>
     <RideMenu role="driver"
       items={sections.map(label=>({label,selected:section===label,select:()=>{
       setSection(label);
       list.current?.scrollTo({y:0,animated:false});
     }}))} />
-    <ScrollView ref={list} style={{flex:1,backgroundColor:"#f5f7fb"}} contentContainerStyle={{paddingHorizontal:16,paddingBottom:48}}>
+    <ScrollView ref={list} keyboardShouldPersistTaps="handled" style={{flex:1,backgroundColor:"#f5f7fb"}} contentContainerStyle={{paddingHorizontal:16,paddingBottom:48}}>
     <View style={ui.toolbar}>
       <Text accessibilityRole="header" maxFontSizeMultiplier={1.5} style={ui.heading}>{title}</Text>
       <Pressable accessibilityRole="button" accessibilityLabel="Refresh rides" disabled={loading}
@@ -279,15 +309,23 @@ export default function DriverDashboardScreen() {
     {error ? <Text style={{ color: "#b91c1c", marginTop: 12 }}>{error}</Text> : null}
     {actionError ? <Text style={{ color: "#b91c1c", marginTop: 12 }}>{actionError}</Text> : null}
 
+    {history&&!archive&&<Text style={{color:"#92400e"}}>{issue||"Loading full history…"} Showing recent records only.</Text>}
+    <RecordFilters key={section} model={model} methods distance fixedDay={section==="Today"}
+      count={section==="Available"?offers.length:rows.length} total={section==="Available"?available.length:base.length}
+      placeholder={section==="Available"?"Search pickup or destination":"Search route or rider"}
+      statuses={section==="Active"?["ACCEPTED","IN_ROUTE"]:undefined}
+      note={history?"Completion date · Ride fare":"Departure date · Estimated fare"}
+      summary={history&&archive&&rows.length?"Ride fares "+money(rows.reduce((total,r)=>total+r.fareCents,0)):undefined}/>
+    {section==="Active"&&liveRide&&!rows.includes(liveRide)&&<Button green title="Return to running meter" onPress={()=>openRide(liveRide.rideId)}/>}
     {section==="Active" && <>
-    {!loading && !error && accepted.length === 0 ? <Text style={{ color: "#6b7280" }}>No active rides assigned.</Text> : null}
-    {accepted.map(rideCard)}
+    {!loading && !error && rows.length === 0 ? <Text style={{ color: "#6b7280" }}>No matching active rides.</Text> : null}
+    {rows.map(rideCard)}
     </>}
 
     {section==="Available" && <>
     {availableError ? <Text style={{ color: "#b91c1c", marginBottom: 12 }}>{availableError}</Text> : null}
-    {!loading && !availableError && available.length === 0 ? <Text style={{ color: "#6b7280" }}>No open ride requests available.</Text> : null}
-    {available.map((ride) => <View key={ride.rideId} style={ui.card}>
+    {!loading && !availableError && offers.length === 0 ? <Text style={{ color: "#6b7280" }}>No matching ride requests.</Text> : null}
+    {offers.map((ride) => <View key={ride.rideId} style={ui.card}>
       <RideSummary ride={ride}/>
       <View style={ui.row}>
         <View>
@@ -309,8 +347,7 @@ export default function DriverDashboardScreen() {
 
     </>}
     {(section==="Today" || section==="History") && <>
-      {section==="History" && <Text style={{color:"#475569",marginBottom:12}}>Up to 20 recent completions, newest first.</Text>}
-      {!loading && !error && !rows.length && <Text>{section==="Today" ? "No rides completed today." : "No recent rides."}</Text>}
+      {!loading && !error && archive && !rows.length && <Text>No matching completed rides.</Text>}
       {rows.map(rideCard)}
     </>}
   </ScrollView>

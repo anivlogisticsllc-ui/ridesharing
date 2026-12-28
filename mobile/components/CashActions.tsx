@@ -1,3 +1,5 @@
+import RecordFilters,{useFilters} from "./RecordFilters";
+import {filterRows,pages,sums} from "./recordFilter";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
 import { Text, TextInput } from "./DisplaySize";
@@ -11,11 +13,11 @@ type Case = {id:string;bookingId:string;status:string;reason:string;riderStateme
   booking:{currency:string|null;finalAmountCents:number|null};resolvedAt:string|null;
   adminDecision:string|null;refundIssued:boolean;refundAmountCents:number|null};
 type Payout = {id:string;amountCents:number;currency:string;createdAt:string;executedAt:string|null;status:string;payoutWeekKey:string|null};
-type Records = {ok:true;charges?:Charge[];disputes?:Case[];payouts?:Payout[]};
+type Records = {ok:true;more?:boolean;charges?:Charge[];disputes?:Case[];payouts?:Payout[]};
 const frame={padding:14,backgroundColor:"white",borderColor:"#dbe3ee",borderWidth:1,borderRadius:14,marginBottom:12,gap:8};
 const label={fontSize:16,fontWeight:"700" as const,color:"#162443"};
 const money=(cents:number|null,currency:string)=>cents===null?"Amount unavailable":currency+" "+(cents/100).toFixed(2);
-const date=(value:string)=>new Date(value).toLocaleString();
+const date=(value:string)=>new Date(value).toLocaleString("en-US",{timeZone:"America/Los_Angeles"})+" PT";
 function message(e:unknown){return e instanceof Error?e.message:"Unable to complete this action.";}
 async function request<T>(url:string,body?:object){
   const token=await getAuthToken();
@@ -111,16 +113,13 @@ export function RideRecords({role}:{role:"driver"|"rider"}){
   const [refresh,setRefresh]=useState(0);
   const reload=()=>setRefresh(v=>v+1);
   const data=result?.url===url?result.data:null;
-  const [filter,setFilter]=useState("All");
-  const [search,setSearch]=useState("");
+  const model=useFilters(role+(payouts?".payouts":".disputes"));
   const [now,setNow]=useState(Date.now);
   useFocusEffect(useCallback(()=>{
     setNow(Date.now());
     const timer=setInterval(()=>setNow(Date.now()),5000);
     return ()=>clearInterval(timer);
   },[]));
-  const match=(trip:Trip,group:string)=>!!bookingId||((filter==="All"||filter===group)&&
-    (trip.originCity+" "+trip.destinationCity).toLowerCase().includes(search.trim().toLowerCase()));
   useFocusEffect(useCallback(()=>{
     let active=true;
     setResult(null);
@@ -130,19 +129,30 @@ export function RideRecords({role}:{role:"driver"|"rider"}){
       if(loading)return;
       loading=true;
       try{
-        const data=await request<Records>(url);
+        const data:Records=payouts?{ok:true,payouts:await pages<Records,Payout>(
+          page=>request<Records>(url+"&filterPage="+page),part=>part.payouts??[],row=>row.id,()=>active
+        )}:await request<Records>(url);
         if(active){setResult({url,data});setError("");}
       }catch(e){if(active)setError(message(e));}
       finally{loading=false;}
     }
     void load();
-    const timer=setInterval(load,30000);
+    const timer=setInterval(load,payouts?120000:30000);
     return ()=>{active=false;clearInterval(timer);};
   },[url,refresh]));
   const allCases=data?.disputes||[];
-  const cases=allCases.filter(d=>match(d.ride,d.status==="OPEN"?"Open":d.status==="UNDER_REVIEW"?"Under review":
-    d.status==="CLOSED"?"Closed":"Resolved"));
-  const charges=(data?.charges||[]).filter(c=>!allCases.some(d=>d.bookingId===c.id)&&match(c.ride,c.deadline>now?"Ready to dispute":"Expired"));
+  const pay=data?.payouts??[];
+  const shown=filterRows(pay,model.value,p=>({state:p.status,value:p.amountCents,
+    at:Date.parse(p.executedAt||p.createdAt),search:p.payoutWeekKey||p.status}),model.today);
+  const eligible=(data?.charges||[]).filter(c=>!allCases.some(d=>d.bookingId===c.id));
+  const cases=bookingId?allCases:filterRows(allCases,model.value,d=>({
+    state:d.status==="OPEN"?"Open":d.status==="UNDER_REVIEW"?"Under review":d.status==="CLOSED"?"Closed":"Resolved",
+    value:d.booking.finalAmountCents,at:Date.parse(d.createdAt),search:d.ride.originCity+" "+d.ride.destinationCity}),model.today);
+  const charges=bookingId?eligible:filterRows(eligible,model.value,c=>({
+    state:c.deadline>now?"Ready to dispute":"Expired",value:c.finalAmountCents,
+    at:Date.parse(c.fallbackCardChargedAt),search:c.ride.originCity+" "+c.ride.destinationCity}),model.today);
+  const payoutTotals=Array.from(new Set(shown.map(p=>p.status))).map(status=>
+    sums(shown.filter(p=>p.status===status),p=>p.currency,{[status]:p=>p.amountCents})).join(" · ");
   return <ScrollView keyboardShouldPersistTaps="handled" style={{flex:1,backgroundColor:"#f8fafc"}}
     contentContainerStyle={{padding:16,paddingBottom:60,gap:10}}>
     <View style={{flexDirection:"row",justifyContent:"space-between"}}>
@@ -153,28 +163,25 @@ export function RideRecords({role}:{role:"driver"|"rider"}){
     {!!error && <Text accessibilityRole="alert" style={{color:"#be123c"}}>{error}</Text>}
     {!data && !error && <Text>Loading…</Text>}
     {data && payouts && <>
-      <Text>Recent payout records · Up to 50</Text>
-      {!data.payouts?.length && <Text>No payout records.</Text>}
-      {data.payouts?.map(p=><View key={p.id} style={frame}>
+      <RecordFilters key={model.scope} model={model} count={shown.length} total={pay.length}
+        summary={payoutTotals} statuses={pay.map(p=>p.status)} placeholder="Search payout week"
+        note="Executed date, or created date if pending."/>
+      {!shown.length && <Text>No matching payouts.</Text>}
+      {shown.map(p=><View key={p.id} style={frame}>
         <Text style={label}>{money(p.amountCents,p.currency)} · {p.status}</Text>
         {!!p.payoutWeekKey && <Text>Week {p.payoutWeekKey}</Text>}
         <Text>{p.executedAt?"Executed":"Created"} {date(p.executedAt||p.createdAt)}</Text>
       </View>)}
     </>}
     {data && !payouts && <>
-      {!bookingId && <>
-        <TextInput value={search} onChangeText={setSearch} accessibilityLabel="Search route"
-          placeholder="Search pickup or destination" style={{backgroundColor:"white",borderRadius:12,borderWidth:1,
-            borderColor:"#dbe3ee",paddingHorizontal:12,minHeight:44}}/>
-        <View style={{flexDirection:"row",flexWrap:"wrap",gap:6}}>
-          {["All",...(role==="rider"?["Ready to dispute","Expired"]:[]),"Open","Under review","Resolved","Closed"].map(f=>
-            <Pressable key={f} accessibilityRole="button" accessibilityState={{selected:filter===f}}
-              onPress={()=>setFilter(f)} style={{paddingHorizontal:12,minHeight:44,borderRadius:22,
-                justifyContent:"center",backgroundColor:filter===f?"#3730a3":"#e8eef8"}}>
-              <Text style={{fontWeight:"600",color:filter===f?"white":"#263755"}}>{f}</Text>
-            </Pressable>)}
-        </View>
-      </>}
+      {!bookingId&&<RecordFilters key={model.scope} model={model} count={cases.length+charges.length}
+        total={allCases.length+eligible.length} placeholder="Search pickup or destination"
+        statuses={[...(role==="rider"?["Ready to dispute","Expired"]:[]),"Open","Under review","Resolved","Closed"]}
+        note="Filed date or backup card charge date. Ready charges appear first."/>}
+      {!bookingId&&eligible.some(c=>c.deadline>now&&!charges.includes(c))&&
+        <Pressable accessibilityRole="button" onPress={()=>model.update(model.defaults)} style={{padding:12,backgroundColor:"#fef3c7"}}>
+          <Text>Filters hide a charge with an open dispute window. Show all</Text>
+        </Pressable>}
       {!cases.length && !charges.length && <Text>No matching charges or cases.</Text>}
       {charges.filter(c=>c.deadline>now).map(c=><View key={c.id} style={{...frame,backgroundColor:"#fffbeb",borderColor:"#facc15"}}>
         <Text style={{color:"#854d0e",fontWeight:"700"}}>Ready to dispute · File by {date(new Date(c.deadline).toISOString())}</Text>

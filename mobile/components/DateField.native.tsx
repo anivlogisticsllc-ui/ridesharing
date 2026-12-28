@@ -95,6 +95,7 @@ export default function DateField({
     <View
       style={{
         flexDirection: "row",
+        flexWrap: "wrap",
         alignItems: "center",
         gap: 6,
       }}

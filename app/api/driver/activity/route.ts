@@ -73,6 +73,7 @@ type ApiResponse =
       activeRide: DriverRide | null;
       accepted: DriverRide[];
       completed: DriverRide[];
+      more?: boolean;
     }
   | { ok: false; error: string };
 
@@ -158,6 +159,12 @@ export async function GET(req: NextRequest) {
       rider: { select: { name: true, publicId: true } },
     } satisfies Prisma.RideInclude;
 
+    const rawPage=req.nextUrl.searchParams.get("filterPage");
+    const page=Number(rawPage??0);
+    if(!Number.isSafeInteger(page)||page<0||page>1000000)
+      return NextResponse.json({ok:false,error:"Invalid page."},{status:400});
+    const skip=page*20;
+    const detailId=req.nextUrl.searchParams.get("completedRideId");
     const [accepted, completed] = await Promise.all([
       prisma.ride.findMany({
         where: {
@@ -168,8 +175,9 @@ export async function GET(req: NextRequest) {
         include: rideInclude,
       }),
       prisma.ride.findMany({
-        where: { driverId: driver.userId, status: "COMPLETED" },
-        orderBy: { tripCompletedAt: "desc" },
+        where: { driverId: driver.userId, status: "COMPLETED", ...(detailId?{id:detailId}:{}) },
+        orderBy: [{ tripCompletedAt: "desc" },{ id: "desc" }],
+        skip,
         take: 20,
         include: rideInclude,
       }),
@@ -335,6 +343,7 @@ export async function GET(req: NextRequest) {
         null,
       accepted: acceptedRides,
       completed: completedRides,
+      more: completed.length===20,
     });
   } catch (error) {
     console.error("[driver/activity] GET error:", error);

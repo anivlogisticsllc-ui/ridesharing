@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Modal, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from "react-native";
 import { Text, useDisplaySize, DisplayPicker } from "./DisplaySize";
-import { SafeAreaView } from "react-native-safe-area-context";
+import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { usePathname, useRouter } from "expo-router";
 import { apiRequest } from "../services/api";
 import { clearAuth, getAuthToken, readMenuUser, type MobileUser } from "../services/auth";
@@ -86,6 +86,7 @@ export function RideMenu({items,role}: {items:Tab[];role:Role}) {
     return ()=>{ current=false; };
   },[path,role]);
 
+  const insets=useSafeAreaInsets();
   const {width,fontScale:system}=useWindowDimensions();
   const mode=useDisplaySize();
   const fontScale=mode==="System"?system:mode==="Large"?1.22:1;
@@ -179,7 +180,10 @@ export function RideMenu({items,role}: {items:Tab[];role:Role}) {
         </Pressable>)}
     </View>
     <Modal visible={panel!==null} transparent animationType="fade" onRequestClose={close}>
-      <SafeAreaView style={s.overlay}>
+      <View style={[s.overlay,{
+        paddingTop:insets.top+8,paddingBottom:insets.bottom+8,
+        paddingLeft:insets.left+10,paddingRight:insets.right+10,
+      }]}>
         <Pressable style={StyleSheet.absoluteFill} accessibilityLabel="Close menu" onPress={close}/>
         <View style={s.sheet} accessibilityViewIsModal>
           <View style={s.head}>
@@ -241,7 +245,7 @@ export function RideMenu({items,role}: {items:Tab[];role:Role}) {
                 </View>
               </View>)}
             </> : <>
-              <Text style={s.info}>HDRIVEN · Mobile UI 10D3.16E</Text>
+              <Text style={s.info}>HDRIVEN · Mobile UI 10D3.16G</Text>
               <Pressable accessibilityRole="button" accessibilityLabel={"Notifications, "+unread+" unread"}
                 onPress={()=>setPanel("alerts")} style={s.row}>
                 <View accessible={false} style={s.envelope}><View style={s.flap}/></View>
@@ -260,7 +264,7 @@ export function RideMenu({items,role}: {items:Tab[];role:Role}) {
             <Text style={{fontWeight:"700",color:"#be123c"}}>{busy?"Signing out…":"Sign out of app"}</Text>
           </Pressable>}
         </View>
-      </SafeAreaView>
+      </View>
     </Modal>
   </SafeAreaView>;
 }
@@ -304,7 +308,7 @@ const s=StyleSheet.create({
   label:{fontWeight:"600",fontSize:14,color:"#334155",flexShrink:1},
   active:{backgroundColor:"#4f46e5"},pressed:{opacity:0.7},white:{color:"white"},
   overlay:{flex:1,alignItems:"flex-end",backgroundColor:"rgba(15,23,42,0.32)"},
-  sheet:{margin:10,width:"94%",maxWidth:360,maxHeight:"94%",backgroundColor:"white",borderRadius:18,overflow:"hidden"},
+  sheet:{width:"100%",maxWidth:360,maxHeight:"100%",flexShrink:1,backgroundColor:"white",borderRadius:18,overflow:"hidden"},
   row:{minHeight:48,gap:8,paddingHorizontal:16,paddingVertical:10,flexDirection:"row",justifyContent:"space-between",alignItems:"center",borderTopWidth:1,borderTopColor:"#f1f5f9"},
   notice:{paddingHorizontal:16,paddingTop:14,gap:5,borderTopWidth:1,borderTopColor:"#e2e8f0"},
   info:{padding:14,fontSize:13,lineHeight:19,color:"#475569",backgroundColor:"#f8fafc"},
