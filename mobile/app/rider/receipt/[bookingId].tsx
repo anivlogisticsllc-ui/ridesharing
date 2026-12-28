@@ -1,8 +1,9 @@
+import { ScreenButton } from "../../../components/ScreenButton";
 // mobile/app/rider/receipt/[bookingId].tsx
 
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useEffect, useState } from "react";
-import { ActivityIndicator, Pressable, ScrollView, View } from "react-native";
+import { ActivityIndicator, ScrollView, View } from "react-native";
 import { Text } from "../../../components/DisplaySize";
 
 import { apiRequest } from "../../../services/api";
@@ -202,19 +203,7 @@ export default function RiderReceiptScreen() {
           {error || "Receipt not found."}
         </Text>
 
-        <Pressable
-          onPress={() => router.replace("/rider/bookings")}
-          style={{ marginTop: 18 }}
-        >
-          <Text
-            style={{
-              color: "#2563eb",
-              fontWeight: "600",
-            }}
-          >
-            ← Back
-          </Text>
-        </Pressable>
+        <ScreenButton onPress={() => router.replace("/rider/bookings")} style={{ marginTop: 18 }} />
       </View>
     );
   }
@@ -229,19 +218,7 @@ export default function RiderReceiptScreen() {
         paddingBottom: 32,
       }}
     >
-      <Pressable
-        onPress={() => router.replace("/rider/bookings")}
-        style={{ marginBottom: 16 }}
-      >
-        <Text
-          style={{
-            color: "#2563eb",
-            fontWeight: "600",
-          }}
-        >
-          ← Back
-        </Text>
-      </Pressable>
+      <ScreenButton onPress={() => router.replace("/rider/bookings")} style={{ marginBottom: 16 }} />
 
       <Text
         style={{

@@ -1,8 +1,9 @@
+import { ScreenButton } from "../../../components/ScreenButton";
 // mobile/app/driver/receipt/[bookingId].tsx
 
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useEffect, useState } from "react";
-import { ActivityIndicator, Pressable, ScrollView, View } from "react-native";
+import { ActivityIndicator, ScrollView, View } from "react-native";
 import { Text } from "../../../components/DisplaySize";
 
 import { apiRequest } from "../../../services/api";
@@ -208,19 +209,7 @@ export default function DriverReceiptScreen() {
           {error || "Receipt not found."}
         </Text>
 
-        <Pressable
-          onPress={() => router.canGoBack() ? router.back() : router.replace("/driver")}
-          style={{ marginTop: 18 }}
-        >
-          <Text
-            style={{
-              color: "#2563eb",
-              fontWeight: "600",
-            }}
-          >
-            ← Back
-          </Text>
-        </Pressable>
+        <ScreenButton onPress={() => router.canGoBack() ? router.back() : router.replace("/driver")} style={{ marginTop: 18 }} />
       </View>
     );
   }
@@ -236,19 +225,7 @@ export default function DriverReceiptScreen() {
         paddingBottom: 32,
       }}
     >
-      <Pressable
-        onPress={() => router.canGoBack() ? router.back() : router.replace("/driver")}
-        style={{ marginBottom: 16 }}
-      >
-        <Text
-          style={{
-            color: "#2563eb",
-            fontWeight: "600",
-          }}
-        >
-          ← Back
-        </Text>
-      </Pressable>
+      <ScreenButton onPress={() => router.canGoBack() ? router.back() : router.replace("/driver")} style={{ marginBottom: 16 }} />
 
       <Text
         style={{

@@ -1,3 +1,4 @@
+import { ScreenButton } from "../../../components/ScreenButton";
 //mobile/app/driver/trip/[rideId].tsx
 
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -506,14 +507,7 @@ export default function DriverTripDetailsScreen() {
       }}
     >
       {!isLive ? <>
-      <Pressable
-        onPress={() => router.canGoBack() ? router.back() : router.replace("/driver")}
-        style={{ marginBottom: 20 }}
-      >
-        <Text style={{ color: "#2563eb", fontSize: 16 }}>
-          ← Back
-        </Text>
-      </Pressable>
+      <ScreenButton onPress={() => router.canGoBack() ? router.back() : router.replace("/driver")} style={{ marginBottom: 20 }} />
 
       <Text
         style={{
@@ -614,7 +608,7 @@ export default function DriverTripDetailsScreen() {
           ) : null}
 
           {isLive && <DriverMenu />}
-          {isLive && <Pressable onPress={() => router.canGoBack() ? router.back() : router.replace("/driver")} style={{padding:14}}><Text style={{color:"#1d4ed8"}}>← Back</Text></Pressable>}
+          {isLive && <ScreenButton onPress={() => router.canGoBack() ? router.back() : router.replace("/driver")} />}
           {actionError && !isLive ? <Text style={{ color: "#b91c1c", marginBottom: 12 }}>{actionError}</Text> : null}
 
           {isAccepted || isLive || isCompleted ? (

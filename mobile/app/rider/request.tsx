@@ -1,3 +1,4 @@
+import { ScreenButton } from "../../components/ScreenButton";
 // mobile/app/rider/request.tsx
 
 import * as Location from "expo-location";
@@ -630,22 +631,7 @@ export default function RiderRequestScreen() {
         backgroundColor: "#f9fafb",
       }}
     >
-      <Pressable
-        onPress={() => router.canGoBack() ? router.back() : router.replace("/rider/bookings")}
-        style={{
-          alignSelf: "flex-start",
-          marginBottom: 14,
-        }}
-      >
-        <Text
-          style={{
-            color: "#2563eb",
-            fontWeight: "600",
-          }}
-        >
-          ← Back
-        </Text>
-      </Pressable>
+      <ScreenButton onPress={() => router.canGoBack() ? router.back() : router.replace("/rider/bookings")} style={{ marginBottom: 14 }} />
 
       <Text
         style={{

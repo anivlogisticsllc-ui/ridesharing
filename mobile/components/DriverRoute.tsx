@@ -148,6 +148,14 @@ export default function DriverRoute({ address, rideId, pickup, lat, lng, fix, sh
     void (async () => {
       try {
         const res = await fetch(url, { signal: ctl.signal });
+        if (res.status === 401 || res.status === 403) {
+          if (request.current === ctl) {
+            retryDelay.current = 120000;
+            last.current = Date.now();
+            setMessage("Directions access denied. Use another navigation app.");
+          }
+          return;
+        }
         if (!res.ok) throw Error();
         const data = await res.json() as { routes?: Route[] };
         const list = Array.isArray(data.routes) ? data.routes.filter(valid).sort((a,b) => a.duration-b.duration) : [];
@@ -172,8 +180,8 @@ export default function DriverRoute({ address, rideId, pickup, lat, lng, fix, sh
     })();
   }, [end, fix, match, retry]);
 
-  const status = !end ? "Booked coordinates unavailable. Check the demo API deployment."
-    : !token?.startsWith("pk.") ? "Set EXPO_PUBLIC_MAPBOX_ACCESS_TOKEN and restart Expo."
+  const status = !end ? "Location unavailable. Confirm the address before driving."
+    : !token?.startsWith("pk.") ? "Directions unavailable in this build. Use another navigation app."
     : !fix ? "Waiting for fresh vehicle GPS…" : message;
   const incident = route?.legs[0]?.incidents?.find(i => i &&
     (i.closed || ["road_closure","road_hazard","disabled_vehicle","accident","lane_restriction","construction"].includes(i.type)) &&

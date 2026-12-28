@@ -1,3 +1,4 @@
+import { ScreenButton } from "../../../components/ScreenButton";
 // mobile/app/rider/trip/[rideId].tsx
 
 import { useLocalSearchParams, useRouter } from "expo-router";
@@ -816,21 +817,7 @@ export default function RiderTripDetailsScreen() {
         paddingBottom: 32,
       }}
     >
-      <Pressable
-        onPress={() => router.replace("/rider/bookings")}
-        style={{
-          marginBottom: 16,
-        }}
-      >
-        <Text
-          style={{
-            color: "#2563eb",
-            fontWeight: "600",
-          }}
-        >
-          ← Back
-        </Text>
-      </Pressable>
+      <ScreenButton onPress={() => router.replace("/rider/bookings")} style={{ marginBottom: 16 }} />
 
       <Text
         style={{

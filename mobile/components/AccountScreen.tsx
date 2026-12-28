@@ -1,7 +1,8 @@
+import { ScreenButton } from "./ScreenButton";
 import RecordFilters,{useFilters} from "./RecordFilters";
 import {filterRows,pages,sums,type Fields} from "./recordFilter";
 import { useCallback, useState } from "react";
-import { Pressable, ScrollView, View } from "react-native";
+import { ScrollView, View } from "react-native";
 import { Text } from "./DisplaySize";
 import { useFocusEffect, useLocalSearchParams, usePathname, useRouter } from "expo-router";
 import { getAuthToken } from "../services/auth";
@@ -65,13 +66,8 @@ export default function AccountScreen(){
   });
   return <ScrollView key={view} keyboardShouldPersistTaps="handled" style={{flex:1,backgroundColor:"#f8fafc"}} contentContainerStyle={{padding:16,gap:14,paddingBottom:60}}>
     <View style={{flexDirection:"row",justifyContent:"space-between"}}>
-      <Pressable accessibilityRole="button" style={{paddingVertical:12}}
-        onPress={()=>router.canGoBack()?router.back():router.replace(driver?"/driver":"/rider")}>
-        <Text style={{color:"#4338ca"}}>← Back</Text>
-      </Pressable>
-      {view!=="about" && <Pressable accessibilityRole="button" style={{paddingVertical:12}} onPress={()=>setVersion(v=>v+1)}>
-        <Text style={{color:"#4338ca"}}>Refresh</Text>
-      </Pressable>}
+      <ScreenButton onPress={()=>router.canGoBack()?router.back():router.replace(driver?"/driver":"/rider")} />
+      {view!=="about" && <ScreenButton label="Refresh" onPress={()=>setVersion(v=>v+1)} />}
     </View>
     {!!error && <Text accessibilityRole="alert" style={{color:"#be123c"}}>{error}</Text>}
     {!error && !data && <Text>Loading…</Text>}

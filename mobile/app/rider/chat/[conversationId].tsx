@@ -1,3 +1,4 @@
+import { ScreenButton } from "../../../components/ScreenButton";
 // mobile/app/rider/chat/[conversationId].tsx
 
 import { useLocalSearchParams, useRouter } from "expo-router";
@@ -177,10 +178,7 @@ export default function RiderChatScreen() {
           backgroundColor: "#ffffff",
         }}
       >
-        <Pressable onPress={returnToTrip}>
-
-          <Text style={{ color: "#2563eb", fontWeight: "600" }}>← Back</Text>
-        </Pressable>
+        <ScreenButton onPress={returnToTrip} />
 
         <Text style={{ marginTop: 10, fontSize: 22, fontWeight: "600" }}>
           Driver chat

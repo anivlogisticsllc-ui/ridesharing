@@ -1,3 +1,4 @@
+import { buildLabel } from "./buildLabel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Modal, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from "react-native";
 import { Text, useDisplaySize, DisplayPicker } from "./DisplaySize";
@@ -158,7 +159,7 @@ export function RideMenu({items,role}: {items:Tab[];role:Role}) {
         <View style={s.logo}><Text allowFontScaling={false} style={s.monogram}>H</Text></View>
         <View style={{flexShrink:1}}>
           <Text maxFontSizeMultiplier={1.15} numberOfLines={1} style={s.word}>HDRIVEN</Text>
-          <Text maxFontSizeMultiplier={1.3} style={s.small}>{title}</Text>
+          <Text maxFontSizeMultiplier={1.3} style={s.small}>{title} · 16H</Text>
         </View>
       </Pressable>
       <Pressable accessibilityRole="button" accessibilityLabel={"Account menu for "+name+(unread>0?", "+unread+" unread notifications":"")}
@@ -171,14 +172,14 @@ export function RideMenu({items,role}: {items:Tab[];role:Role}) {
         <View style={s.chevron}/>
       </Pressable>
     </View>
-    <View style={s.tabs}>
+    {(role !== "driver" || path.replace(/\/+$/, "") === "/driver") && <View style={s.tabs}>
       {items.map(({label,selected,select})=>
         <Pressable key={label} accessibilityRole="button" accessibilityState={{selected}}
           onPress={select} style={({pressed})=>[s.tab,mode==="Large"&&{minHeight:52},{flexGrow:label==="Available"?1.45:label==="Request a ride"?1.8:label==="My rides"?1.23:1},selected&&s.active,pressed&&s.pressed]}>
           <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.82}
             maxFontSizeMultiplier={narrow?1.08:1.2} style={[s.tabText,narrow&&{fontSize:12},selected&&s.white]}>{label}</Text>
         </Pressable>)}
-    </View>
+    </View>}
     <Modal visible={panel!==null} transparent animationType="fade" onRequestClose={close}>
       <View style={[s.overlay,{
         paddingTop:insets.top+8,paddingBottom:insets.bottom+8,
@@ -245,7 +246,7 @@ export function RideMenu({items,role}: {items:Tab[];role:Role}) {
                 </View>
               </View>)}
             </> : <>
-              <Text style={s.info}>HDRIVEN · Mobile UI 10D3.16G</Text>
+              <Text style={s.info}>HDRIVEN · Mobile UI 10D3.16H{buildLabel ? " · Build " + buildLabel : ""}</Text>
               <Pressable accessibilityRole="button" accessibilityLabel={"Notifications, "+unread+" unread"}
                 onPress={()=>setPanel("alerts")} style={s.row}>
                 <View accessible={false} style={s.envelope}><View style={s.flap}/></View>
