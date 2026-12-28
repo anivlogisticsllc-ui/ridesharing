@@ -1,5 +1,6 @@
 import { useCallback, useState } from "react";
-import { Pressable, ScrollView, Text, View } from "react-native";
+import { Pressable, ScrollView, View } from "react-native";
+import { Text } from "./DisplaySize";
 import { useFocusEffect, useLocalSearchParams, usePathname, useRouter } from "expo-router";
 import { getAuthToken } from "../services/auth";
 import { apiRequest } from "../services/api";

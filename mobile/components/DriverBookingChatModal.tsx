@@ -1,10 +1,8 @@
 //mobile/components/DriverBookingChatModal.tsx
 
 import { useEffect, useRef, useState } from "react";
-import {
-  ActivityIndicator, KeyboardAvoidingView, Modal, Platform,
-  Pressable, ScrollView, Text, TextInput, View,
-} from "react-native";
+import { ActivityIndicator, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, View } from "react-native";
+import { Text, TextInput } from "./DisplaySize";
 import { apiRequest } from "../services/api";
 import { getAuthToken } from "../services/auth";
 import DriverActionButton from "./DriverActionButton";

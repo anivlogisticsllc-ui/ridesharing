@@ -1,5 +1,6 @@
 
-import { Text, View } from "react-native";
+import { View } from "react-native";
+import { Text } from "./DisplaySize";
 
 type MapPoint = { latitude: number; longitude: number };
 type Props = {

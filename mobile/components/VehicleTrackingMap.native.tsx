@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, View } from "react-native";
+import { Text } from "./DisplaySize";
 import MapView, { Marker, Polyline } from "react-native-maps";
 
 type MapPoint = { latitude: number; longitude: number };
@@ -17,7 +18,7 @@ type Props = {
 function MovingMarker({point,person}:{point:MapPoint;person:boolean}) {
   return <Marker coordinate={point} anchor={{x:0.5,y:0.5}} title={person?"Rider GPS":"Vehicle"} zIndex={5}>
     <View collapsable={false} style={{borderWidth:3,borderColor:person?"#d97706":"#2563eb",backgroundColor:"white",width:42,height:42,borderRadius:21,alignItems:"center",justifyContent:"center"}}>
-      <Text style={{fontSize:23}}>{person?"🚶":"🚙"}</Text>
+      <Text allowFontScaling={false} style={{fontSize:23}}>{person?"🚶":"🚙"}</Text>
     </View>
   </Marker>;
 }
@@ -73,7 +74,7 @@ export default function VehicleTrackingMap({ location, height = 280, line, targe
     </Pressable> : null}
     <Pressable accessibilityRole="button" accessibilityLabel="Center map on shared location"
       onPress={center} style={styles.center}>
-      <Text style={styles.centerText}>Center</Text>
+      <Text style={styles.centerText}>Recenter</Text>
     </Pressable>
   </View>;
 }
@@ -81,6 +82,6 @@ const styles = StyleSheet.create({
   container: { borderRadius: 14, overflow: "hidden", backgroundColor: "#e5e7eb" },
   waiting: { borderRadius: 14, backgroundColor: "#f1f5f9", justifyContent: "center", alignItems: "center", padding: 16 },
   message: { color: "#64748b", fontSize: 14, textAlign: "center" },
-  center: { position: "absolute", right: 10, bottom: 10, backgroundColor: "#ffffff", borderRadius: 10, padding: 12 },
+  center: { position: "absolute", right: 12, bottom: 28, minHeight:46, justifyContent:"center", backgroundColor:"#fff", borderWidth:1, borderColor:"#cbd5e1", borderRadius:16, paddingHorizontal:14, paddingVertical:9 },
   centerText: { color: "#1d4ed8", fontSize: 13, fontWeight: "600" },
 });

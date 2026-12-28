@@ -1,4 +1,5 @@
-import { ActivityIndicator, Pressable, Text } from "react-native";
+import { ActivityIndicator, Pressable } from "react-native";
+import { Text, useDisplaySize } from "./DisplaySize";
 
 type Props = {
   title: string;
@@ -13,6 +14,7 @@ export default function DriverActionButton({
   title, onPress, variant = "primary", disabled = false,
   loading = false, compact = false,
 }: Props) {
+  const large = useDisplaySize() === "Large";
   const blocked = disabled || loading;
   const outlined = variant === "secondary";
   const color = variant === "start" ? "#15803d"
@@ -25,10 +27,11 @@ export default function DriverActionButton({
       disabled={blocked}
       onPress={onPress}
       style={({ pressed }) => ({
-        minHeight: 46,
-        paddingHorizontal: 20,
-        paddingVertical: 12,
-        borderRadius: 14,
+        maxWidth: "100%",
+        minHeight: large ? 54 : compact ? 44 : 48,
+        paddingHorizontal: compact ? 14 : 18,
+        paddingVertical: compact ? 9 : 12,
+        borderRadius: 12,
         borderWidth: 1,
         borderColor: outlined ? "#cbd5e1" : color,
         backgroundColor: outlined ? (pressed ? "#e2e8f0" : "#ffffff") : color,
@@ -41,7 +44,7 @@ export default function DriverActionButton({
       })}
     >
       {loading ? <ActivityIndicator size="small" color={outlined ? "#334155" : "#ffffff"} /> : null}
-      <Text style={{ fontSize: 15, lineHeight: 20, fontWeight: "700", color: outlined ? "#334155" : "#ffffff", textAlign: "center" }}>
+      <Text style={{ flexShrink: 1, fontSize: compact ? 14 : 16, fontWeight: "700", color: outlined ? "#334155" : "#ffffff", textAlign: "center" }}>
         {title}
       </Text>
     </Pressable>

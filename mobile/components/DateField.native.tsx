@@ -2,12 +2,8 @@ import DateTimePicker, {
   DateTimePickerEvent,
 } from "@react-native-community/datetimepicker";
 import { useState } from "react";
-import {
-  Platform,
-  Pressable,
-  Text,
-  View,
-} from "react-native";
+import { Platform, Pressable, View } from "react-native";
+import { Text } from "./DisplaySize";
 
 type DateFieldProps = {
   label: string;

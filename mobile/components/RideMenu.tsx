@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Modal, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from "react-native";
+import { Text, useDisplaySize, DisplayPicker } from "./DisplaySize";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { usePathname, useRouter } from "expo-router";
 import { apiRequest } from "../services/api";
@@ -85,6 +86,11 @@ export function RideMenu({items,role}: {items:Tab[];role:Role}) {
     return ()=>{ current=false; };
   },[path,role]);
 
+  const {width,fontScale:system}=useWindowDimensions();
+  const mode=useDisplaySize();
+  const fontScale=mode==="System"?system:mode==="Large"?1.22:1;
+  const showName=width>=480 && fontScale<=1.2;
+  const narrow=width<365;
   const title=role==="driver"?"Driver":"Rider";
   const name=user?.name || user?.email || title;
   const initials=(name.split("@")[0] || title).split(/\s+/).slice(0,2).map(n=>n[0]).join("").toUpperCase();
@@ -148,26 +154,28 @@ export function RideMenu({items,role}: {items:Tab[];role:Role}) {
     <View style={s.head}>
       <Pressable accessibilityRole="button" accessibilityLabel={title+" home"}
         style={s.brand} onPress={items[0].select}>
-        <Text style={s.logo}>H</Text>
-        <View><Text style={s.word}>HDRIVEN</Text><Text style={s.small}>{title}</Text></View>
+        <View style={s.logo}><Text allowFontScaling={false} style={s.monogram}>H</Text></View>
+        <View style={{flexShrink:1}}>
+          <Text maxFontSizeMultiplier={1.15} numberOfLines={1} style={s.word}>HDRIVEN</Text>
+          <Text maxFontSizeMultiplier={1.3} style={s.small}>{title}</Text>
+        </View>
       </Pressable>
-      <Pressable accessibilityRole="button" accessibilityLabel={"Notifications, "+unread+" unread"}
-        onPress={()=>setPanel("alerts")} style={s.mail}>
-        <Text style={{color:"#334155",fontSize:21}}>✉</Text>
-        {unread>0 && <Text style={s.badge}>{unread>99?"99+":unread}</Text>}
-      </Pressable>
-      <Pressable accessibilityRole="button" accessibilityLabel={"Account menu for "+name}
+      <Pressable accessibilityRole="button" accessibilityLabel={"Account menu for "+name+(unread>0?", "+unread+" unread notifications":"")}
         accessibilityState={{expanded:panel==="account"}} onPress={()=>setPanel("account")} style={s.account}>
-        <Text style={s.avatar}>{initials}</Text>
-        <Text style={s.name} numberOfLines={1}>{name}</Text>
-        <Text style={{color:"#475569"}}>▾</Text>
+        <View style={s.avatar}>
+          <Text allowFontScaling={false} numberOfLines={1} style={s.initials}>{initials}</Text>
+          {unread>0 && <Text maxFontSizeMultiplier={1.1} style={[s.badge,s.avatarBadge]}>{unread>99?"99+":unread}</Text>}
+        </View>
+        {showName && <Text style={s.name} numberOfLines={1}>{name}</Text>}
+        <View style={s.chevron}/>
       </Pressable>
     </View>
     <View style={s.tabs}>
       {items.map(({label,selected,select})=>
         <Pressable key={label} accessibilityRole="button" accessibilityState={{selected}}
-          onPress={select} style={({pressed})=>[s.tab,selected&&s.active,pressed&&s.pressed]}>
-          <Text style={[s.label,selected&&s.white]}>{label}</Text>
+          onPress={select} style={({pressed})=>[s.tab,mode==="Large"&&{minHeight:52},{flexGrow:label==="Available"?1.45:label==="Request a ride"?1.8:label==="My rides"?1.23:1},selected&&s.active,pressed&&s.pressed]}>
+          <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.82}
+            maxFontSizeMultiplier={narrow?1.08:1.2} style={[s.tabText,narrow&&{fontSize:12},selected&&s.white]}>{label}</Text>
         </Pressable>)}
     </View>
     <Modal visible={panel!==null} transparent animationType="fade" onRequestClose={close}>
@@ -233,6 +241,15 @@ export function RideMenu({items,role}: {items:Tab[];role:Role}) {
                 </View>
               </View>)}
             </> : <>
+              <Text style={s.info}>HDRIVEN · Mobile UI 10D3.16E</Text>
+              <Pressable accessibilityRole="button" accessibilityLabel={"Notifications, "+unread+" unread"}
+                onPress={()=>setPanel("alerts")} style={s.row}>
+                <View accessible={false} style={s.envelope}><View style={s.flap}/></View>
+                <Text style={[s.label,{flex:1}]}>Notifications</Text>
+                {unread>0 && <Text maxFontSizeMultiplier={1.3} style={s.badge}>{unread>99?"99+":unread}</Text>}
+                <Text style={s.small}>›</Text>
+              </Pressable>
+              <DisplayPicker />
               {accountLinks(role).map(([label,url])=><Pressable key={url} accessibilityRole="button"
                 style={s.row} onPress={()=>void visit(url)}>
                 <Text style={s.label}>{label}</Text><Text style={s.small}>›</Text>
@@ -265,23 +282,30 @@ export function RiderMenu() {
 
 const s=StyleSheet.create({
   bar:{backgroundColor:"white",borderBottomColor:"#e2e8f0",borderBottomWidth:1},
-  head:{flexDirection:"row",alignItems:"center",paddingHorizontal:12,paddingVertical:6,gap:8},
-  brand:{flexDirection:"row",alignItems:"center",gap:7,minHeight:44,marginRight:"auto"},
-  logo:{backgroundColor:"#4f46e5",color:"white",width:30,lineHeight:30,textAlign:"center",borderRadius:15,overflow:"hidden",fontWeight:"700"},
-  word:{color:"#0f172a",fontWeight:"800",fontSize:15},
+  head:{flexDirection:"row",alignItems:"center",paddingHorizontal:16,paddingVertical:7,gap:8},
+  brand:{flexDirection:"row",alignItems:"center",gap:9,minHeight:44,marginRight:"auto",flexShrink:1},
+  logo:{width:36,height:36,borderRadius:12,backgroundColor:"#4f46e5",alignItems:"center",justifyContent:"center"},
+  monogram:{fontSize:21,fontWeight:"800",color:"white"},
+  word:{color:"#0f172a",fontWeight:"800",fontSize:16},
   small:{fontSize:12,color:"#475569"},
   mail:{minHeight:44,minWidth:44,alignItems:"center",justifyContent:"center"},
-  badge:{position:"absolute",right:0,top:1,color:"white",fontSize:11,paddingHorizontal:4,borderRadius:8,backgroundColor:"#be123c"},
-  account:{flexShrink:1,flexDirection:"row",alignItems:"center",gap:6,borderRadius:24,borderWidth:1,borderColor:"#e2e8f0",paddingHorizontal:8,minHeight:44},
-  avatar:{color:"white",fontSize:12,fontWeight:"700",width:28,lineHeight:28,borderRadius:14,textAlign:"center",backgroundColor:"#4f46e5",overflow:"hidden"},
-  name:{flexShrink:1,fontSize:13,fontWeight:"600",color:"#1e293b"},
-  tabs:{flexDirection:"row",flexWrap:"wrap",gap:5,paddingHorizontal:10,paddingBottom:8},
-  tab:{flexGrow:1,borderRadius:10,alignItems:"center",justifyContent:"center",minHeight:44,paddingHorizontal:7,backgroundColor:"#f1f5f9"},
+  envelope:{width:22,height:16,borderRadius:4,borderWidth:1.8,borderColor:"#334155",alignItems:"center",overflow:"hidden"},
+  flap:{width:14,height:14,borderColor:"#334155",borderBottomWidth:1.8,borderRightWidth:1.8,transform:[{rotate:"45deg"}],marginTop:-9},
+  avatarBadge:{position:"absolute",right:-6,top:-7},
+  badge:{color:"white",fontWeight:"700",fontSize:11,minWidth:18,textAlign:"center",paddingVertical:2,paddingHorizontal:4,borderRadius:10,overflow:"hidden",backgroundColor:"#be123c"},
+  account:{flexDirection:"row",alignItems:"center",gap:7,minHeight:44,paddingRight:3,maxWidth:"44%"},
+  avatar:{width:36,height:36,borderRadius:18,alignItems:"center",justifyContent:"center",backgroundColor:"#eef2ff"},
+  initials:{color:"#4338ca",fontSize:13,fontWeight:"800"},
+  chevron:{width:7,height:7,borderRightWidth:1.6,borderBottomWidth:1.6,borderColor:"#64748b",transform:[{rotate:"45deg"}],marginBottom:4},
+  name:{flexShrink:1,fontSize:14,fontWeight:"600",color:"#1e293b"},
+  tabs:{flexDirection:"row",marginHorizontal:12,marginBottom:10,borderRadius:14,padding:3,backgroundColor:"#f1f5f9"},
+  tab:{flexBasis:0,minWidth:0,borderRadius:11,alignItems:"center",justifyContent:"center",minHeight:44},
+  tabText:{fontWeight:"600",color:"#475569",fontSize:13,textAlign:"center",maxWidth:"100%"},
   label:{fontWeight:"600",fontSize:14,color:"#334155",flexShrink:1},
   active:{backgroundColor:"#4f46e5"},pressed:{opacity:0.7},white:{color:"white"},
   overlay:{flex:1,alignItems:"flex-end",backgroundColor:"rgba(15,23,42,0.32)"},
   sheet:{margin:10,width:"94%",maxWidth:360,maxHeight:"94%",backgroundColor:"white",borderRadius:18,overflow:"hidden"},
-  row:{minHeight:46,paddingHorizontal:16,paddingVertical:10,flexDirection:"row",justifyContent:"space-between",alignItems:"center",borderTopWidth:1,borderTopColor:"#f1f5f9"},
+  row:{minHeight:48,gap:8,paddingHorizontal:16,paddingVertical:10,flexDirection:"row",justifyContent:"space-between",alignItems:"center",borderTopWidth:1,borderTopColor:"#f1f5f9"},
   notice:{paddingHorizontal:16,paddingTop:14,gap:5,borderTopWidth:1,borderTopColor:"#e2e8f0"},
   info:{padding:14,fontSize:13,lineHeight:19,color:"#475569",backgroundColor:"#f8fafc"},
   error:{padding:12,color:"#9f1239",backgroundColor:"#fff1f2"},

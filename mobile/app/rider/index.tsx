@@ -1,7 +1,8 @@
 // mobile/app/rider/index.tsx
 
 import { Link } from "expo-router";
-import { ScrollView, Text, View } from "react-native";
+import { ScrollView, View } from "react-native";
+import { Text } from "../../components/DisplaySize";
 
 export default function RiderHomeScreen() {
   return (

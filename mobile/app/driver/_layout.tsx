@@ -3,7 +3,8 @@
 import { DriverMenu } from "../../components/RideMenu";
 import { Stack, usePathname, useRouter } from "expo-router";
 import { useEffect, useRef, useState } from "react";
-import { Text, View } from "react-native";
+import { View } from "react-native";
+import { Text } from "../../components/DisplaySize";
 import { isDriverBookingInProgress } from "../../services/driverBookingFlow";
 import { apiRequest } from "../../services/api";
 import { getAuthToken } from "../../services/auth";

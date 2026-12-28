@@ -2,14 +2,8 @@
 
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { useEffect, useMemo, useState } from "react";
-import {
-  ActivityIndicator,
-  AppState,
-  Pressable,
-  ScrollView,
-  Text,
-  View,
-} from "react-native";
+import { ActivityIndicator, AppState, Pressable, ScrollView, View } from "react-native";
+import { Text } from "../../../components/DisplaySize";
 
 import { apiRequest } from "../../../services/api";
 import { getAuthToken } from "../../../services/auth";

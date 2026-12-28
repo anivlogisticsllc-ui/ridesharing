@@ -3,14 +3,8 @@
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useEffect, useRef, useState } from "react";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import {
-  ActivityIndicator,
-  Platform,
-  Pressable,
-  ScrollView,
-  Text,
-  View,
-} from "react-native";
+import { ActivityIndicator, Platform, Pressable, ScrollView, View } from "react-native";
+import { Text } from "../../../components/DisplaySize";
 
 import { apiRequest } from "../../../services/api";
 import { getAuthToken } from "../../../services/auth";
@@ -478,14 +472,19 @@ export default function DriverTripDetailsScreen() {
     {isLive && <SafeAreaView edges={["top"]} style={{backgroundColor:"#10233e",paddingHorizontal:12,paddingVertical:8,gap:6}}>
       <View style={{flexDirection:"row",alignItems:"center",gap:10}}>
         <View style={{flex:1}}>
-          <Text style={{color:"#a7f3d0",fontWeight:"700"}}>{finishedId===rideId ? "Meter stopped" : "Meter running"}</Text>
-          <Text style={{color:"white",fontSize:16,fontWeight:"700"}}>{meter ?
-            formatDuration(meter.elapsedSeconds)+" · "+meter.distanceMiles.toFixed(2)+" mi · "+formatMoney(meter.fareCents)
-            : "Updating…"}</Text>
+          <Text maxFontSizeMultiplier={1.4} style={{color:"#a7f3d0",fontWeight:"700",fontSize:12}}>
+            {finishedId===rideId ? "Meter stopped" : "Meter running"}{currentRide?.paymentType==="CASH"?" · Cash −10%":currentRide?.paymentType==="CARD"?" · Card":""}
+          </Text>
+          <View style={{flexDirection:"row",flexWrap:"wrap",columnGap:10,rowGap:2,alignItems:"center"}}>
+            {[meter ? formatDuration(meter.elapsedSeconds) : "Updating…",
+              meter ? meter.distanceMiles.toFixed(2)+" mi" : "",
+              meter ? formatMoney(meter.fareCents) : ""].map((value,index)=>value ?
+              <Text key={index} maxFontSizeMultiplier={1.45} style={{fontVariant:["tabular-nums"],color:"white",fontSize:16,fontWeight:"700"}}>{value}</Text> : null)}
+          </View>
         </View>
         {!confirmStop && <Pressable accessibilityRole="button" disabled={actionBusy || finishedId===rideId}
           onPress={()=>setConfirmStop(true)} style={{backgroundColor:"#be123c",borderRadius:12,minHeight:46,justifyContent:"center",paddingHorizontal:14}}>
-          <Text style={{fontWeight:"700",color:"white"}}>{actionBusy || finishedId===rideId ? "Finishing…" : "Stop meter"}</Text>
+          <Text maxFontSizeMultiplier={1.25} style={{fontWeight:"700",color:"white"}}>{actionBusy || finishedId===rideId ? "Finishing…" : "Stop meter"}</Text>
         </Pressable>}
       </View>
       {confirmStop && <>
@@ -502,7 +501,7 @@ export default function DriverTripDetailsScreen() {
       style={{ flex: 1, backgroundColor: "#f9fafb" }}
       contentContainerStyle={{
         padding: isLive ? 0 : 20,
-        paddingTop: isLive ? 4 : 32,
+        paddingTop: isLive ? 0 : 16,
         paddingBottom: 48,
       }}
     >
@@ -587,6 +586,7 @@ export default function DriverTripDetailsScreen() {
                 </View>
               )}
               <DriverRoute
+                address={isAccepted ? currentRide.originCity : currentRide.destinationCity}
                 mirror={isLive && mirror?.trip === rideId && mirror.expires > Date.now() ? mirror : null}
                 phoneActive={phoneActive}
                 rideId={rideId}

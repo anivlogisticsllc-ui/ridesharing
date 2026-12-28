@@ -2,7 +2,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useRouter, useLocalSearchParams } from "expo-router";
-import { ActivityIndicator, Pressable, ScrollView, Text, View } from "react-native";
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, View } from "react-native";
+import { Text } from "../../components/DisplaySize";
 import { RideMenu } from "../../components/RideMenu";
 import DriverActionButton from "../../components/DriverActionButton";
 import { beginDriverBooking } from "../../services/driverBookingFlow";
@@ -58,8 +59,65 @@ function Button({ title, onPress, disabled = false, green = false, secondary = f
       variant={secondary ? "secondary" : green ? "start" : "primary"} />
   </View>;
 }
-const card = { padding: 20, borderWidth: 1, borderColor: "#e5e7eb", borderRadius: 18, backgroundColor: "#ffffff", marginBottom: 12 };
-const heading = { fontSize: 21, fontWeight: "700" as const, color: "#111827", marginBottom: 12, marginTop: 22 };
+const ui = StyleSheet.create({
+  card:{padding:16,borderWidth:1,borderColor:"#dfe5ef",borderRadius:18,backgroundColor:"white",marginBottom:14},
+  row:{flexDirection:"row",alignItems:"center",justifyContent:"space-between",flexWrap:"wrap",gap:8},
+  toolbar:{flexDirection:"row",alignItems:"center",gap:10,marginVertical:8},
+  heading:{flex:1,fontSize:21,fontWeight:"700",letterSpacing:-0.45,color:"#0f172a"},
+  refresh:{width:44,height:44,borderRadius:22,borderWidth:1,borderColor:"#dbe2ee",justifyContent:"center",alignItems:"center",backgroundColor:"white"},
+  refreshIcon:{fontSize:24,color:"#4338ca",fontWeight:"600"},
+  date:{fontSize:14,fontWeight:"600",color:"#334155",flexShrink:1},
+  pill:{borderRadius:8,backgroundColor:"#eef2ff",color:"#4338ca",fontSize:12,fontWeight:"700",paddingHorizontal:10,paddingVertical:5,overflow:"hidden"},
+  cash:{backgroundColor:"#e2f7ed",color:"#116044"},
+  journey:{paddingVertical:15,marginVertical:12,borderColor:"#e8edf4",borderTopWidth:1,borderBottomWidth:1},
+  stop:{flexDirection:"row",gap:11},
+  rail:{width:14,alignItems:"center",paddingTop:3},
+  dot:{width:12,height:12,borderRadius:6,borderWidth:3,borderColor:"#07845f"},
+  square:{width:11,height:11,borderRadius:3,backgroundColor:"#e04450"},
+  connector:{flex:1,width:2,backgroundColor:"#dbe2ee",marginTop:4,marginBottom:1},
+  caption:{fontSize:11,color:"#586980",letterSpacing:0.75,fontWeight:"700"},
+  street:{fontSize:16,color:"#101c34",fontWeight:"700",marginTop:3},
+  locality:{fontSize:14,color:"#526177",marginTop:2},
+  fare:{fontSize:21,fontWeight:"800",fontVariant:["tabular-nums"],color:"#172554",marginTop:3},
+  detail:{fontSize:14,color:"#475569",marginTop:5},
+  note:{fontSize:13,color:"#166534",marginTop:10},
+});
+
+function Address({address,pickup=false}:{address:string;pickup?:boolean}) {
+  const [street,...rest]=(address||"Address unavailable").split(/,\s*/);
+  return <View style={ui.stop}>
+    <View style={ui.rail}>
+      <View style={pickup?ui.dot:ui.square}/>
+      {pickup && <View style={ui.connector}/>}
+    </View>
+    <View style={{flex:1,paddingBottom:pickup?16:0}}>
+      <Text maxFontSizeMultiplier={1.4} style={ui.caption}>{pickup?"PICKUP":"DESTINATION"}</Text>
+      <Text style={ui.street}>{street}</Text>
+      {rest.length>0 && <Text style={ui.locality}>{rest.join(", ")}</Text>}
+    </View>
+  </View>;
+}
+
+function RideSummary({ride,completedAt}:{ride:AvailableRide|DriverRide;completedAt?:number}) {
+  const date=new Date(completedAt ?? ride.departureTime);
+  const time=Number.isFinite(date.getTime())?date.toLocaleString("en-US",{
+    month:"short",day:"numeric",year:"numeric",hour:"numeric",minute:"2-digit",
+    ...(completedAt?{timeZone:"America/Los_Angeles"}:{})
+  }):"Time unavailable";
+  return <>
+    <View style={ui.row}>
+      <View style={{flexShrink:1}}>
+        <Text maxFontSizeMultiplier={1.4} style={ui.caption}>{completedAt!=null?"COMPLETED · PT":"DEPARTURE"}</Text>
+        <Text maxFontSizeMultiplier={1.5} style={ui.date}>{completedAt===0?"Time unavailable":time}</Text>
+      </View>
+      <Text maxFontSizeMultiplier={1.4} style={[ui.pill,ride.paymentType==="CASH"&&ui.cash]}>{ride.paymentType||"Payment unavailable"}</Text>
+    </View>
+    <View style={ui.journey}>
+      <Address pickup address={ride.originCity}/>
+      <Address address={ride.destinationCity}/>
+    </View>
+  </>;
+}
 
 const day = new Intl.DateTimeFormat("en-US", {timeZone:"America/Los_Angeles",
   year:"numeric",month:"2-digit",day:"2-digit"});
@@ -172,19 +230,19 @@ export default function DriverDashboardScreen() {
     }
   }
   function rideCard(ride: DriverRide) {
-    return <View key={ride.rideId} style={card}>
-      <Text style={{ fontSize: 17, fontWeight: "700", color: "#111827" }}>{ride.originCity} → {ride.destinationCity}</Text>
-      <Text style={{ marginTop: 8 }}>Rider: {ride.riderName ?? "Not available"}</Text>
-      <Text style={{ marginTop: 4 }}>Status: {ride.status}</Text>
-      {ride.status==="COMPLETED" ? <Text style={{marginTop:4}}>Completed: {completion(ride)
-        ? new Date(completion(ride)).toLocaleString("en-US",{timeZone:"America/Los_Angeles"})+" PT"
-        : "Time unavailable"}</Text> : <Text style={{ marginTop: 4 }}>Departure: {new Date(ride.departureTime).toLocaleString()}</Text>}
-      <Text style={{ marginTop: 4 }}>Payment: {ride.paymentType ?? "Not available"}</Text>
-      <Text style={{ marginTop: 4 }}>{ride.status === "IN_ROUTE" ? "Estimated meter fare" : "Ride fare"}: {money(ride.fareCents)}</Text>
-      {ride.meter ? <>
-        <Text style={{ marginTop: 4 }}>GPS distance: {ride.meter.distanceMiles.toFixed(2)} miles</Text>
-        <Text style={{ marginTop: 4 }}>Meter duration: {duration(ride.meter.elapsedSeconds)}</Text>
-      </> : null}
+    return <View key={ride.rideId} style={ui.card}>
+      <RideSummary ride={ride} completedAt={ride.status==="COMPLETED"?completion(ride):undefined}/>
+      <View style={ui.row}>
+        <View style={{flexShrink:1}}>
+          <Text maxFontSizeMultiplier={1.4} style={ui.caption}>{ride.status.replace(/_/g," ")}</Text>
+          <Text style={ui.street}>{ride.riderName || "Rider unavailable"}</Text>
+        </View>
+        <View>
+          <Text maxFontSizeMultiplier={1.4} style={ui.caption}>{ride.status==="IN_ROUTE"?"EST. METER FARE":"RIDE FARE"}</Text>
+          <Text maxFontSizeMultiplier={1.6} style={ui.fare}>{money(ride.fareCents)}</Text>
+        </View>
+      </View>
+      {ride.meter && <Text style={ui.detail}>GPS {ride.meter.distanceMiles.toFixed(2)} mi · Meter {duration(ride.meter.elapsedSeconds)}</Text>}
       {ride.unreadCount > 0 ? <Text style={{ marginTop: 8, color: "#b91c1c", fontWeight: "700" }}>{ride.unreadCount} unread message(s)</Text> : null}
       {ride.status === "ACCEPTED" ? <Button green loading={busyRide === ride.rideId} title={busyRide === ride.rideId ? "Starting..." : "Start trip / Start meter"} disabled={busyRide !== null} onPress={() => void rideAction(ride.rideId, "start-route")} /> : null}
       {ride.status==="COMPLETED" && ride.paymentType==="CASH" && completion(ride)<=Date.now() && completion(ride)>Date.now()-600000 &&
@@ -195,6 +253,7 @@ export default function DriverDashboardScreen() {
 
   const todayKey = day.format(new Date());
   const today = completed.filter(r=>completion(r)>0 && day.format(completion(r))===todayKey);
+  const title = section==="Today" ? "Completed today · PT" : section==="History" ? "Ride history" : section+" rides";
   const rows = section==="Today" ? today : completed;
   return <>
     <RideMenu role="driver"
@@ -202,42 +261,54 @@ export default function DriverDashboardScreen() {
       setSection(label);
       list.current?.scrollTo({y:0,animated:false});
     }}))} />
-    <ScrollView ref={list} style={{flex:1,backgroundColor:"#f9fafb"}} contentContainerStyle={{padding:16,paddingBottom:48}}>
-    {section!=="Active" && accepted.length>0 && <Button green title={accepted.some(r=>r.status==="IN_ROUTE")
+    <ScrollView ref={list} style={{flex:1,backgroundColor:"#f5f7fb"}} contentContainerStyle={{paddingHorizontal:16,paddingBottom:48}}>
+    <View style={ui.toolbar}>
+      <Text accessibilityRole="header" maxFontSizeMultiplier={1.5} style={ui.heading}>{title}</Text>
+      <Pressable accessibilityRole="button" accessibilityLabel="Refresh rides" disabled={loading}
+        onPress={()=>{setLoading(true);setRefreshKey(value=>value+1);}}
+        style={({pressed})=>[ui.refresh,pressed&&{backgroundColor:"#e0e7ff"}]}>
+        {loading?<ActivityIndicator color="#4338ca"/>:<Text allowFontScaling={false} style={ui.refreshIcon}>↻</Text>}
+      </Pressable>
+    </View>
+    {section!=="Active" && accepted.length>0 && <View style={{marginBottom:12}}><Button green title={accepted.some(r=>r.status==="IN_ROUTE")
       ? "Return to running meter" : "My accepted rides ("+accepted.length+")"} onPress={()=>{
         const live=accepted.find(r=>r.status==="IN_ROUTE");
         if(live) openRide(live.rideId);
         else setSection("Active");
-      }} />}
-    <Button secondary compact title="Refresh rides" onPress={() => setRefreshKey((value) => value + 1)} />
-    {loading ? <ActivityIndicator style={{ marginTop: 16 }} size="large" /> : null}
+      }} /></View>}
     {error ? <Text style={{ color: "#b91c1c", marginTop: 12 }}>{error}</Text> : null}
     {actionError ? <Text style={{ color: "#b91c1c", marginTop: 12 }}>{actionError}</Text> : null}
 
     {section==="Active" && <>
-    <Text style={heading}>Active rides</Text>
     {!loading && !error && accepted.length === 0 ? <Text style={{ color: "#6b7280" }}>No active rides assigned.</Text> : null}
     {accepted.map(rideCard)}
     </>}
 
     {section==="Available" && <>
-    <Text style={heading}>Available rides</Text>
     {availableError ? <Text style={{ color: "#b91c1c", marginBottom: 12 }}>{availableError}</Text> : null}
     {!loading && !availableError && available.length === 0 ? <Text style={{ color: "#6b7280" }}>No open ride requests available.</Text> : null}
-    {available.map((ride) => <View key={ride.rideId} style={card}>
-      <Text style={{ fontSize: 17, fontWeight: "700", color: "#111827" }}>{ride.originCity} → {ride.destinationCity}</Text>
-      <Text style={{ marginTop: 8 }}>Departure: {new Date(ride.departureTime).toLocaleString()}</Text>
-      <Text style={{ marginTop: 4 }}>Estimated route distance: {ride.distanceMiles != null ? `${ride.distanceMiles.toFixed(2)} miles` : "Not available"}</Text>
-      <Text style={{ marginTop: 4 }}>Passengers: {ride.passengerCount ?? 1}</Text>
-      <Text style={{ marginTop: 4 }}>Payment: {ride.paymentType ?? "Not available"}</Text>
-      <Text style={{ marginTop: 4 }}>Estimated fare: {money(ride.estimatedFareCents)}</Text>
-      {ride.paymentType === "CASH" && ride.cashDiscountBps > 0 ? <Text style={{ marginTop: 4, color: "#166534" }}>Includes {ride.cashDiscountBps / 100}% cash discount. Final fare comes from the trip meter.</Text> : null}
-      <Button compact loading={busyRide === ride.rideId} title={busyRide === ride.rideId ? "Booking..." : "Book Ride"} disabled={busyRide !== null} onPress={() => void rideAction(ride.rideId, "book-ride")} />
+    {available.map((ride) => <View key={ride.rideId} style={ui.card}>
+      <RideSummary ride={ride}/>
+      <View style={ui.row}>
+        <View>
+          <Text maxFontSizeMultiplier={1.4} style={ui.caption}>EST. DISTANCE</Text>
+          <Text style={ui.street}>{ride.distanceMiles!=null?ride.distanceMiles.toFixed(2)+" mi":"Unavailable"}</Text>
+        </View>
+        <View>
+          <Text maxFontSizeMultiplier={1.4} style={ui.caption}>RIDERS</Text>
+          <Text style={ui.street}>{ride.passengerCount??1}</Text>
+        </View>
+        <View>
+          <Text maxFontSizeMultiplier={1.4} style={ui.caption}>EST. FARE</Text>
+          <Text maxFontSizeMultiplier={1.6} style={ui.fare}>{money(ride.estimatedFareCents)}</Text>
+        </View>
+      </View>
+      {ride.paymentType === "CASH" && ride.cashDiscountBps > 0 ? <Text style={ui.note}>Includes {ride.cashDiscountBps / 100}% cash discount. Final fare comes from the trip meter.</Text> : null}
+      <Button loading={busyRide === ride.rideId} title={busyRide === ride.rideId ? "Booking..." : "Book ride"} disabled={busyRide !== null} onPress={() => void rideAction(ride.rideId, "book-ride")} />
     </View>)}
 
     </>}
     {(section==="Today" || section==="History") && <>
-      <Text style={heading}>{section==="Today" ? "Rides completed today · PT" : "Recent ride history"}</Text>
       {section==="History" && <Text style={{color:"#475569",marginBottom:12}}>Up to 20 recent completions, newest first.</Text>}
       {!loading && !error && !rows.length && <Text>{section==="Today" ? "No rides completed today." : "No recent rides."}</Text>}
       {rows.map(rideCard)}
