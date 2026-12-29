@@ -2,6 +2,7 @@
 // FILE: components/Header.tsx
 
 "use client";
+import { visiblePoll } from "@/components/visiblePoll";
 
 import Link from "next/link";
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -300,18 +301,14 @@ export function Header() {
   useEffect(() => {
     if (status !== "authenticated") return;
 
-    void loadNotifications();
-
-    const id = window.setInterval(() => {
-      void loadNotifications();
-    }, 30000);
+    const stop = visiblePoll(loadNotifications, 30000);
 
     function onNotificationsChanged() {
       void loadNotifications();
     }
     window.addEventListener("hdriven:notifications-changed", onNotificationsChanged);
     return () => {
-      window.clearInterval(id);
+      stop();
       window.removeEventListener("hdriven:notifications-changed", onNotificationsChanged);
       ++notificationRequestRef.current;
     };
@@ -669,9 +666,8 @@ function CaseReminders({role,unread,close}:{role:"rider"|"driver";unread:Notific
         if(live && res.ok && data.ok)setRows(data.reminders);
       }catch{/* Keep ordinary notifications available. */}
     };
-    void load();
-    const timer=setInterval(load,30000);
-    return ()=>{live=false;clearInterval(timer);};
+    const stop = visiblePoll(load, 30000);
+    return ()=>{live=false;stop();};
   },[role]);
   return <div className="max-h-48 overflow-y-auto">
     {rows.filter(r=>!unread.some(n=>n.bookingId===r.bookingId &&

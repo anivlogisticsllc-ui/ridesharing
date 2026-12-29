@@ -1,3 +1,4 @@
+import { foregroundPoll } from "../../services/foregroundPoll";
 import RecordFilters,{useFilters} from "../../components/RecordFilters";
 import {filterRows,dayKey,pages} from "../../components/recordFilter";
 //mobile/app/driver/index.tsx
@@ -151,7 +152,7 @@ export default function DriverDashboardScreen() {
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
-  useEffect(() => {
+  useFocusEffect(useCallback(() => {
     let cancelled = false;
     let pending = false;
     async function refresh() {
@@ -189,10 +190,9 @@ export default function DriverDashboardScreen() {
         if (!cancelled) setLoading(false);
       }
     }
-    void refresh();
-    const interval = setInterval(() => { void refresh(); }, 5000);
-    return () => { cancelled = true; clearInterval(interval); };
-  }, [refreshKey]);
+    const stop = foregroundPoll(refresh, 5000);
+    return () => { cancelled = true; stop(); };
+  }, [refreshKey]));
 
   function openRide(rideId: string) {
     router.push(`/driver/trip/${encodeURIComponent(rideId)}`);

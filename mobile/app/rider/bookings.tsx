@@ -1,9 +1,10 @@
+import { foregroundPoll } from "../../services/foregroundPoll";
 import RecordFilters,{useFilters} from "../../components/RecordFilters";
 import {filterRows} from "../../components/recordFilter";
 // mobile/app/rider/bookings.tsx
 
-import { useRouter } from "expo-router";
-import { useEffect, useMemo, useState } from "react";
+import { useFocusEffect, useRouter } from "expo-router";
+import { useCallback, useRef, useMemo, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, View } from "react-native";
 import { Text } from "../../components/DisplaySize";
 
@@ -123,7 +124,9 @@ export default function RiderBookingsScreen() {
   const [activeFilter, setActiveFilter] =
     useState<FilterKey>("ALL");
 
-  async function loadBookings(opts?: { silent?: boolean; showRefreshing?: boolean }) {
+  const version = useRef(0);
+  const loadBookings = useCallback(async (opts?: { silent?: boolean; showRefreshing?: boolean }) => {
+    const request = ++version.current;
     try {
       if (opts?.showRefreshing) {
         setRefreshing(true);
@@ -142,6 +145,7 @@ export default function RiderBookingsScreen() {
         { token }
       );
 
+      if (request !== version.current) return;
       if (!data.ok) {
         setError(data.error || "Failed to load bookings.");
         return;
@@ -149,28 +153,24 @@ export default function RiderBookingsScreen() {
 
       setBookings(data.bookings);
     } catch (err) {
+      if (request !== version.current) return;
       setError(
         err instanceof Error
           ? err.message
           : "Failed to load bookings."
       );
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (request === version.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-  }
-
-  useEffect(() => {
-    void loadBookings();
-
-    const intervalId = setInterval(() => {
-      void loadBookings({ silent: true });
-    }, 5000);
-
-    return () => {
-      clearInterval(intervalId);
-    };
   }, []);
+
+  useFocusEffect(useCallback(() => {
+    const stop = foregroundPoll(() => loadBookings({ silent: true }), 5000);
+    return () => { version.current++; stop(); };
+  }, [loadBookings]));
 
   const activeRides = useMemo(
     () => bookings.filter(isActiveRide),

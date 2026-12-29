@@ -65,7 +65,11 @@ type ApiBooking = {
   tipEligibleUntil?: string | null;
 };
 
+type RedirectRow = Pick<ApiBooking,
+  "rideId" | "bookingId" | "isRideOnly" | "rideStatus" | "status" | "departureTime">;
+
 type ApiResponse =
+  | { ok: true; bookings: RedirectRow[]; watching: boolean }
   | { ok: true; bookings: ApiBooking[] }
   | { ok: false; error: string };
 
@@ -149,9 +153,46 @@ export default async function handler(
     return res.status(401).json({ ok: false, error: "Not authenticated" });
   }
 
+  res.setHeader("Cache-Control", "private, no-store");
   try {
+    if (req.query.view === "activity") {
+      // Only the signed-in rider's live records. No history, payment or dispute joins.
+      const rides = await prisma.ride.findMany({
+        where: {
+          status: { in: ["OPEN", "ACCEPTED", "IN_ROUTE"] },
+          OR: [
+            { bookings: { some: { riderId: userId } } },
+            { riderId: userId, bookings: { none: {} } },
+          ],
+        },
+        select: {
+          id: true, status: true, departureTime: true,
+          bookings: {
+            where: { riderId: userId },
+            select: { id: true, status: true },
+          },
+        },
+      });
+      const rows: RedirectRow[] = [];
+      for (const ride of rides) {
+        const base = { rideId: ride.id, rideStatus: ride.status,
+          departureTime: ride.departureTime.toISOString() };
+        if (!ride.bookings.length) {
+          rows.push({ ...base, bookingId: null, isRideOnly: true, status: BookingStatus.PENDING });
+        }
+        for (const b of ride.bookings) {
+          rows.push({ ...base, bookingId: b.id, isRideOnly: false, status: b.status });
+        }
+      }
+      return res.status(200).json({ ok: true, bookings: rows, watching: rows.length > 0 });
+    }
+
+    const rideId = req.query.rideId;
+    if (rideId !== undefined && (typeof rideId !== "string" || !rideId.trim() || rideId.length > 200)) {
+      return res.status(400).json({ ok: false, error: "Invalid ride ID" });
+    }
     const bookings = await prisma.booking.findMany({
-      where: { riderId: userId },
+      where: { riderId: userId, ...(rideId ? { rideId } : {}) },
       orderBy: { createdAt: "desc" },
       include: {
         ride: {
@@ -410,6 +451,7 @@ export default async function handler(
         riderId: userId,
         status: { in: ["OPEN", "ACCEPTED", "IN_ROUTE"] },
         bookings: { none: {} },
+        ...(rideId ? { id: rideId } : {}),
       },
       orderBy: { createdAt: "desc" },
       take: 20,
@@ -435,6 +477,7 @@ export default async function handler(
         riderId: userId,
         status: "CANCELLED",
         bookings: { none: {} },
+        ...(rideId ? { id: rideId } : {}),
       },
       orderBy: { departureTime: "desc" },
       include: {

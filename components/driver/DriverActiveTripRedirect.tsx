@@ -29,6 +29,9 @@ export default function DriverActiveTripRedirect() {
     const controller = new AbortController();
     async function check() {
       if (disposed || pending || document.visibilityState === "hidden") return;
+      const current = (pathRef.current ?? "/").replace(/\/+$/, "") || "/";
+      if (!["/", "/driver", "/driver/dashboard", "/driver/portal"].includes(current)
+          && !current.startsWith("/driver/rides/")) return;
       pending = true;
       try {
         const response = await fetch("/api/driver/activity", {

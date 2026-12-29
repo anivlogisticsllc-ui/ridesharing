@@ -1,6 +1,7 @@
 // app/rider/portal/page.tsx
 
 "use client";
+import { visiblePoll } from "@/components/visiblePoll";
 import FareBalances from "../../FareBalances";
 
 import { useRouter } from "next/navigation";
@@ -384,8 +385,6 @@ export default function RiderPortalPage() {
 
   const lastSeenRef = useRef<Record<string, string | null>>({});
   const activeChatRef = useRef<{ conversationId: string; readOnly: boolean } | null>(null);
-  const bookingsIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const chatIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const activeRideSectionRef = useRef<HTMLDivElement | null>(null);
   const previousActiveRideIdsRef = useRef<string[]>([]);
 
@@ -461,6 +460,8 @@ export default function RiderPortalPage() {
   const hasPotentialLiveRide = useMemo(() => {
     return bookings.some(
       (b) =>
+        b.rideStatus === "OPEN" ||
+        b.tipStatus === "ELIGIBLE" ||
         b.rideStatus === "IN_ROUTE" ||
         b.rideStatus === "ACCEPTED" ||
         (b.status === "CONFIRMED" &&
@@ -470,36 +471,11 @@ export default function RiderPortalPage() {
   }, [bookings]);
 
   useEffect(() => {
-    const intervalMs = hasPotentialLiveRide ? 15000 : 45000;
-
-    const tick = async () => {
-      await refreshBookings({ silent: true });
-    };
-
-    bookingsIntervalRef.current = setInterval(() => {
-      void tick();
-    }, intervalMs);
-
-    const handleVisibility = () => {
-      if (document.visibilityState === "visible") {
-        void tick();
-      }
-    };
-
-    const handleFocus = () => {
-      void tick();
-    };
-
-    document.addEventListener("visibilitychange", handleVisibility);
-    window.addEventListener("focus", handleFocus);
-
-    return () => {
-      if (bookingsIntervalRef.current) clearInterval(bookingsIntervalRef.current);
-      bookingsIntervalRef.current = null;
-
-      document.removeEventListener("visibilitychange", handleVisibility);
-      window.removeEventListener("focus", handleFocus);
-    };
+    return visiblePoll(
+      () => refreshBookings({ silent: true }),
+      hasPotentialLiveRide ? 15000 : 90000,
+      false
+    );
   }, [hasPotentialLiveRide]);
 
   useEffect(() => {
@@ -580,13 +556,10 @@ export default function RiderPortalPage() {
       }
     }
 
-    void pollChat();
-    chatIntervalRef.current = setInterval(pollChat, 8000);
-
+    const stop = visiblePoll(pollChat, 8000);
     return () => {
       cancelled = true;
-      if (chatIntervalRef.current) clearInterval(chatIntervalRef.current);
-      chatIntervalRef.current = null;
+      stop();
     };
   }, []);
 

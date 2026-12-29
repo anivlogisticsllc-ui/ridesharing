@@ -1,4 +1,5 @@
 "use client";
+import { visiblePoll } from "@/components/visiblePoll";
 
 import { useEffect, useRef } from "react";
 import { usePathname, useRouter } from "next/navigation";
@@ -14,7 +15,7 @@ type RiderBookingLite = {
 };
 
 type RiderBookingsResponse =
-  | { ok: true; bookings: RiderBookingLite[] }
+  | { ok: true; bookings: RiderBookingLite[]; watching?: boolean }
   | { ok: false; error: string };
 
 function isActiveTrip(booking: RiderBookingLite): boolean {
@@ -58,14 +59,11 @@ export default function RiderActiveTripRedirect() {
     if (status !== "authenticated" || !riderId || window.self !== window.top ||window.opener) return;
 
     const controller = new AbortController();
-    let checking = false;
+    let delay = 5000;
 
     async function checkForRedirect() {
-      if (checking || controller.signal.aborted) return;
-      checking = true;
-
       try {
-        const response = await fetch("/api/rider/bookings", {
+        const response = await fetch("/api/rider/bookings?view=activity", {
           cache: "no-store",
           signal: controller.signal,
         });
@@ -75,6 +73,8 @@ export default function RiderActiveTripRedirect() {
         const data = (await response.json()) as RiderBookingsResponse;
         if (!data.ok || controller.signal.aborted) return;
 
+        delay = data.watching === false ? 30000 : 5000;
+        if (document.hidden) return;
         const activeTrips = data.bookings.filter(isActiveTrip);
         const previousStatuses = previousRideStatuses.current;
 
@@ -112,27 +112,13 @@ export default function RiderActiveTripRedirect() {
         if (!controller.signal.aborted) {
           console.error("RiderActiveTripRedirect error:", error);
         }
-      } finally {
-        checking = false;
       }
     }
 
-    function handleVisibilityChange() {
-      if (document.visibilityState === "visible") {
-        void checkForRedirect();
-      }
-    }
-
-    void checkForRedirect();
-    const interval = window.setInterval(checkForRedirect, 5000);
-    window.addEventListener("focus", checkForRedirect);
-    document.addEventListener("visibilitychange", handleVisibilityChange);
-
+    const stop = visiblePoll(checkForRedirect, () => delay);
     return () => {
       controller.abort();
-      window.clearInterval(interval);
-      window.removeEventListener("focus", checkForRedirect);
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      stop();
     };
   }, [status, riderId, router, pathname]);
 

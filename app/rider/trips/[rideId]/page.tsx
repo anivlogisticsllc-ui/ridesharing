@@ -1,6 +1,7 @@
 // app/rider/trips/[rideId]/page.tsx
 
 "use client";
+import { visiblePoll } from "@/components/visiblePoll";
 
 import { LiveRideMap } from "@/components/LiveRideMap";
 
@@ -269,7 +270,7 @@ export default function RiderTripPage() {
         setError(null);
       }
 
-      const res = await fetch("/api/rider/bookings", { cache: "no-store" });
+      const res = await fetch(`/api/rider/bookings?rideId=${encodeURIComponent(targetRideId)}`, { cache: "no-store" });
 
       if (!res.ok) {
         const text = await res.text().catch(() => "");
@@ -307,17 +308,11 @@ export default function RiderTripPage() {
   useEffect(() => {
     if (!rideId || !booking) return;
 
-    let cancelled = false;
-
-    const intervalId = window.setInterval(() => {
-      if (cancelled) return;
-      void loadTrip(rideId, { silent: true });
-    }, getPollIntervalMs(booking));
-
-    return () => {
-      cancelled = true;
-      window.clearInterval(intervalId);
-    };
+    return visiblePoll(
+      () => loadTrip(rideId, { silent: true }),
+      getPollIntervalMs(booking),
+      false
+    );
   }, [rideId, booking?.rideStatus, booking?.tipStatus, booking?.paymentType]);
 
 
@@ -460,12 +455,11 @@ export default function RiderTripPage() {
       }
     }
 
-    void loadChatNotifications();
-    const id = window.setInterval(loadChatNotifications, 4000);
+    const stop = visiblePoll(loadChatNotifications, 4000);
 
     return () => {
       cancelled = true;
-      window.clearInterval(id);
+      stop();
     };
   }, [booking?.conversationId, readOnly, chatDisabled]);
 

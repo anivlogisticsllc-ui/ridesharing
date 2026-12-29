@@ -1,4 +1,5 @@
 "use client";
+import { visiblePoll } from "@/components/visiblePoll";
 import { useSession } from "next-auth/react";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
@@ -29,21 +30,32 @@ export default function MeterNotice() {
     setNotice(null);
     if (!data?.user) return;
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
+    let delay = 10000;
+    let clock: number | undefined;
     async function refresh() {
       try {
         const res = await fetch("/api/meter-notice",{cache:"no-store",signal:controller.signal});
         if (!res.ok) throw Error();
         const info:Notice = await res.json();
-        if (!controller.signal.aborted) setNotice(info);
+        if (controller.signal.aborted) return;
+        window.clearInterval(clock);
+        delay = info.kind ? 10000 : 60000;
+        setNotice(info);
+        if (info.ms > 0) {
+          const end = Date.now() + info.ms;
+          clock = window.setInterval(() => {
+            const ms = end - Date.now();
+            if (ms <= 0) window.clearInterval(clock);
+            if (!controller.signal.aborted) setNotice(ms > 0 ? { ...info, ms } : null);
+          }, 1000);
+        }
       } catch {
+        window.clearInterval(clock);
         if (!controller.signal.aborted) setNotice(null);
-      } finally {
-        if (!controller.signal.aborted) timer=setTimeout(refresh,10000);
       }
     }
-    void refresh();
-    return ()=>{controller.abort();clearTimeout(timer)};
+    const stop = visiblePoll(refresh, () => delay);
+    return () => { controller.abort(); stop(); window.clearInterval(clock); };
   },[data?.user,path]);
   if (!notice?.kind) return null;
   const standard = notice.kind==="standard" || notice.kind==="regularPair";

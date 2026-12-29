@@ -1,3 +1,4 @@
+import { foregroundPoll } from "../services/foregroundPoll";
 import { buildLabel } from "./buildLabel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Modal, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from "react-native";
@@ -46,9 +47,8 @@ function useInbox(path:string, open:boolean) {
     }
   },[]);
   useEffect(()=>{
-    void refresh();
-    const timer=setInterval(()=>void refresh(),30000);
-    return ()=>{clearInterval(timer);version.current++;};
+    const stop = foregroundPoll(() => refresh(), 30000);
+    return ()=>{stop();version.current++;};
   },[path,refresh]);
   useEffect(()=>{if(open) void refresh();},[open,refresh]);
   return {data,failure,saving,refresh};
@@ -114,9 +114,8 @@ export function RideMenu({items,role}: {items:Tab[];role:Role}) {
         if(live){setPinned(result.reminders);setPinError(false);}
       }catch{if(live)setPinError(true);}
     }
-    void load();
-    const timer=setInterval(load,30000);
-    return ()=>{live=false;clearInterval(timer);};
+    const stop = foregroundPoll(load, 30000);
+    return ()=>{live=false;stop();};
   },[panel,role]);
   const caseNotice=(n:Notice)=>n.type==="CASH_UNPAID_FALLBACK_CHARGED"||n.type.includes("DISPUTE");
   function close() { setPanel(null);setError(""); }
@@ -159,7 +158,7 @@ export function RideMenu({items,role}: {items:Tab[];role:Role}) {
         <View style={s.logo}><Text allowFontScaling={false} style={s.monogram}>H</Text></View>
         <View style={{flexShrink:1}}>
           <Text maxFontSizeMultiplier={1.15} numberOfLines={1} style={s.word}>HDRIVEN</Text>
-          <Text maxFontSizeMultiplier={1.3} style={s.small}>{title} · 16J1</Text>
+          <Text maxFontSizeMultiplier={1.3} style={s.small}>{title} · 16J2</Text>
         </View>
       </Pressable>
       <Pressable accessibilityRole="button" accessibilityLabel={"Account menu for "+name+(unread>0?", "+unread+" unread notifications":"")}
@@ -246,7 +245,7 @@ export function RideMenu({items,role}: {items:Tab[];role:Role}) {
                 </View>
               </View>)}
             </> : <>
-              <Text style={s.info}>HDRIVEN · Mobile UI 10D3.16J1{buildLabel ? " · Build " + buildLabel : ""}</Text>
+              <Text style={s.info}>HDRIVEN · Mobile UI 10D3.16J2{buildLabel ? " · Build " + buildLabel : ""}</Text>
               <Pressable accessibilityRole="button" accessibilityLabel={"Notifications, "+unread+" unread"}
                 onPress={()=>setPanel("alerts")} style={s.row}>
                 <View accessible={false} style={s.envelope}><View style={s.flap}/></View>
