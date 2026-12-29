@@ -53,7 +53,9 @@ assert.equal(splitSide({...exit,modifier:'left'},group.slice().reverse()),-1);
 assert.equal(splitSide(exit,[group[1],group[0],group[2]]),0);
 assert.equal(laneGuide([{valid:false},{valid:true,access:{designated:['bus']}}]),null);
 assert.equal(speedColor(65,65),speedColor(76,null));
-assert.equal(speedColor(70,65),'#a34606');
+assert.equal(speedColor(69,65),'#a34606');
+assert.equal(speedColor(70,65),'#b91c1c');
+assert.equal(speedColor(60,55),'#b91c1c');
 assert.equal(speedColor(71,65),'#b91c1c');
 const routeApi={};
 new Function('exports',ts.transpileModule(require('node:fs').readFileSync(
@@ -69,3 +71,41 @@ assert.equal(departure(f,12,270),false);
 assert.equal(departure(f,12,90),true);
 assert.equal(departure({...f,speed:0},12,90),false);
 console.log("PASS early junction prompts, lane splits, speed colors and parallel road checks");
+
+const {tripPhase,approachLanes}=api;
+const accepted={rideId:"abc",status:"ACCEPTED"};
+assert.equal(tripPhase(accepted,""),"ACCEPTED");
+assert.equal(tripPhase(accepted,"abc"),"IN_ROUTE");
+assert.equal(tripPhase(accepted,"other"),"ACCEPTED");
+assert.equal(tripPhase({...accepted,meter:{rideId:"abc",running:true}},""),"IN_ROUTE");
+assert.equal(tripPhase({...accepted,meter:{rideId:"other",running:true}},""),"ACCEPTED");
+for (const status of ["COMPLETED","CANCELLED"]) {
+  assert.equal(tripPhase({...accepted,status},"abc"),status);
+}
+const turnLeft={type:"turn",modifier:"left",instruction:"Turn left onto Ralston Avenue."};
+const leftLane={valid:true,indications:["left"]};
+const through={valid:false,indications:["straight"]};
+const dual=approachLanes(turnLeft,[leftLane,leftLane,through]);
+assert.equal(dual.label,"Use the left 2 lanes");
+assert.equal(dual.side,0);
+assert.deepEqual(dual.lanes.map(l=>l.selected),[true,true,false]);
+const ramp=approachLanes(exit,[through,through,{valid:true,valid_indication:"slight right"}]);
+assert.equal(ramp.label,"Use the right lane");
+assert.equal(ramp.side,1);
+assert.equal(approachLanes(exit,[through,leftLane]),null);
+assert.equal(approachLanes(turnLeft,[leftLane,leftLane]),null);
+assert.equal(approachLanes(turnLeft),null);
+assert.equal(approachLanes({type:"arrive"},[through,leftLane]),null);
+console.log("PASS meter handoff, late pickup updates, dual turn lanes and exit preview");
+
+const atYards=(yards,extra={})=>api.pickupMark("abc",0,0,{
+  trip:"abc",latitude:yards*0.9144/6371008.8*180/Math.PI,longitude:0,
+  accuracy:5,at:1000,...extra
+},2000);
+for (const yards of [0,199,250,299.99,300]) assert.equal(atYards(yards),null);
+assert.ok(atYards(300.01));
+assert.equal(Math.round(atYards(450).yards),450);
+for (const bad of [{accuracy:null},{accuracy:26},{at:-5000},{trip:"xyz"},{latitude:NaN}])
+  assert.equal(atYards(450,bad),null);
+assert.equal(api.pickupMark("abc",undefined,0,{...f,trip:"abc"},2000),null);
+console.log("PASS actual pickup threshold, trip identity, GPS quality and freshness");

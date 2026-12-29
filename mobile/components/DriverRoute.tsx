@@ -7,7 +7,7 @@ import { Pressable, View, Platform, useWindowDimensions } from "react-native";
 import { Text } from "./DisplaySize";
 import VehicleTrackingMap from "./VehicleTrackingMap";
 import { LanePreview } from "./LanePreview";
-import { departure, isJunction, junctionCue, previewDistance, speedColor, splitSide, course, cueKey, laneGuide, limitMph, mph, type Fix, type Lane, type Limit } from "./navigation";
+import { departure, isJunction, junctionCue, previewDistance, speedColor, approachLanes, course, cueKey, limitMph, mph, type Fix, type Lane, type Limit } from "./navigation";
 import { progress, type Step } from "./routeProgress";
 
 type Point = { latitude: number; longitude: number };
@@ -44,7 +44,8 @@ function remainingEstimate(steps: TimedStep[], index: number, ahead: number) {
   return {distance,duration};
 }
 
-export default function DriverRoute({ address, rideId, pickup, lat, lng, fix, shared, mirror, phoneActive }: {
+export default function DriverRoute({ actualPickup, address, rideId, pickup, lat, lng, fix, shared, mirror, phoneActive, viewport, voice, setVoice }: {
+  actualPickup?:Point|null; viewport:number; voice:boolean; setVoice:(enabled:boolean)=>void;
   address?:string|null; mirror:Mirror|null; phoneActive:boolean;
   rideId: string; pickup: boolean; lat?: number; lng?: number; fix: Fix | null; shared: Point | null;
 }) {
@@ -75,7 +76,7 @@ export default function DriverRoute({ address, rideId, pickup, lat, lng, fix, sh
     if (!before || fix.at-before.at>=4000 || (fix.heading ?? -1)>=0 && (fix.speed ?? -1)>=0)
       previous.current=fix;
   },[fix]);
-  const [voice, setVoice] = useState(true);
+
   const preferredVoice = useRef<string | undefined>(undefined);
   useEffect(()=>{
     let active=true;
@@ -203,7 +204,7 @@ export default function DriverRoute({ address, rideId, pickup, lat, lng, fix, sh
     (incident.description ? " · "+incident.description : "") : "";
   const junctionStages=useRef(new Map<string,number>());
   const lastPrompt=useRef(0);
-  const trusted = !!fix && Date.now()-fix.at<=6000 && !!match && !displaced && match.gap <= 50 && !pickup && !phoneActive && !retryDelay.current;
+  const trusted = !!fix && Date.now()-fix.at<=6000 && !!match && !displaced && match.gap <= 50 && !phoneActive && !retryDelay.current;
   const junction=next && isJunction(next.maneuver);
   const cue = trusted && match && !junction ? steps?.[match.index]?.voiceInstructions
     ?.filter(v => Number.isFinite(v.distanceAlongGeometry) && v.distanceAlongGeometry >= match.ahead &&
@@ -224,7 +225,7 @@ export default function DriverRoute({ address, rideId, pickup, lat, lng, fix, sh
       if (!spoken.current.has(key) && now-(spoken.current.get("phrase:"+cue) ?? 0)>12000) {
         spoken.current.set("phrase:"+cue,now);
         spoken.current.set(key,now);
-        phrases.push(cue);
+        phrases.push(pickup ? cue.replace(/your destination/gi,"your pickup") : cue);
       }
     }
     if (phrases.length) lastPrompt.current=now;
@@ -246,17 +247,19 @@ export default function DriverRoute({ address, rideId, pickup, lat, lng, fix, sh
   const highway=(speed ?? 0)>=45;
   const close=!!next && !!match && !displaced && match.gap<=18 && !!fix && Date.now()-fix.at<=6000 && (fix.accuracy ?? Infinity)<=18 && !retryDelay.current;
   const near=close && !!match && match.ahead<=(junction ? 240 : highway ? 155 : 105);
-  const lanes=!pickup && close && match && next && match.ahead<=previewDistance(next.maneuver,speed)
-    ? laneGuide(next?.intersections?.[0]?.lanes) : null;
+  const preview=close && match && next && match.ahead<=previewDistance(next.maneuver,speed)
+    ? approachLanes(next.maneuver,next?.intersections?.[0]?.lanes) : null;
   const limit=useMemo(()=>!displaced && fix && route && speed!=null && match && match.gap<=15 && !retryDelay.current
     ? limitMph(fix,route.geometry.coordinates,route.legs[0]?.annotation?.maxspeed) : null,
     [fix,route,speed,match,message,displaced]);
   const distanceLabel = guided ? (guided.ahead < 160 ? Math.round(guided.ahead * 3.28084)+" ft" :
     (guided.ahead / 1609.344).toFixed(1)+" mi") : "";
   const instruction = guided && next ?
-    (guided.ahead>25 && next.maneuver.type==="arrive" ? "Continue to destination" : next.maneuver.instruction) :
+    (next.maneuver.type!=="arrive" ? next.maneuver.instruction :
+      guided.ahead>25 ? (pickup ? "Continue to pickup" : "Continue to destination") :
+      pickup ? next.maneuver.instruction.replace(/your destination/i,"Your pickup") : next.maneuver.instruction) :
     phoneActive ? "Phone GPS · Shared view" : status || (!route ? "Checking route…" :
-      displaced || !match || match.gap > 50 ? "Checking route position…" : "Route to destination");
+      displaced || !match || match.gap > 50 ? "Checking route position…" : pickup ? "Route to pickup" : "Route to destination");
 
   // Estimates only. Never send projected distance or time to the fare meter.
   const remaining = guided && steps ? remainingEstimate(steps,guided.index,guided.ahead) : null;
@@ -264,8 +267,9 @@ export default function DriverRoute({ address, rideId, pickup, lat, lng, fix, sh
   const etaBase = remaining && fix ? fix.at : when;
   const gps = phoneActive ? "Shared view" : !fix ? "Waiting for GPS" :
     fix.accuracy == null || fix.accuracy>40 ? "Low GPS accuracy" : "GPS active";
+  const mapHeight=Math.max(245,(viewport || Math.round(height*0.80))-banner-2);
   return <>
-    {!pickup && <View onLayout={e=>setBanner(Math.ceil(e.nativeEvent.layout.height))} style={{backgroundColor:"#233d70",paddingHorizontal:14,paddingVertical:10,gap:5}}>
+    <View onLayout={e=>setBanner(Math.ceil(e.nativeEvent.layout.height))} style={{backgroundColor:"#233d70",paddingHorizontal:14,paddingVertical:10,gap:5}}>
       <View style={{flexDirection:"row",alignItems:"center",gap:10}}>
         <View style={{flex:1,gap:3}}>
           <Text maxFontSizeMultiplier={1.4} style={{color:"#bfdbfe",fontSize:13,fontWeight:"700"}}>
@@ -286,11 +290,11 @@ export default function DriverRoute({ address, rideId, pickup, lat, lng, fix, sh
       {!!address && <Text numberOfLines={1} style={{fontSize:13,color:"#dbeafe"}}>{address}</Text>}
       {voiceError && <Text style={{color:"#fde68a"}}>Voice unavailable</Text>}
       {!!hazard && fix && <Text style={{color:"#fde68a",fontWeight:"700"}}>Reported on route · {hazard}</Text>}
-    </View>}
+    </View>
     <View>
-    <VehicleTrackingMap location={fix ?? shared} riderOnly={pickup && !fix}
+    <VehicleTrackingMap actualPickup={pickup ? null : actualPickup} location={fix ?? shared} riderOnly={pickup && !fix}
       navigation={Platform.OS==="web" ? undefined : {heading:fix ? heading : null, near, highway}}
-      height={pickup ? 280 : Math.max(245,Math.round(height*0.80)-banner)}
+      height={mapHeight}
       line={line} target={end} pickup={pickup} rider={pickup && fix ? shared : null} />
     {Platform.OS!=="web" && speed!=null && <View pointerEvents="none" style={{position:"absolute",top:10,right:10,flexDirection:"row",gap:5}}>
       {limit!=null && <View style={{backgroundColor:"white",borderColor:"#111827",borderWidth:2,borderRadius:7,minWidth:52,padding:4,alignItems:"center"}}>
@@ -302,18 +306,15 @@ export default function DriverRoute({ address, rideId, pickup, lat, lng, fix, sh
         <Text allowFontScaling={false} style={{color:"white",fontWeight:"800",fontSize:22}}>{speed}</Text>
       </View>
     </View>}
-    {Platform.OS!=="web" && lanes && next && match && <LanePreview lanes={lanes}
-      side={splitSide(next.maneuver,lanes)} large={match.ahead<=(junction ? 805 : 190)} />}
+    {Platform.OS!=="web" && preview && match && <LanePreview {...preview}
+      mapHeight={mapHeight} large={match.ahead<=(junction ? 805 : 190)} />}
     </View>
     <View style={{ marginTop: 6, backgroundColor: "#eef2ff", borderRadius: 12, padding: 12, gap: 8 }}>
       <Text style={{ fontWeight: "700" }}>{pickup ? "Route to booked pickup" : "Route to destination"}</Text>
       {!!address && <Text style={{color:"#334155"}}>{address}</Text>}
       {shareFailed ? <Text>Route sharing unavailable. Refresh route to retry.</Text> : null}
-      {status && pickup ? <Text>{status}</Text> : null}
-      {pickup && summary && <Text>{minutes(summary)} min · {(summary.distance / 1609.344).toFixed(1)} mi · ETA {new Date(when + summary.duration * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</Text>}
       {fallback && <Text>Shared route · Updated {new Date(when).toLocaleTimeString()}</Text>}
       {route && fix ? <>
-        {pickup && next && match && !busy && <Text>{match.ahead>25 && next.maneuver.type==="arrive" ? "Continue to pickup" : next.maneuver.instruction}</Text>}
         {routes.length > 1 ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
           {routes.map((r,i) => <Pressable key={i} accessibilityRole="button" accessibilityState={{selected:i===choice}}
             disabled={busy} onPress={() => { choose(i); misses.current = 0; }} style={{ padding: 10, borderRadius: 12, backgroundColor: choice===i ? "#3730a3" : "white" }}>

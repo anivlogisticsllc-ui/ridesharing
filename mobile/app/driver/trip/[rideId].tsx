@@ -1,3 +1,5 @@
+import * as SecureStore from "expo-secure-store";
+import { tripPhase, pickupMark, type PickupMark } from "../../../components/navigation";
 import { useKeepAwake } from "expo-keep-awake";
 import { BackgroundStatus } from "../../../components/BackgroundStatus";
 import { stopBackground } from "../../../services/vehicleBackground";
@@ -148,6 +150,22 @@ export default function DriverTripDetailsScreen() {
   const rideId = typeof params.rideId === "string" ? params.rideId : "";
 
   const insets=useSafeAreaInsets();
+  const [voice,setVoice]=useState(true);
+  const [viewport,setViewport]=useState(0);
+  const startedId=useRef("");
+  const [savedPickup,setSavedPickup]=useState<PickupMark|null>(null);
+  useEffect(()=>{
+    if (!rideId || Platform.OS==="web") return;
+    let disposed=false;
+    void SecureStore.getItemAsync("hdriven.pickup."+rideId).then(raw=>{
+      if (!raw || disposed) return;
+      const mark=JSON.parse(raw) as PickupMark;
+      if (mark?.trip===rideId && Number.isFinite(mark.latitude) && Number.isFinite(mark.longitude)
+          && Number.isFinite(mark.yards) && mark.yards>300)
+        setSavedPickup(prev=>prev?.trip===rideId ? prev : mark);
+    }).catch(()=>{});
+    return ()=>{disposed=true;};
+  },[rideId]);
   const meterHeader=useRef<View>(null);
   const [headerY,setHeaderY]=useState(0);
   const [chatOpen, setChatOpen] = useState(false);
@@ -178,6 +196,9 @@ export default function DriverTripDetailsScreen() {
   async function performRideAction(action: "start-route" | "complete-ride") {
     if (actionPending.current || !rideId) return;
     const targetRideId = rideId;
+    // Freeze the vehicle fix at the tap. Never substitute a later position along the route.
+    const candidate=action==="start-route" && isAccepted && Platform.OS!=="web"
+      ? pickupMark(targetRideId,currentRide?.originLat,currentRide?.originLng,localFix,Date.now()) : null;
     actionPending.current = true;
     setActionBusy(true);
     setActionError(null);
@@ -189,7 +210,17 @@ export default function DriverTripDetailsScreen() {
         { token, method: "POST", body: { rideId: targetRideId } }
       );
       if (!result.ok) throw new Error(result.error);
-      if (action === "start-route") chooseExpoBrowser(targetRideId);
+      if (action === "start-route") {
+        if (candidate) {
+          setSavedPickup(candidate);
+          void SecureStore.setItemAsync("hdriven.pickup."+targetRideId,JSON.stringify(candidate),
+            {keychainAccessible:SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY}).catch(()=>{});
+        }
+        startedId.current=targetRideId;
+        setRide(prev=>prev?.rideId===targetRideId
+          ? {...prev,status:tripPhase(prev,targetRideId)} : prev);
+        chooseExpoBrowser(targetRideId);
+      }
       if (action === "complete-ride") { setFinishedId(targetRideId); stopBackground(targetRideId); stopVehicleLiveLocation(); }
       setRefreshKey((value) => value + 1);
     } catch (error) {
@@ -215,6 +246,7 @@ export default function DriverTripDetailsScreen() {
   const isLive = currentRide?.status === "IN_ROUTE";
   const isCompleted = currentRide?.status === "COMPLETED";
 
+  const actualPickup=(isLive || isCompleted) && savedPickup?.trip===rideId ? savedPickup : null;
   const meter =
     currentRide?.meter?.rideId === rideId &&
     (isLive || (isCompleted && !currentRide.meter.running))
@@ -277,7 +309,9 @@ export default function DriverTripDetailsScreen() {
           return;
         }
 
-        setRide(found);
+        const status=tripPhase(found,startedId.current);
+        if (status==="IN_ROUTE") startedId.current=found.rideId;
+        setRide({...found,status});
         setError(null);
       } catch (err) {
         if (!cancelled) {
@@ -305,9 +339,7 @@ export default function DriverTripDetailsScreen() {
     };
   }, [rideId, refreshKey]);
 
-  const trackingActive =
-    currentRide?.status === "ACCEPTED" ||
-    currentRide?.status === "IN_ROUTE";
+  const trackingActive = isAccepted || isLive;
 
   const [gpsNotice, setGpsNotice] = useState<string | null>(null);
   const [gpsAttempt, setGpsAttempt] = useState(0);
@@ -335,8 +367,8 @@ export default function DriverTripDetailsScreen() {
   useEffect(()=>{ setConfirmStop(false); },[rideId,isLive]);
   const tripScroll = useRef<ScrollView>(null);
   useEffect(() => {
-    if (isLive) tripScroll.current?.scrollTo({y:0,animated:false});
-  }, [isLive,rideId]);
+    if (trackingActive) tripScroll.current?.scrollTo({y:0,animated:false});
+  }, [trackingActive,isLive,rideId]);
   const [localFix, setLocalFix] = useState<(Position & { speed?: number | null; heading?: number | null; trip: string; at: number; accuracy: number | null }) | null>(null);
   useEffect(() => {
     setLocalFix(null);
@@ -411,6 +443,10 @@ export default function DriverTripDetailsScreen() {
           response.rideStatus === "ACCEPTED" ? "RIDER" : "VEHICLE";
 
         if (responseSource !== desiredSource) {
+          if (responseSource==="VEHICLE" && desiredSource==="RIDER") {
+            startedId.current=rideId;
+            setRide(prev=>prev?.rideId===rideId ? {...prev,status:tripPhase(prev,rideId)} : prev);
+          }
           setMapPosition(null);
           setLocationMessage("Refreshing trip location.");
           return;
@@ -480,13 +516,25 @@ export default function DriverTripDetailsScreen() {
 
   return (
     <>
-    {isLive && sharing && Platform.OS !== "web" && <MeterAwake />}
-    {!isLive && <DriverMenu />}
+    {sharing && Platform.OS !== "web" && <MeterAwake />}
+    {!trackingActive && <DriverMenu />}
     <DriverBookingChatModal visible={chatOpen} conversationId={chatConversationId} prefill={chatPrefill} onClose={closeChat} />
-    {isLive && <View ref={meterHeader} collapsable={false}
+    {trackingActive && <View ref={meterHeader} collapsable={false}
       onLayout={()=>meterHeader.current?.measureInWindow((_x,y)=>setHeaderY(Math.max(0,y)))}
       style={{backgroundColor:"#10233e",paddingHorizontal:12,paddingBottom:8,
         paddingTop:8+Math.max(0,insets.top-headerY),gap:6}}>
+      {isAccepted ? <View style={{flexDirection:"row",alignItems:"center",flexWrap:"wrap",gap:8}}>
+        <View style={{flex:1,minWidth:90}}>
+          <Text style={{color:"#a7f3d0",fontWeight:"700"}}>Pickup</Text>
+          <Text style={{color:"white",fontSize:12}}>Meter off</Text>
+        </View>
+        {currentRide?.conversationId && <DriverActionButton compact variant="secondary"
+          title={currentRide.unreadCount ? "Chat ("+currentRide.unreadCount+")" : "Chat"}
+          onPress={()=>{setChatConversationId(currentRide.conversationId);setChatPrefill("");setChatOpen(true);}} />}
+        <DriverActionButton compact variant="start" loading={actionBusy}
+          title={actionBusy ? "Starting…" : "Start meter"}
+          onPress={()=>void performRideAction("start-route")} />
+      </View> : <>
       <View style={{flexDirection:"row",alignItems:"center",gap:10}}>
         <View style={{flex:1}}>
           <Text maxFontSizeMultiplier={1.4} style={{color:"#a7f3d0",fontWeight:"700",fontSize:12}}>
@@ -512,17 +560,18 @@ export default function DriverTripDetailsScreen() {
             onPress={()=>{setConfirmStop(false);void performRideAction("complete-ride");}} />
         </View>
       </>}
+      </>}
       {actionError && <Text accessibilityLiveRegion="polite" style={{color:"#fecaca"}}>{actionError}</Text>}
     </View>}
-    <ScrollView ref={tripScroll}
+    <ScrollView ref={tripScroll} onLayout={e=>setViewport(Math.floor(e.nativeEvent.layout.height))}
       style={{ flex: 1, backgroundColor: "#f9fafb" }}
       contentContainerStyle={{
-        padding: isLive ? 0 : 20,
-        paddingTop: isLive ? 0 : 16,
+        padding: trackingActive ? 0 : 20,
+        paddingTop: trackingActive ? 0 : 16,
         paddingBottom: 48,
       }}
     >
-      {!isLive ? <>
+      {!trackingActive ? <>
       <ScreenButton onPress={() => router.canGoBack() ? router.back() : router.replace("/driver")} style={{ marginBottom: 20 }} />
 
       <Text
@@ -567,23 +616,10 @@ export default function DriverTripDetailsScreen() {
                 borderWidth: 1,
                 borderColor: "#e5e7eb",
                 borderRadius: 16,
-                padding: isLive ? 0 : 14,
+                padding: trackingActive ? 0 : 14,
                 backgroundColor: "#ffffff",
               }}
             >
-              {!isLive && <Text
-                style={{
-                  fontSize: 17,
-                  fontWeight: "700",
-                  color: "#111827",
-                  marginBottom: 10,
-                }}
-              >
-                {desiredSource === "RIDER"
-                  ? "Vehicle and rider location"
-                  : "Live vehicle location"}
-              </Text>}
-
               {sharing && !!rideId && <BackgroundStatus rideId={rideId} />}
               {sharing && !phoneActive && (gpsNotice || !localFix) && (
                 <View style={{flexDirection:"row",alignItems:"center",paddingHorizontal:12,backgroundColor:"#fffbeb"}}>
@@ -596,7 +632,9 @@ export default function DriverTripDetailsScreen() {
                   </Pressable>
                 </View>
               )}
-              <DriverRoute
+              {sharing && <DriverRoute
+                actualPickup={actualPickup}
+                viewport={viewport} voice={voice} setVoice={setVoice}
                 address={isAccepted ? currentRide.originCity : currentRide.destinationCity}
                 mirror={isLive && mirror?.trip === rideId && mirror.expires > Date.now() ? mirror : null}
                 phoneActive={phoneActive}
@@ -608,7 +646,7 @@ export default function DriverTripDetailsScreen() {
                 lng={isAccepted ? currentRide.originLng : currentRide.destinationLng}
                 fix={!phoneActive && localFix && localFix.trip === rideId && Date.now() - localFix.at <= 15000 ? localFix : null}
                 shared={mapPosition && mapPosition.trip === rideId && mapPosition.source === desiredSource ? mapPosition : null}
-              />
+              />}
 
               {locationMessage ? (
                 <Text
@@ -618,15 +656,15 @@ export default function DriverTripDetailsScreen() {
                     marginTop: 8,
                   }}
                 >
-                  {locationMessage}
+                  {desiredSource==="RIDER" ? "Rider location · " : "Vehicle location · "}{locationMessage}
                 </Text>
               ) : null}
             </View>
           ) : null}
 
-          {isLive && <DriverMenu />}
-          {isLive && <ScreenButton onPress={() => router.canGoBack() ? router.back() : router.replace("/driver")} />}
-          {actionError && !isLive ? <Text style={{ color: "#b91c1c", marginBottom: 12 }}>{actionError}</Text> : null}
+          {trackingActive && <DriverMenu />}
+          {trackingActive && <ScreenButton onPress={() => router.canGoBack() ? router.back() : router.replace("/driver")} />}
+          {actionError && !trackingActive ? <Text style={{ color: "#b91c1c", marginBottom: 12 }}>{actionError}</Text> : null}
 
           {isAccepted || isLive || isCompleted ? (
             <View
@@ -774,11 +812,6 @@ export default function DriverTripDetailsScreen() {
               {isAccepted ? (
                 <View style={{ marginTop: 14 }}>
                   <Text style={{ color: "#374151", marginBottom: 12 }}>Start the meter when the rider is aboard and the trip begins.</Text>
-                  <DriverActionButton
-                    compact title={actionBusy ? "Starting..." : "Start trip / Start meter"}
-                    variant="start" loading={actionBusy}
-                    onPress={() => void performRideAction("start-route")}
-                  />
                 </View>
               ) : null}
 
@@ -805,7 +838,10 @@ export default function DriverTripDetailsScreen() {
             </View>
           ) : null}
 
-          <DetailRow label="Pickup" value={currentRide.originCity} />
+          <DetailRow label={actualPickup ? "Booked pickup" : "Pickup"} value={currentRide.originCity} />
+          {actualPickup && <DetailRow label="Actual pickup (meter start)"
+            value={actualPickup.latitude.toFixed(5)+", "+actualPickup.longitude.toFixed(5)+
+              " · "+(actualPickup.yards<301 ? "Over 300" : Math.round(actualPickup.yards))+" yd from booked pickup"} />}
           <DetailRow
             label="Destination"
             value={currentRide.destinationCity}

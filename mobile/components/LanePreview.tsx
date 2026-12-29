@@ -1,40 +1,50 @@
 import { View, useWindowDimensions } from "react-native";
+import Svg, { Path } from "react-native-svg";
 import { Text } from "./DisplaySize";
 
-// Schematic approach lanes, left to right. Never infer vehicle lane from GPS.
-export function LanePreview({lanes,side,large}:{
-  lanes:{selected:boolean}[]; side:number; large:boolean;
+// Perspective schematic only. GPS does not establish the vehicle's lane.
+export function LanePreview({lanes,side,large,label,mapHeight}:{
+  lanes:{selected:boolean}[]; side:number; large:boolean; label:string; mapHeight:number;
 }) {
-  const {width,height}=useWindowDimensions();
-  const wide=large && height>=650;
-  const laneWidth=Math.min(wide ? 44 : 34,Math.floor((width-98)/lanes.length));
-  const length=wide ? 82 : 56;
-  const bend=side*(wide ? 24 : 18);
-  const selected=lanes.flatMap((l,i)=>l.selected ? [i+1] : []);
-  const label=selected.length===lanes.length ? "All lanes" :
-    selected.length===1 && selected[0]===1 ? "Left lane" :
-    selected.length===1 && selected[0]===lanes.length ? "Right lane" :
-    (selected.length===1 ? "Lane " : "Lanes ")+selected.join(", ")+" from left";
-  return <View pointerEvents="none" accessible accessibilityLabel={"Ahead. "+label}
+  const {width}=useWindowDimensions();
+  const n=lanes.length;
+  const h=Math.min(large ? 126 : 94,Math.floor(mapHeight/2)-130);
+  const near=(i:number)=>160+(i-n/2)*Math.min(92,292/n);
+  const far=(i:number)=>160-side*16+(near(i)-160)*0.60;
+  function edge(i:number,branch:number) {
+    const a=near(i), b=far(i), c=b+branch*76;
+    const mid=a*0.33+b*0.67;
+    const controls=(a*0.67+b*0.33)+" 80 "+mid+" 40";
+    return {
+      up:"M"+a+" 120 C"+controls+" "+c+" 0",
+      down:"L"+c+" 0 C"+mid+" 40 "+(a*0.67+b*0.33)+" 80 "+a+" 120 Z"
+    };
+  }
+  const paths=lanes.map(({selected},i)=>{
+    const branch=selected ? side : 0;
+    const left=edge(i,branch).up;
+    const right=edge(i+1,branch);
+    const split=!!side && i>0 && lanes[i-1].selected!==selected;
+    const outer=i===n-1 || (!!side && lanes[i+1].selected!==selected);
+    return {left,right,split,outer,selected,branch};
+  });
+  return <View pointerEvents="none" accessible accessibilityLabel={label}
     style={{position:"absolute",top:68,alignSelf:"center",alignItems:"center",
-      backgroundColor:"#10233e",borderRadius:12,paddingTop:5,paddingHorizontal:31,overflow:"hidden"}}>
-    <Text allowFontScaling={false} style={{fontSize:13,fontWeight:"700",color:"#fff",marginBottom:5}}>Ahead · {label}</Text>
-    <View style={{flexDirection:"row",height:length}}>
-      {lanes.map(({selected:on},i)=>{
-        const shift=on ? bend : 0;
-        const fill=on ? "#86efc5" : "#475569";
-        const half=length/2;
-
-        return <View key={i} style={{width:laneWidth,height:length}}>
-          {[false,true].map(top=><View key={String(top)} style={{position:"absolute",
-            top:top ? 0 : half, height:half,
-            left:top ? shift/2 : 0,width:laneWidth,backgroundColor:fill,
-            transform:[{skewX:(top ? -Math.atan2(shift,half) : 0)+"rad"}],
-            borderLeftWidth:1,borderRightWidth:1,borderColor:"#fff",alignItems:"center"}}>
-            {on && <View style={{width:5,height:"100%",backgroundColor:"#065f46"}}/>}
-          </View>)}
-        </View>;
-      })}
-    </View>
+      width:Math.min(width-24,large ? 360 : 310),backgroundColor:"#10233e",
+      borderRadius:14,overflow:"hidden"}}>
+    <Text maxFontSizeMultiplier={1.15} style={{color:"white",fontSize:16,fontWeight:"700",marginVertical:6}}>
+      {label}
+    </Text>
+    {h>=55 && <Svg width="100%" height={h} viewBox="0 0 320 120" preserveAspectRatio="none">
+      {paths.map((p,i)=><Path key={"road"+i} d={p.left+p.right.down}
+        fill={p.selected ? "#08765d" : "#455266"} />)}
+      {paths.map((p,i)=>p.selected && <Path key={"guide"+i}
+        d={edge(i+0.22,p.branch).up+edge(i+0.78,p.branch).down} fill="#63f2ba" />)}
+      {paths.map((p,i)=><Path key={"line"+i} d={p.left} fill="none" stroke="#ffffff"
+        strokeWidth={i===0 || p.split ? 2.4 : 1.8}
+        strokeDasharray={i===0 || p.split ? undefined : [10,8]} />)}
+      {paths.map((p,i)=>p.outer && <Path key={"edge"+i} d={p.right.up}
+        fill="none" stroke="#ffffff" strokeWidth={2.4} />)}
+    </Svg>}
   </View>;
 }

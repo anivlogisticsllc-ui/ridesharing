@@ -7,6 +7,7 @@ type MapPoint = { latitude: number; longitude: number };
 type Props = {
   navigation?: { heading: number | null; near: boolean; highway: boolean };
   line?: MapPoint[];
+  actualPickup?: MapPoint | null;
   target?: MapPoint | null;
   pickup?: boolean;
   riderOnly?: boolean;
@@ -24,7 +25,7 @@ function MovingMarker({point,person,arrow,neutral}:{arrow?:boolean;neutral?:bool
   </Marker>;
 }
 
-export default function VehicleTrackingMap({ location, height = 280, line, target, pickup, rider, riderOnly, navigation }: Props) {
+export default function VehicleTrackingMap({ actualPickup, location, height = 280, line, target, pickup, rider, riderOnly, navigation }: Props) {
   const map = useRef<MapView | null>(null);
   const [ready, setReady] = useState(false);
   const [paused, pause] = useState(false);
@@ -86,6 +87,8 @@ export default function VehicleTrackingMap({ location, height = 280, line, targe
       onPanDrag={explore} rotateEnabled={!driving}
       onMapReady={() => setReady(true)} showsUserLocation={false} showsCompass>
       {line && line.length > 1 ? <Polyline coordinates={line} strokeColor="#4f46e5" strokeWidth={5} /> : null}
+      {actualPickup && !pickup ? <Marker coordinate={{latitude:actualPickup.latitude,longitude:actualPickup.longitude}}
+        title="Actual pickup" description="Vehicle location at meter start" pinColor="#7c3aed" /> : null}
       {target ? <Marker coordinate={target} title={pickup ? "Pickup" : "Destination"} pinColor={pickup ? "#059669" : "#dc2626"} /> : null}
       {rider ? <MovingMarker point={rider} person /> : null}
       <MovingMarker point={location} neutral={driving} arrow={!paused && heading != null && !riderOnly} person={!!riderOnly} />
@@ -94,7 +97,7 @@ export default function VehicleTrackingMap({ location, height = 280, line, targe
       style={[styles.center, { right: undefined, left: 10, bottom: undefined, top: 10 }]}
       onPress={() => {
         explore();
-        map.current?.fitToCoordinates(line, { edgePadding: { top: 55, bottom: 65, left: 35, right: 35 }, animated: true });
+        map.current?.fitToCoordinates(actualPickup && !pickup ? [actualPickup,...line] : line, { edgePadding: { top: 55, bottom: 65, left: 35, right: 35 }, animated: true });
       }}>
       <Text style={styles.centerText}>Overview</Text>
     </Pressable> : null}

@@ -6,6 +6,7 @@ type MapPoint = { latitude: number; longitude: number };
 type Props = {
   navigation?: { heading: number | null; near: boolean; highway: boolean };
   line?: MapPoint[];
+  actualPickup?: MapPoint | null;
   target?: MapPoint | null;
   pickup?: boolean;
   riderOnly?: boolean;

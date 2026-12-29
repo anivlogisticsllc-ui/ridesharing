@@ -79,7 +79,7 @@ export function cueKey(step: {maneuver:{type:string; instruction:string; locatio
 }
 
 export function speedColor(speed:number, limit:number|null) {
-  return limit == null || speed <= limit ? "#10233e" : speed-limit <= 5 ? "#a34606" : "#b91c1c";
+  return limit == null || speed <= limit ? "#10233e" : speed-limit < 5 ? "#a34606" : "#b91c1c";
 }
 
 export function departure(f:Fix, gap:number, bearing:number) {
@@ -121,4 +121,48 @@ export function splitSide(m:Maneuver, lanes:{selected:boolean}[]) {
   const ordered=side===1 ? lanes.slice().reverse() : lanes;
   const end=ordered.findIndex(l=>!l.selected);
   return end>0 && ordered.slice(end).every(l=>!l.selected) ? side : 0;
+}
+
+// A late ACCEPTED snapshot must never resurrect pickup after a confirmed start.
+export function tripPhase(ride: {
+  rideId:string; status:string; meter?:{rideId:string; running:boolean}|null;
+}, startedId:string) {
+  const running = ride.meter?.rideId===ride.rideId && ride.meter.running;
+  return ride.status==="ACCEPTED" && (running || startedId===ride.rideId)
+    ? "IN_ROUTE" : ride.status;
+}
+
+export function approachLanes(m:Maneuver, raw?:Lane[]) {
+  const lanes=laneGuide(raw);
+  if (!raw || !lanes || lanes.every(l=>l.selected) || m.type==="arrive") return null;
+  const turn=m.modifier?.includes("left") ? "left" : m.modifier?.includes("right") ? "right" : "";
+  if (turn && lanes.some((lane,i)=>{
+    if (!lane.selected) return false;
+    const l=raw[i];
+    const directions=l.valid_indication ? [l.valid_indication] : l.indications ?? [];
+    return directions.length>0 && !directions.some(d=>d.includes(turn));
+  })) return null;
+  const side=splitSide(m,lanes);
+  const indices=lanes.flatMap((l,i)=>l.selected ? [i+1] : []);
+  const n=indices.length;
+  const edge=indices[n-1]===n ? "left" : indices[0]===lanes.length-n+1 ? "right" : "";
+  const label=edge ? (n===1 ? "Use the "+edge+" lane" : "Use the "+edge+" "+n+" lanes") :
+    (n===1 ? "Lane " : "Lanes ")+indices.join(", ")+" from left";
+  return {lanes,side,label};
+}
+
+export type PickupMark = { trip:string; latitude:number; longitude:number; yards:number };
+export function pickupMark(trip:string, originLat:number|undefined, originLng:number|undefined,
+  fix:(Fix & {trip:string})|null, now:number):PickupMark|null {
+  if (!trip || !fix || fix.trip!==trip || originLat==null || originLng==null ||
+      fix.accuracy==null || ![originLat,originLng,fix.latitude,fix.longitude,fix.at,now,fix.accuracy].every(Number.isFinite) ||
+      Math.abs(originLat)>90 || Math.abs(originLng)>180 || Math.abs(fix.latitude)>90 ||
+      Math.abs(fix.longitude)>180 || fix.accuracy<0 || fix.accuracy>25 ||
+      now<fix.at || now-fix.at>6000) return null;
+  const {latitude,longitude}=fix;
+  const a=Math.sin((latitude-originLat)*rad/2)**2 +
+    Math.cos(originLat*rad)*Math.cos(latitude*rad)*Math.sin((longitude-originLng)*rad/2)**2;
+  const meters=2*6371008.8*Math.asin(Math.sqrt(Math.min(1,a)));
+  if (meters<=274.32+1e-8) return null;
+  return {trip,latitude,longitude,yards:meters/0.9144};
 }
