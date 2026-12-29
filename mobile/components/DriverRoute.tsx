@@ -6,7 +6,8 @@ import * as Speech from "expo-speech";
 import { Pressable, View, Platform, useWindowDimensions } from "react-native";
 import { Text } from "./DisplaySize";
 import VehicleTrackingMap from "./VehicleTrackingMap";
-import { course, cueKey, laneGuide, limitMph, mph, type Fix, type Lane, type Limit } from "./navigation";
+import { LanePreview } from "./LanePreview";
+import { departure, isJunction, junctionCue, previewDistance, speedColor, splitSide, course, cueKey, laneGuide, limitMph, mph, type Fix, type Lane, type Limit } from "./navigation";
 import { progress, type Step } from "./routeProgress";
 
 type Point = { latitude: number; longitude: number };
@@ -69,7 +70,7 @@ export default function DriverRoute({ address, rideId, pickup, lat, lng, fix, sh
   const previous = useRef<Fix|null>(null);
   useEffect(()=>{
     const before=previous.current;
-    if (!fix) { previous.current=null; setHeading(null); return; }
+    if (!fix) { previous.current=null; return; }
     setHeading(last=>course(fix,before,last));
     if (!before || fix.at-before.at>=4000 || (fix.heading ?? -1)>=0 && (fix.speed ?? -1)>=0)
       previous.current=fix;
@@ -124,7 +125,8 @@ export default function DriverRoute({ address, rideId, pickup, lat, lng, fix, sh
   const steps = route?.legs[0]?.steps;
   const match = useMemo(() => fix && steps && fix.accuracy != null && fix.accuracy <= 40
     ? progress([fix.longitude, fix.latitude], steps) : null, [fix, steps]);
-  const next = steps && match && match.gap <= 50 ? steps[match.index + 1] : null;
+  const displaced=!!fix && !!match && departure(fix,match.gap,match.bearing);
+  const next = steps && match && !displaced && match.gap <= 50 ? steps[match.index + 1] : null;
 
   // The parent keys this component by trip, phase and target. Cancel on every change.
   useEffect(() => () => {
@@ -138,11 +140,11 @@ export default function DriverRoute({ address, rideId, pickup, lat, lng, fix, sh
     if (now - fix.at > 15000 || fix.at > now + 5000) return;
     if (stamp.current !== fix.at) {
       stamp.current = fix.at;
-      misses.current = match && Number.isFinite(match.gap) && match.gap > 65 ? misses.current + 1 : 0;
+      misses.current = displaced ? misses.current + 1 : 0;
     }
     const forced = retry !== manual.current;
-    const offRoute = misses.current >= 2;
-    const wait = retryDelay.current || (offRoute ? 30000 : 120000);
+    const offRoute = displaced && misses.current >= ((match?.gap ?? 0)>50 ? 2 : 3);
+    const wait = retryDelay.current || (offRoute ? 8000 : 120000);
     if (!forced && now - last.current < wait) return;
     manual.current = retry;
     last.current = now;
@@ -189,7 +191,7 @@ export default function DriverRoute({ address, rideId, pickup, lat, lng, fix, sh
         if (request.current === ctl) { request.current = null; setBusy(false); }
       }
     })();
-  }, [end, fix, match, retry]);
+  }, [end, fix, match, retry, displaced]);
 
   const status = !end ? "Location unavailable. Confirm the address before driving."
     : !token?.startsWith("pk.") ? "Directions unavailable in this build. Use another navigation app."
@@ -199,16 +201,24 @@ export default function DriverRoute({ address, rideId, pickup, lat, lng, fix, sh
     !(Date.parse(i.start_time ?? "") > Date.now()) && !(Date.parse(i.end_time ?? "") <= Date.now()));
   const hazard = incident ? (incident.closed ? "Road closure" : incident.type.replace(/_/g," ")) +
     (incident.description ? " · "+incident.description : "") : "";
-  const trusted = !!fix && !!match && match.gap <= 50 && !busy && !pickup && !phoneActive && !retryDelay.current;
-  const cue = trusted && match ? steps?.[match.index]?.voiceInstructions
+  const junctionStages=useRef(new Map<string,number>());
+  const lastPrompt=useRef(0);
+  const trusted = !!fix && Date.now()-fix.at<=6000 && !!match && !displaced && match.gap <= 50 && !pickup && !phoneActive && !retryDelay.current;
+  const junction=next && isJunction(next.maneuver);
+  const cue = trusted && match && !junction ? steps?.[match.index]?.voiceInstructions
     ?.filter(v => Number.isFinite(v.distanceAlongGeometry) && v.distanceAlongGeometry >= match.ahead &&
-      v.distanceAlongGeometry - match.ahead < 65 && typeof v.announcement === "string")
+      v.distanceAlongGeometry - match.ahead < Math.max(65,(fix?.speed ?? 0)*4) && typeof v.announcement === "string")
     .sort((a,b)=>a.distanceAlongGeometry-b.distanceAlongGeometry)[0]?.announcement : undefined;
   useEffect(() => {
     if (!voice || !trusted) return;
     const now = Date.now();
     if (!fix || now-fix.at>15000) return;
     const phrases:string[]=[];
+    const early=next && match ? junctionCue(next.maneuver,match.ahead,junctionStages.current) : null;
+    if (early && (now-lastPrompt.current>=6000 || !junctionStages.current.has(early.key))) {
+      junctionStages.current.set(early.key,early.stage);
+      phrases.push(early.text);
+    }
     if (cue && match && next && !(match.ahead>25 && /you have arrived/i.test(cue))) {
       const key=cueKey(next,match.ahead);
       if (!spoken.current.has(key) && now-(spoken.current.get("phrase:"+cue) ?? 0)>12000) {
@@ -217,7 +227,8 @@ export default function DriverRoute({ address, rideId, pickup, lat, lng, fix, sh
         phrases.push(cue);
       }
     }
-    if (hazard && now-(spoken.current.get("hazard:"+hazard) ?? 0)>90000) {
+    if (phrases.length) lastPrompt.current=now;
+    if (!phrases.length && now-lastPrompt.current>10000 && hazard && now-(spoken.current.get("hazard:"+hazard) ?? 0)>90000) {
       spoken.current.set("hazard:"+hazard,now);
       phrases.push("Reported on route: "+hazard);
     }
@@ -225,28 +236,31 @@ export default function DriverRoute({ address, rideId, pickup, lat, lng, fix, sh
     Speech.speak(phrases.join(". "), {voice:preferredVoice.current, rate:0.96, language:"en-US",onError:()=>setVoiceError(true)});
   },[voice,trusted,cue,hazard,fix,match,next]);
   useEffect(() => () => { if (voice) void Speech.stop(); },[voice]);
+  useEffect(()=>{
+    if (displaced && voice) void Speech.stop();
+  },[displaced,voice]);
   const summary = fallback ?? (fix && !retryDelay.current ? route : undefined);
   const when = fallback?.updated ?? updated;
   const guided = trusted && next && match;
   const speed=mph(fix,Date.now());
   const highway=(speed ?? 0)>=45;
-  const close=!!next && !!match && match.gap<=15 && speed!=null && (fix?.accuracy ?? Infinity)<=15 && !retryDelay.current;
-  const near=close && !!match && match.ahead<=(highway ? 155 : 105);
-  const lanes=close && match && match.ahead<=(highway ? 650 : 175)
+  const close=!!next && !!match && !displaced && match.gap<=18 && !!fix && Date.now()-fix.at<=6000 && (fix.accuracy ?? Infinity)<=18 && !retryDelay.current;
+  const near=close && !!match && match.ahead<=(junction ? 240 : highway ? 155 : 105);
+  const lanes=!pickup && close && match && next && match.ahead<=previewDistance(next.maneuver,speed)
     ? laneGuide(next?.intersections?.[0]?.lanes) : null;
-  const limit=useMemo(()=>fix && route && speed!=null && match && match.gap<=15 && !retryDelay.current
+  const limit=useMemo(()=>!displaced && fix && route && speed!=null && match && match.gap<=15 && !retryDelay.current
     ? limitMph(fix,route.geometry.coordinates,route.legs[0]?.annotation?.maxspeed) : null,
-    [fix,route,speed,match,message]);
+    [fix,route,speed,match,message,displaced]);
   const distanceLabel = guided ? (guided.ahead < 160 ? Math.round(guided.ahead * 3.28084)+" ft" :
     (guided.ahead / 1609.344).toFixed(1)+" mi") : "";
   const instruction = guided && next ?
     (guided.ahead>25 && next.maneuver.type==="arrive" ? "Continue to destination" : next.maneuver.instruction) :
     phoneActive ? "Phone GPS · Shared view" : status || (!route ? "Checking route…" :
-      !match || match.gap > 50 ? "Checking route position…" : "Route to destination");
+      displaced || !match || match.gap > 50 ? "Checking route position…" : "Route to destination");
 
   // Estimates only. Never send projected distance or time to the fare meter.
   const remaining = guided && steps ? remainingEstimate(steps,guided.index,guided.ahead) : null;
-  const estimate = remaining ?? summary;
+  const estimate = displaced ? undefined : remaining ?? summary;
   const etaBase = remaining && fix ? fix.at : when;
   const gps = phoneActive ? "Shared view" : !fix ? "Waiting for GPS" :
     fix.accuracy == null || fix.accuracy>40 ? "Low GPS accuracy" : "GPS active";
@@ -283,16 +297,13 @@ export default function DriverRoute({ address, rideId, pickup, lat, lng, fix, sh
         <Text allowFontScaling={false} style={{color:"#111827",fontWeight:"800",fontSize:11}}>LIMIT</Text>
         <Text allowFontScaling={false} style={{color:"#111827",fontWeight:"800",fontSize:22}}>{limit}</Text>
       </View>}
-      <View style={{backgroundColor:"#10233e",borderRadius:10,minWidth:56,padding:6,alignItems:"center"}}>
-        <Text allowFontScaling={false} style={{color:"#bfdbfe",fontWeight:"700",fontSize:11}}>MPH</Text>
+      <View style={{backgroundColor:speedColor(speed,limit),borderRadius:10,minWidth:56,padding:6,alignItems:"center"}}>
+        <Text allowFontScaling={false} style={{color:"white",fontWeight:"700",fontSize:11}}>MPH</Text>
         <Text allowFontScaling={false} style={{color:"white",fontWeight:"800",fontSize:22}}>{speed}</Text>
       </View>
     </View>}
-    {Platform.OS!=="web" && lanes && <View pointerEvents="none" style={{position:"absolute",top:75,alignSelf:"center",flexDirection:"row",gap:3,backgroundColor:"#10233e",padding:5,borderRadius:12}}>
-      {lanes.map((lane,i)=><View key={i} style={{width:30,alignItems:"center",borderRadius:7,backgroundColor:lane.selected?"#a7f3d0":"#334155"}}>
-        <Text allowFontScaling={false} style={{fontWeight:"800",fontSize:23,color:lane.selected?"#10233e":"#cbd5e1"}}>{lane.arrow}</Text>
-      </View>)}
-    </View>}
+    {Platform.OS!=="web" && lanes && next && match && <LanePreview lanes={lanes}
+      side={splitSide(next.maneuver,lanes)} large={match.ahead<=(junction ? 805 : 190)} />}
     </View>
     <View style={{ marginTop: 6, backgroundColor: "#eef2ff", borderRadius: 12, padding: 12, gap: 8 }}>
       <Text style={{ fontWeight: "700" }}>{pickup ? "Route to booked pickup" : "Route to destination"}</Text>

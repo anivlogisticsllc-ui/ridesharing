@@ -16,10 +16,10 @@ type Props = {
   height?: number;
 };
 
-function MovingMarker({point,person,arrow}:{arrow?:boolean;point:MapPoint;person:boolean}) {
+function MovingMarker({point,person,arrow,neutral}:{arrow?:boolean;neutral?:boolean;point:MapPoint;person:boolean}) {
   return <Marker coordinate={point} anchor={{x:0.5,y:0.5}} title={person?"Rider GPS":"Vehicle"} zIndex={5}>
     <View collapsable={false} style={{borderWidth:3,borderColor:person?"#d97706":"#2563eb",backgroundColor:"white",width:42,height:42,borderRadius:21,alignItems:"center",justifyContent:"center"}}>
-      <Text allowFontScaling={false} style={{fontSize:23,color:"#1d4ed8"}}>{arrow?"▲":person?"🚶":"🚙"}</Text>
+      <Text allowFontScaling={false} style={{fontSize:23,color:"#1d4ed8"}}>{arrow?"▲":person?"🚶":neutral?"●":"🚙"}</Text>
     </View>
   </Marker>;
 }
@@ -88,7 +88,7 @@ export default function VehicleTrackingMap({ location, height = 280, line, targe
       {line && line.length > 1 ? <Polyline coordinates={line} strokeColor="#4f46e5" strokeWidth={5} /> : null}
       {target ? <Marker coordinate={target} title={pickup ? "Pickup" : "Destination"} pinColor={pickup ? "#059669" : "#dc2626"} /> : null}
       {rider ? <MovingMarker point={rider} person /> : null}
-      <MovingMarker point={location} arrow={!paused && heading != null && !riderOnly} person={!!riderOnly} />
+      <MovingMarker point={location} neutral={driving} arrow={!paused && heading != null && !riderOnly} person={!!riderOnly} />
     </MapView>
     {line?.length ? <Pressable accessibilityRole="button" accessibilityLabel="Show full route"
       style={[styles.center, { right: undefined, left: 10, bottom: undefined, top: 10 }]}

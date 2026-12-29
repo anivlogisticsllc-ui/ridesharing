@@ -4,7 +4,7 @@ import { stopBackground } from "../../../services/vehicleBackground";
 import { ScreenButton } from "../../../components/ScreenButton";
 //mobile/app/driver/trip/[rideId].tsx
 
-import { SafeAreaView } from "react-native-safe-area-context";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useEffect, useRef, useState } from "react";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { ActivityIndicator, Platform, Pressable, ScrollView, View } from "react-native";
@@ -147,6 +147,9 @@ export default function DriverTripDetailsScreen() {
   const params = useLocalSearchParams<{ rideId?: string; welcome?: string; conversationId?: string; prefill?: string }>();
   const rideId = typeof params.rideId === "string" ? params.rideId : "";
 
+  const insets=useSafeAreaInsets();
+  const meterHeader=useRef<View>(null);
+  const [headerY,setHeaderY]=useState(0);
   const [chatOpen, setChatOpen] = useState(false);
   const [chatConversationId, setChatConversationId] = useState<string | null>(null);
   const [chatPrefill, setChatPrefill] = useState("");
@@ -480,7 +483,10 @@ export default function DriverTripDetailsScreen() {
     {isLive && sharing && Platform.OS !== "web" && <MeterAwake />}
     {!isLive && <DriverMenu />}
     <DriverBookingChatModal visible={chatOpen} conversationId={chatConversationId} prefill={chatPrefill} onClose={closeChat} />
-    {isLive && <SafeAreaView edges={["top"]} style={{backgroundColor:"#10233e",paddingHorizontal:12,paddingVertical:8,gap:6}}>
+    {isLive && <View ref={meterHeader} collapsable={false}
+      onLayout={()=>meterHeader.current?.measureInWindow((_x,y)=>setHeaderY(Math.max(0,y)))}
+      style={{backgroundColor:"#10233e",paddingHorizontal:12,paddingBottom:8,
+        paddingTop:8+Math.max(0,insets.top-headerY),gap:6}}>
       <View style={{flexDirection:"row",alignItems:"center",gap:10}}>
         <View style={{flex:1}}>
           <Text maxFontSizeMultiplier={1.4} style={{color:"#a7f3d0",fontWeight:"700",fontSize:12}}>
@@ -507,7 +513,7 @@ export default function DriverTripDetailsScreen() {
         </View>
       </>}
       {actionError && <Text accessibilityLiveRegion="polite" style={{color:"#fecaca"}}>{actionError}</Text>}
-    </SafeAreaView>}
+    </View>}
     <ScrollView ref={tripScroll}
       style={{ flex: 1, backgroundColor: "#f9fafb" }}
       contentContainerStyle={{

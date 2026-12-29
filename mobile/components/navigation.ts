@@ -77,3 +77,48 @@ export function cueKey(step: {maneuver:{type:string; instruction:string; locatio
   const stage=ahead>2000 ? "cruise" : ahead>650 ? "prepare" : ahead>120 ? "approach" : "now";
   return [place,m.type,m.modifier,stage].join("|");
 }
+
+export function speedColor(speed:number, limit:number|null) {
+  return limit == null || speed <= limit ? "#10233e" : speed-limit <= 5 ? "#a34606" : "#b91c1c";
+}
+
+export function departure(f:Fix, gap:number, bearing:number) {
+  if (!Number.isFinite(gap) || f.accuracy == null || f.accuracy < 0 || f.accuracy > 40) return false;
+  if (f.accuracy > 20) return gap > Math.max(65,2*f.accuracy);
+  const diverging = (f.speed ?? 0) >= 5 && f.heading != null && f.heading >= 0 &&
+    f.heading < 360 && Math.cos((bearing-f.heading)*rad) < 0.34;
+  return gap > Math.max(16, 1.6*f.accuracy) || (diverging && gap > Math.max(10,f.accuracy));
+}
+
+type Maneuver = { type:string; instruction:string; modifier?:string; location?:XY };
+export function isJunction(m:Maneuver) {
+  return ["off ramp","on ramp","fork"].includes(m.type) || /\b(?:exit|ramp)\b/i.test(m.instruction);
+}
+
+export function previewDistance(m:Maneuver, speed:number|null) {
+  return isJunction(m) ? 1610 : (speed ?? 0)>=45 ? 800 : 350;
+}
+
+// Use remaining route distance rather than a narrow GPS crossing window.
+// Speak only the current stage, even if we missed an earlier one.
+export function junctionCue(m:Maneuver, meters:number, stages:Map<string,number>) {
+  if (!isJunction(m) || !(meters>=0 && meters<=1610)) return null;
+  const stage=meters>805 ? 1 : meters>320 ? 2 : 3;
+  const distance=meters>=250 ? (meters/1609.344).toFixed(1).replace(/^1\.0$/,"one") :
+    String(Math.max(50,Math.round(meters*3.28084/50)*50));
+  const units=meters<250 ? "feet" : distance==="one" ? "mile" : "miles";
+  const prefix=meters<40 ? "" : "In "+distance+" "+units+", ";
+  const key=cueKey({maneuver:m},0);
+  if (stage <= (stages.get(key) ?? 0)) return null;
+  const short=m.instruction.split(/ toward | towards /i)[0];
+  return {stage,key,text:prefix+(stage===1 || !short.match(/\bexit\s+\d/i) ? m.instruction : short)};
+}
+
+// Fan out only when the recommended lanes form an outside group on the indicated side.
+export function splitSide(m:Maneuver, lanes:{selected:boolean}[]) {
+  if (!isJunction(m) || lanes.every(l=>l.selected)) return 0;
+  const side=m.modifier?.includes("right") ? 1 : m.modifier?.includes("left") ? -1 : 0;
+  const ordered=side===1 ? lanes.slice().reverse() : lanes;
+  const end=ordered.findIndex(l=>!l.selected);
+  return end>0 && ordered.slice(end).every(l=>!l.selected) ? side : 0;
+}
