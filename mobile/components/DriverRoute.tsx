@@ -7,7 +7,7 @@ import { Pressable, View, Platform, useWindowDimensions } from "react-native";
 import { Text } from "./DisplaySize";
 import VehicleTrackingMap from "./VehicleTrackingMap";
 import { LanePreview } from "./LanePreview";
-import { departure, isJunction, junctionCue, previewDistance, speedColor, approachLanes, course, cueKey, limitMph, mph, type Fix, type Lane, type Limit } from "./navigation";
+import { departure, isJunction, maneuverCue, earlierRights, rightChoice, rampText, previewDistance, speedColor, approachLanes, course, limitMph, mph, type Fix, type Crossing, type Limit } from "./navigation";
 import { progress, type Step } from "./routeProgress";
 
 type Point = { latitude: number; longitude: number };
@@ -16,7 +16,7 @@ type Incident = {type:string; description?:string; closed?:boolean; start_time?:
 type Route = {
   distance: number; duration: number;
   geometry: { coordinates: [number, number][] };
-  legs: { annotation?: { maxspeed?: Limit[] }; steps: (Step & { intersections?: {lanes?:Lane[]}[]; distance?:number; duration?:number; voiceInstructions?: {distanceAlongGeometry:number; announcement:string}[] })[]; incidents?:Incident[] }[];
+  legs: { annotation?: { maxspeed?: Limit[] }; steps: (Step & { intersections?: Crossing[]; distance?:number; duration?:number })[]; incidents?:Incident[] }[];
 };
 const token = process.env.EXPO_PUBLIC_MAPBOX_ACCESS_TOKEN?.trim();
 function valid(r: Route) {
@@ -157,7 +157,7 @@ export default function DriverRoute({ actualPickup, address, rideId, pickup, lat
     setMessage(offRoute ? "Off route. Recalculating…" : "Checking traffic…");
     const url = "https://api.mapbox.com/directions/v5/mapbox/driving-traffic/" +
       fix.longitude + "," + fix.latitude + ";" + end.longitude + "," + end.latitude +
-      "?alternatives=true&steps=true&voice_instructions=true&voice_units=imperial&language=en&geometries=geojson&overview=full&access_token=" + encodeURIComponent(token);
+      "?alternatives=true&steps=true&language=en&geometries=geojson&overview=full&access_token=" + encodeURIComponent(token);
     void (async () => {
       try {
         let res = await fetch(url + "&annotations=maxspeed", { signal: ctl.signal });
@@ -202,31 +202,26 @@ export default function DriverRoute({ actualPickup, address, rideId, pickup, lat
     !(Date.parse(i.start_time ?? "") > Date.now()) && !(Date.parse(i.end_time ?? "") <= Date.now()));
   const hazard = incident ? (incident.closed ? "Road closure" : incident.type.replace(/_/g," ")) +
     (incident.description ? " · "+incident.description : "") : "";
-  const junctionStages=useRef(new Map<string,number>());
+
   const lastPrompt=useRef(0);
   const trusted = !!fix && Date.now()-fix.at<=6000 && !!match && !displaced && match.gap <= 50 && !phoneActive && !retryDelay.current;
   const junction=next && isJunction(next.maneuver);
-  const cue = trusted && match && !junction ? steps?.[match.index]?.voiceInstructions
-    ?.filter(v => Number.isFinite(v.distanceAlongGeometry) && v.distanceAlongGeometry >= match.ahead &&
-      v.distanceAlongGeometry - match.ahead < Math.max(65,(fix?.speed ?? 0)*4) && typeof v.announcement === "string")
-    .sort((a,b)=>a.distanceAlongGeometry-b.distanceAlongGeometry)[0]?.announcement : undefined;
+  const speed=mph(fix,Date.now());
+  const approach=steps && match ? steps[match.index] : undefined;
+  const rights=useMemo(()=>next ? earlierRights(approach,next.maneuver) : [],[approach,next]);
+  const choiceAhead=match ? rightChoice(rights,match.ahead) : "normal";
+  const second=choiceAhead==="second";
+  const waitingForSplit=choiceAhead==="pending" && rights.some(r=>r.split && match && match.ahead>r.meters+22);
   useEffect(() => {
     if (!voice || !trusted) return;
     const now = Date.now();
     if (!fix || now-fix.at>15000) return;
     const phrases:string[]=[];
-    const early=next && match ? junctionCue(next.maneuver,match.ahead,junctionStages.current) : null;
-    if (early && (now-lastPrompt.current>=6000 || !junctionStages.current.has(early.key))) {
-      junctionStages.current.set(early.key,early.stage);
-      phrases.push(early.text);
-    }
-    if (cue && match && next && !(match.ahead>25 && /you have arrived/i.test(cue))) {
-      const key=cueKey(next,match.ahead);
-      if (!spoken.current.has(key) && now-(spoken.current.get("phrase:"+cue) ?? 0)>12000) {
-        spoken.current.set("phrase:"+cue,now);
-        spoken.current.set(key,now);
-        phrases.push(pickup ? cue.replace(/your destination/gi,"your pickup") : cue);
-      }
+    const cue=next && match && !waitingForSplit
+      ? maneuverCue(next.maneuver,match.ahead,speed,second,spoken.current,pickup) : null;
+    if (cue) {
+      spoken.current.set(cue.key,now);
+      phrases.push(cue.text);
     }
     if (phrases.length) lastPrompt.current=now;
     if (!phrases.length && now-lastPrompt.current>10000 && hazard && now-(spoken.current.get("hazard:"+hazard) ?? 0)>90000) {
@@ -235,7 +230,7 @@ export default function DriverRoute({ actualPickup, address, rideId, pickup, lat
     }
     if (!phrases.length) return;
     Speech.speak(phrases.join(". "), {voice:preferredVoice.current, rate:0.96, language:"en-US",onError:()=>setVoiceError(true)});
-  },[voice,trusted,cue,hazard,fix,match,next]);
+  },[voice,trusted,hazard,fix,match,next,speed,second,pickup,waitingForSplit]);
   useEffect(() => () => { if (voice) void Speech.stop(); },[voice]);
   useEffect(()=>{
     if (displaced && voice) void Speech.stop();
@@ -243,11 +238,11 @@ export default function DriverRoute({ actualPickup, address, rideId, pickup, lat
   const summary = fallback ?? (fix && !retryDelay.current ? route : undefined);
   const when = fallback?.updated ?? updated;
   const guided = trusted && next && match;
-  const speed=mph(fix,Date.now());
+
   const highway=(speed ?? 0)>=45;
   const close=!!next && !!match && !displaced && match.gap<=18 && !!fix && Date.now()-fix.at<=6000 && (fix.accuracy ?? Infinity)<=18 && !retryDelay.current;
   const near=close && !!match && match.ahead<=(junction ? 240 : highway ? 155 : 105);
-  const preview=close && match && next && match.ahead<=previewDistance(next.maneuver,speed)
+  const preview=close && match && next && choiceAhead==="normal" && match.ahead<=previewDistance(next.maneuver,speed)
     ? approachLanes(next.maneuver,next?.intersections?.[0]?.lanes) : null;
   const limit=useMemo(()=>!displaced && fix && route && speed!=null && match && match.gap<=15 && !retryDelay.current
     ? limitMph(fix,route.geometry.coordinates,route.legs[0]?.annotation?.maxspeed) : null,
@@ -255,7 +250,7 @@ export default function DriverRoute({ actualPickup, address, rideId, pickup, lat
   const distanceLabel = guided ? (guided.ahead < 160 ? Math.round(guided.ahead * 3.28084)+" ft" :
     (guided.ahead / 1609.344).toFixed(1)+" mi") : "";
   const instruction = guided && next ?
-    (next.maneuver.type!=="arrive" ? next.maneuver.instruction :
+    (next.maneuver.type!=="arrive" ? rampText(next.maneuver,second && guided.ahead<=966) :
       guided.ahead>25 ? (pickup ? "Continue to pickup" : "Continue to destination") :
       pickup ? next.maneuver.instruction.replace(/your destination/i,"Your pickup") : next.maneuver.instruction) :
     phoneActive ? "Phone GPS · Shared view" : status || (!route ? "Checking route…" :
@@ -306,6 +301,9 @@ export default function DriverRoute({ actualPickup, address, rideId, pickup, lat
         <Text allowFontScaling={false} style={{color:"white",fontWeight:"800",fontSize:22}}>{speed}</Text>
       </View>
     </View>}
+    {Platform.OS!=="web" && close && second && next && match &&
+      match.ahead<=previewDistance(next.maneuver,speed,true) &&
+      <LanePreview secondRight lanes={[]} side={1} label="Take the second right" mapHeight={mapHeight} large />}
     {Platform.OS!=="web" && preview && match && <LanePreview {...preview}
       mapHeight={mapHeight} large={match.ahead<=(junction ? 805 : 190)} />}
     </View>

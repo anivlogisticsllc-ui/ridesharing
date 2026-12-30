@@ -3,7 +3,8 @@ import Svg, { Path } from "react-native-svg";
 import { Text } from "./DisplaySize";
 
 // Perspective schematic only. GPS does not establish the vehicle's lane.
-export function LanePreview({lanes,side,large,label,mapHeight}:{
+export function LanePreview({lanes,side,large,label,mapHeight,secondRight}:{
+  secondRight?:boolean;
   lanes:{selected:boolean}[]; side:number; large:boolean; label:string; mapHeight:number;
 }) {
   const {width}=useWindowDimensions();
@@ -36,6 +37,13 @@ export function LanePreview({lanes,side,large,label,mapHeight}:{
       {label}
     </Text>
     {h>=55 && <Svg width="100%" height={h} viewBox="0 0 320 120" preserveAspectRatio="none">
+      {secondRight && <Path d="M110 122 V0 M110 91 C187 91 188 75 282 75"
+        fill="none" stroke="#a1aec1" strokeWidth={29} />}
+      {secondRight && <Path d="M110 122 V55 Q110 23 152 23 H252"
+        fill="none" stroke="#08765d" strokeWidth={30} />}
+      {secondRight && <Path d="M110 122 V55 Q110 23 152 23 H252"
+        fill="none" stroke="#63f2ba" strokeWidth={15} />}
+      {secondRight && <Path d="M243 3 L283 23 L243 43 Z" fill="#63f2ba" />}
       {paths.map((p,i)=><Path key={"road"+i} d={p.left+p.right.down}
         fill={p.selected ? "#08765d" : "#455266"} />)}
       {paths.map((p,i)=>p.selected && <Path key={"guide"+i}

@@ -5,7 +5,7 @@ const api = {};
 new Function('exports',ts.transpileModule(source,{compilerOptions:{
   module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020
 }}).outputText)(api);
-const {course, mph, limitMph, laneGuide, cueKey} = api;
+const {course, mph, limitMph, laneGuide} = api;
 const f={at:1000,latitude:37,longitude:-122,accuracy:5,speed:20,heading:270};
 assert.equal(course(f,null,null),270);
 assert.equal(course({...f,speed:0},null,40),40);
@@ -25,27 +25,52 @@ assert.equal(laneGuide(),null);
 assert.equal(laneGuide([{valid:false},{valid:false}]),null);
 const lanes=laneGuide([{valid:true},{valid:true,active:true,valid_indication:'right'}]);
 assert.deepEqual(lanes,[{selected:false,arrow:'·'},{selected:true,arrow:'→'}]);
-const step={maneuver:{type:'off ramp',location:[-122,37],modifier:'left'}};
-assert.equal(cueKey(step,21400),cueKey(step,14300));
-assert.notEqual(cueKey(step,14300),cueKey(step,1500));
-assert.notEqual(cueKey(step,400),cueKey(step,45));
-console.log("PASS course, speed, limits, lanes and maneuver keys");
-
-const {junctionCue,previewDistance,splitSide,speedColor,departure}=api;
+const {maneuverCue,previewDistance,splitSide,speedColor,departure,earlierRights,rightChoice}=api;
 const exit={type:'off ramp',instruction:'Take exit 44 toward Avalon Drive.',modifier:'slight right',location:[-122,37]};
-const stages=new Map();
-const prompts=[];
-for (const distance of [3100,1670,1490,1410,900,731,810,710,241,340,100,0]) {
-  const cue=junctionCue({...exit},distance,stages);
-  if (!cue) continue;
-  stages.set(cue.key,cue.stage);
-  prompts.push(cue.stage);
+const entrance={...exit,type:"on ramp",instruction:"Take the CA 92 West ramp toward I 280/Half Moon Bay."};
+const city={type:"turn",instruction:"Turn right onto Main Street.",modifier:"right",location:[-122,37]};
+const heard=new Map();
+function replay(m,distances,speed,rights=[]) {
+  const prompts=[];
+  for (const distance of distances) {
+    const cue=maneuverCue({...m},distance,speed,rightChoice(rights,distance)==="second",heard,false);
+    if (!cue) continue;
+    heard.set(cue.key,1);
+    prompts.push([distance,cue.text]);
+  }
+  return prompts;
 }
-assert.deepEqual(prompts,[1,2,3]);
-assert.equal(junctionCue(exit,240,new Map()).stage,3);
-assert.equal(junctionCue({...exit,type:'turn',instruction:'Turn right.'},120,new Map()),null);
-assert.equal(previewDistance(exit,20),1610);
-assert.equal(previewDistance({type:'turn',instruction:'Turn right.'},20),350);
+assert.deepEqual(replay(exit,[3100,1610,900,805,830,710,241,340,100,0],65),[[805,"In 0.5 miles, Take exit 44 toward Avalon Drive."]]);
+assert.equal(maneuverCue({...exit,instruction:"Take exit 44 toward Avalon Dr."},50,60,false,heard,false),null);
+assert.ok(maneuverCue({...exit,modifier:"left"},50,60,false,heard,false));
+assert.equal(replay(city,[300,160,150,90,40,0],25).length,1);
+assert.ok(maneuverCue({...city,location:[-122,37.01]},80,25,false,heard,false));
+assert.equal(previewDistance(entrance,40),483);
+assert.equal(previewDistance(exit,65),805);
+assert.equal(previewDistance(exit,75,true),966);
+assert.equal(previewDistance(city,20),152.4);
+const arrive={type:"arrive",instruction:"Your destination is on the right."};
+assert.equal(maneuverCue(arrive,26,5,false,heard,true),null);
+assert.match(maneuverCue(arrive,20,5,false,heard,true).text,/pickup/i);
+console.log("PASS one prompt across distance changes and refreshes, new turns, timing and arrival");
+
+// Synthetic approach, not a captured Mapbox response.
+const points=[[-122,37],[-122,37.004],[-122,37.006]];
+const skip={location:points[1],bearings:[0,27,180],entry:[true,true,false],in:2,out:0};
+const example=(node)=>earlierRights({geometry:{coordinates:points},intersections:[{},node]},entrance);
+const rights=example(skip);
+assert.equal(rightChoice(rights,480),"second");
+assert.equal(rightChoice(rights,225),"pending");
+assert.equal(rightChoice(rights,195),"normal");
+assert.deepEqual(replay(entrance,[1127,650,610,480,400,225,195,70],40,rights),
+  [[610,"Take the second right onto CA 92 West toward I 280/Half Moon Bay."]]);
+assert.deepEqual(example({...skip,entry:[true,false,false]}),[]);
+assert.deepEqual(example({...skip,bearings:[0,330,180]}),[]);
+assert.equal(rightChoice(example({...skip,bearings:[0,90,180]}),480),"pending");
+assert.equal(rightChoice([...rights,...rights],480),"pending");
+assert.deepEqual(example({}),[]);
+assert.equal(rightChoice([],480),"normal");
+console.log("PASS successive right branches, passed turn, restricted and uncertain alternatives");
 const group=laneGuide([{valid:false},{valid:true},{valid:true}]);
 assert.equal(splitSide(exit,group),1);
 assert.equal(splitSide({...exit,modifier:'left'},group),0);
@@ -70,7 +95,7 @@ assert.equal(departure({...f,accuracy:19},match.gap,match.bearing),false);
 assert.equal(departure(f,12,270),false);
 assert.equal(departure(f,12,90),true);
 assert.equal(departure({...f,speed:0},12,90),false);
-console.log("PASS early junction prompts, lane splits, speed colors and parallel road checks");
+console.log("PASS lane splits, speed colors and parallel road checks");
 
 const {tripPhase,approachLanes}=api;
 const accepted={rideId:"abc",status:"ACCEPTED"};

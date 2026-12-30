@@ -71,11 +71,10 @@ export function laneGuide(lanes?: Lane[]) {
   return result.some(l=>l.selected) ? result : null;
 }
 
-export function cueKey(step: {maneuver:{type:string; instruction:string; location?:XY; modifier?:string}}, ahead:number) {
+export function cueKey(step:{maneuver:Maneuver}) {
   const m=step.maneuver;
-  const place=m.location?.map(n=>n.toFixed(4)).join(",") ?? m.instruction;
-  const stage=ahead>2000 ? "cruise" : ahead>650 ? "prepare" : ahead>120 ? "approach" : "now";
-  return [place,m.type,m.modifier,stage].join("|");
+  const place=m.location?.map(n=>n.toFixed(5)).join(",") ?? m.instruction;
+  return [place,m.type,m.modifier,m.instruction.split(/ towards? /i)[0]].join("|");
 }
 
 export function speedColor(speed:number, limit:number|null) {
@@ -95,23 +94,89 @@ export function isJunction(m:Maneuver) {
   return ["off ramp","on ramp","fork"].includes(m.type) || /\b(?:exit|ramp)\b/i.test(m.instruction);
 }
 
-export function previewDistance(m:Maneuver, speed:number|null) {
-  return isJunction(m) ? 1610 : (speed ?? 0)>=45 ? 800 : 350;
+export function previewDistance(m:Maneuver, speed:number|null, complex=false) {
+  if (m.type==="arrive") return 25;
+  if (!isJunction(m)) return (speed ?? 0)>=45 ? 240 : 152.4;
+  const entrance=m.type==="on ramp" || (m.type!=="off ramp" && /\bramp\b/i.test(m.instruction) && !/\bexit\b/i.test(m.instruction));
+  const nominal=entrance ? 483 : 805;
+  const lead=speed==null ? nominal : Math.round(speed*0.44704*(entrance ? 27 : 30));
+  // Give a pair of branches extra lead time before the first split.
+  if (complex) return Math.min(966,Math.max(640,lead));
+  return Math.min(nominal, Math.max(entrance ? 320 : 480, lead));
 }
 
-// Use remaining route distance rather than a narrow GPS crossing window.
-// Speak only the current stage, even if we missed an earlier one.
-export function junctionCue(m:Maneuver, meters:number, stages:Map<string,number>) {
-  if (!isJunction(m) || !(meters>=0 && meters<=1610)) return null;
-  const stage=meters>805 ? 1 : meters>320 ? 2 : 3;
-  const distance=meters>=250 ? (meters/1609.344).toFixed(1).replace(/^1\.0$/,"one") :
-    String(Math.max(50,Math.round(meters*3.28084/50)*50));
-  const units=meters<250 ? "feet" : distance==="one" ? "mile" : "miles";
-  const prefix=meters<40 ? "" : "In "+distance+" "+units+", ";
-  const key=cueKey({maneuver:m},0);
-  if (stage <= (stages.get(key) ?? 0)) return null;
-  const short=m.instruction.split(/ toward | towards /i)[0];
-  return {stage,key,text:prefix+(stage===1 || !short.match(/\bexit\s+\d/i) ? m.instruction : short)};
+export type Crossing = {
+  location?:XY; bearings?:number[]; entry?:boolean[]; in?:number; out?:number; lanes?:Lane[];
+};
+type Approach = {geometry:{coordinates:XY[]}; intersections?:Crossing[]};
+const deltaAngle=(a:number,b:number)=>(a-b+540)%360-180;
+
+// Walk the approach backwards along the same geometry used by progress().
+// Do not assign a road name to an unused branch from bearing data.
+export function earlierRights(step:Approach|undefined,m:Maneuver) {
+  const result:{meters:number; split:boolean}[]=[];
+  if (!step || !isJunction(m) || !m.modifier?.includes("right")) return result;
+  const points=step.geometry?.coordinates, nodes=step.intersections;
+  if (!Array.isArray(points) || !Array.isArray(nodes) || !points.length || !points[points.length-1]) return result;
+  const scale=111320*Math.cos(points[points.length-1][1]*rad);
+  const offsets=new Map<string,number>();
+  let distance=0;
+  for (let i=points.length-1;i>0;i--) {
+    const a=points[i], b=points[i-1];
+    if (!a || !b) return [];
+    distance+=Math.hypot((a[0]-b[0])*scale,(a[1]-b[1])*111320);
+
+    if (offsets.has(b.join())) return [];
+    offsets.set(b.join(),distance);
+  }
+  for (const node of nodes.slice(1)) {
+    const meters=offsets.get(node?.location?.join() ?? "");
+    if (meters==null) return [];
+    if (meters<12 || meters>1050) continue;
+    const {bearings:b,entry,in:from,out:to}=node;
+    if (!Array.isArray(b) || !Array.isArray(entry) || from==null || to==null || from===to ||
+        !entry[to] || b.length!==entry.length || !b.every(Number.isFinite) ||
+        !Number.isFinite(b[from]) || !Number.isFinite(b[to])) return [];
+    const inbound=(b[from]+180)%360;
+    for (let i=0;i<b.length;i++) {
+      if (i===to || i===from || !entry[i]) continue;
+      const angle=deltaAngle(b[i],inbound);
+      const separation=deltaAngle(b[i],b[to]);
+      if (angle<5 || angle>130 || separation<5) continue;
+      const signedLane=node.lanes?.some(l=>l.valid===false && l.indications?.some(d=>d.includes("right")));
+      const split=meters>=60 && meters<=500 && Math.abs(deltaAngle(b[to],inbound))<=30 &&
+        (angle<=55 || !!signedLane) && b.length===3;
+      result.push({meters,split});
+    }
+  }
+  return result;
+}
+
+export function rightChoice(rights:ReturnType<typeof earlierRights>,ahead:number) {
+  const pending=rights.filter(r=>r.meters<=ahead+18);
+  if (!pending.length) return "normal";
+  if (pending.length===1 && pending[0].split && ahead-pending[0].meters>22) return "second";
+  return "pending";
+}
+
+export function rampText(m:Maneuver, second:boolean) {
+  if (!second) return m.instruction;
+  const target=m.instruction.match(/^Take (?:the )?(.+?) ramp\b(.*)$/i);
+  return target ? "Take the second right onto "+target[1]+target[2] :
+    "Take the second right. "+m.instruction;
+}
+
+// Distance, route refresh timestamps and changing display text are not maneuver identities.
+export function maneuverCue(m:Maneuver, ahead:number, speed:number|null, second:boolean,
+  spoken:Map<string,number>, pickup:boolean) {
+  if (!(ahead>=0 && ahead<=previewDistance(m,speed,second))) return null;
+  const key=cueKey({maneuver:m});
+  if (spoken.has(key)) return null;
+  const feet=Math.max(50,Math.round(ahead*3.28084/50)*50);
+  const distance=ahead<250 ? feet+" feet" : (ahead/1609.344).toFixed(1)+" miles";
+  const prefix=ahead<40 || second ? "" : "In "+distance+", ";
+  const instruction=rampText(m,second);
+  return {key,text:prefix+(pickup ? instruction.replace(/your destination/gi,"your pickup") : instruction)};
 }
 
 // Fan out only when the recommended lanes form an outside group on the indicated side.
