@@ -106,7 +106,7 @@ export function previewDistance(m:Maneuver, speed:number|null, complex=false) {
 }
 
 export type Crossing = {
-  location?:XY; bearings?:number[]; entry?:boolean[]; in?:number; out?:number; lanes?:Lane[];
+  geometry_index?:number; location?:XY; bearings?:number[]; entry?:boolean[]; in?:number; out?:number; lanes?:Lane[];
 };
 type Approach = {geometry:{coordinates:XY[]}; intersections?:Crossing[]};
 const deltaAngle=(a:number,b:number)=>(a-b+540)%360-180;
@@ -120,17 +120,23 @@ export function earlierRights(step:Approach|undefined,m:Maneuver) {
   if (!Array.isArray(points) || !Array.isArray(nodes) || !points.length || !points[points.length-1]) return result;
   const scale=111320*Math.cos(points[points.length-1][1]*rad);
   const offsets=new Map<string,number>();
+  const ambiguous=new Set<string>();
   let distance=0;
   for (let i=points.length-1;i>0;i--) {
     const a=points[i], b=points[i-1];
     if (!a || !b) return [];
     distance+=Math.hypot((a[0]-b[0])*scale,(a[1]-b[1])*111320);
 
-    if (offsets.has(b.join())) return [];
+    if (offsets.has(b.join())) ambiguous.add(b.join());
     offsets.set(b.join(),distance);
   }
   for (const node of nodes.slice(1)) {
-    const meters=offsets.get(node?.location?.join() ?? "");
+    if (!node) return [];
+    const base=nodes[0]?.geometry_index;
+    const index=base!=null && node.geometry_index!=null ? node.geometry_index-base : -1;
+    const point=node.location ?? (base!=null && base>=0 && Number.isInteger(index) && index>0 ? points[index] : undefined);
+    if (!point || ambiguous.has(point.join())) return [];
+    const meters=offsets.get(point.join());
     if (meters==null) return [];
     if (meters<12 || meters>1050) continue;
     const {bearings:b,entry,in:from,out:to}=node;
@@ -230,4 +236,49 @@ export function pickupMark(trip:string, originLat:number|undefined, originLng:nu
   const meters=2*6371008.8*Math.asin(Math.sqrt(Math.min(1,a)));
   if (meters<=274.32+1e-8) return null;
   return {trip,latitude,longitude,yards:meters/0.9144};
+}
+
+// Junction arms and approach lanes describe different things.
+// Sort legal forward choices left to right relative to the incoming road.
+export function junctionArms(node?:Crossing) {
+  if (!node) return null;
+  const {bearings:b,entry,in:from,out:to}=node;
+  if (!Array.isArray(b) || !Array.isArray(entry) || b.length!==entry.length ||
+      from==null || to==null || from===to || !entry[to] || b[from]==null ||
+      !b.every(v=>Number.isFinite(v) && v>=0 && v<=360) ||
+      !entry.every(v=>typeof v==="boolean")) return null;
+  const arms=b.map((v,i)=>({angle:deltaAngle(v,(b[from]+180)%360),selected:i===to,i}))
+    .filter(a=>a.i!==from && entry[a.i] && Math.abs(a.angle)<=130)
+    .sort((a,b)=>a.angle-b.angle);
+  if (arms.filter(a=>Math.abs(a.angle)<=12).length>1 || arms.length<2 || arms.length>4 || !arms.some(a=>a.selected) ||
+      arms.some((a,i)=>i>0 && a.angle-arms[i-1].angle<5)) return null;
+  return arms;
+}
+
+export function junctionTitle(m:Maneuver) {
+  const exit=m.instruction.match(/\bexit\s+(\d+[A-Z]?)(?=\b)/i)?.[1];
+  const road=m.instruction.match(/\b(I|US|CA)[ -]?(\d+[A-Z]?)\b(?:\s+(North|South|East|West)\b)?/i);
+  const route=road ? road[1].toUpperCase()+"-"+road[2]+(road[3] ? " "+road[3] : "") : "";
+  return [exit ? "Exit "+exit : "",route].filter(Boolean).join(" · ") ||
+    (m.type==="fork" ? "Road split" : m.type==="off ramp" ? "Exit" : "Ramp");
+}
+
+export function junctionView(m:Maneuver,node:Crossing|undefined,choice:string) {
+  const title=junctionTitle(m);
+  if (choice==="second") return {title,kind:"second",hint:"Take the second right",arms:null};
+  if (choice==="pending") return {title,kind:"sign",hint:"Follow signs for your route",arms:null};
+  const arms=junctionArms(node);
+  if (!arms) return {title,kind:"sign",hint:"",arms:null};
+  const index=arms.findIndex(a=>a.selected);
+  const angle=arms[index].angle;
+  if ((m.modifier?.includes("right") && angle<0) || (m.modifier?.includes("left") && angle>0))
+    return {title,kind:"sign",hint:"",arms:null};
+  const hint=Math.abs(angle)<=12 ? (m.modifier?.match(/left|right/) ? "" : "Continue straight") : index===0 ? "Left branch" : index===arms.length-1 ? "Right branch" :
+    arms.length===3 ? "Middle branch" : "Branch "+(index+1)+" from left";
+  return {title,kind:"fork",hint,arms};
+}
+
+export function longFollow(m:Maneuver,ahead:number) {
+  return ahead>3218.688 && /^keep (left|right) to stay on /i.test(m.instruction)
+    ? m.instruction.replace(/^keep (left|right) to stay on /i,"Continue on ") : m.instruction;
 }

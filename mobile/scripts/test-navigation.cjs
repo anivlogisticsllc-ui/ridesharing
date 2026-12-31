@@ -134,3 +134,26 @@ for (const bad of [{accuracy:null},{accuracy:26},{at:-5000},{trip:"xyz"},{latitu
   assert.equal(atYards(450,bad),null);
 assert.equal(api.pickupMark("abc",undefined,0,{...f,trip:"abc"},2000),null);
 console.log("PASS actual pickup threshold, trip identity, GPS quality and freshness");
+
+const west={...exit,instruction:"Take exit 357 onto CA 152 West toward Leavesley Road."};
+const east={...exit,instruction:"Take exit 356 onto CA 152 East toward 10th Street."};
+const i5={...entrance,instruction:"Turn right to take the I 5 South/Golden State Freeway ramp."};
+assert.equal(api.junctionTitle(west),"Exit 357 · CA-152 West");
+assert.equal(api.junctionTitle(east),"Exit 356 · CA-152 East");
+assert.equal(api.junctionTitle(i5),"I-5 South");
+const forkNode={bearings:[0,28,68,180],entry:[true,true,true,false],in:3,out:1};
+assert.equal(api.junctionView(i5,forkNode,"normal").hint,"Middle branch");
+assert.equal(api.junctionView(i5,{...forkNode,out:2},"normal").hint,"Right branch");
+assert.equal(api.junctionView(i5,undefined,"normal").kind,"sign");
+assert.equal(api.junctionView(i5,forkNode,"pending").kind,"sign");
+assert.equal(api.junctionView(entrance,undefined,"second").kind,"second");
+assert.equal(api.junctionArms({...forkNode,entry:[true,false,true,false]}),null);
+assert.equal(api.junctionArms({...forkNode,bearings:[0,28,30,180]}),null);
+assert.equal(api.junctionArms({...forkNode,entry:[false,true,true,false]}).length,2);
+const indexed=earlierRights({geometry:{coordinates:points},intersections:[
+  {geometry_index:52},{...skip,location:undefined,geometry_index:53}]},entrance);
+assert.equal(rightChoice(indexed,450),"second");
+const far={type:"fork",instruction:"Keep left to stay on I 5 South/Route 5."};
+assert.equal(api.longFollow(far,291000),"Continue on I 5 South/Route 5.");
+assert.equal(api.longFollow(far,700),far.instruction);
+console.log("PASS independent exit signs, fork arms without lanes, indexed ramps and distant keep-left");

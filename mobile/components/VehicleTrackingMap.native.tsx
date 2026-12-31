@@ -5,7 +5,7 @@ import MapView, { Marker, Polyline } from "react-native-maps";
 
 type MapPoint = { latitude: number; longitude: number };
 type Props = {
-  navigation?: { heading: number | null; near: boolean; highway: boolean };
+  navigation?: { heading: number | null; near: boolean; highway: boolean; junctionPoint?: {latitude:number; longitude:number; meters:number} };
   line?: MapPoint[];
   actualPickup?: MapPoint | null;
   target?: MapPoint | null;
@@ -32,7 +32,8 @@ export default function VehicleTrackingMap({ actualPickup, location, height = 28
   const [revision, refresh] = useState(0);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const driving = !!navigation;
-  const {heading, near, highway} = navigation ?? {};
+  const {heading, near, highway, junctionPoint} = navigation ?? {};
+  const rampDistance=junctionPoint?.meters;
   const latitude = location?.latitude;
   const longitude = location?.longitude;
   const valid = latitude != null && longitude != null &&
@@ -67,14 +68,16 @@ export default function VehicleTrackingMap({ actualPickup, location, height = 28
       return;
     }
     const angle=(heading ?? 0)*Math.PI/180;
-    const lead=heading == null ? 0 : near ? 22 : highway ? 85 : 40;
+    // Retain context past the decision instead of zooming in on the vehicle.
+    const span=rampDistance==null ? 0 : Math.max(400,2.3*rampDistance+230);
+    const lead=heading == null ? 0 : span ? Math.min(span*0.19,280) : near ? 22 : highway ? 85 : 40;
     const centerPoint={
       latitude: latitude+lead*Math.cos(angle)/111320,
       longitude: longitude+lead*Math.sin(angle)/(111320*Math.max(0.1,Math.cos(latitude*Math.PI/180)))
     };
     map.current?.setCamera({center:centerPoint,heading:heading ?? 0,pitch:0,
-      altitude:near ? 330 : highway ? 1150 : 580, zoom:near ? 17.5 : highway ? 15.5 : 16.5});
-  },[ready,valid,latitude,longitude,driving,heading,near,highway,paused,revision,height,!!target]);
+      altitude:span ? span*1.35 : near ? 330 : highway ? 1150 : 580, zoom:span ? 17-Math.log2(span/400) : near ? 17.5 : highway ? 15.5 : 16.5});
+  },[ready,valid,latitude,longitude,driving,heading,near,highway,rampDistance,paused,revision,height,!!target]);
 
   if (!valid || !location) {
     return <View style={[styles.waiting, { height }]}>
@@ -86,6 +89,12 @@ export default function VehicleTrackingMap({ actualPickup, location, height = 28
       initialRegion={{ ...location, latitudeDelta: 0.0036, longitudeDelta: 0.0036 }}
       onPanDrag={explore} rotateEnabled={!driving}
       onMapReady={() => setReady(true)} showsUserLocation={false} showsCompass>
+      {junctionPoint && !paused && rampDistance!=null && rampDistance>55 &&
+        <Marker coordinate={{latitude:junctionPoint.latitude,longitude:junctionPoint.longitude}}
+          anchor={{x:0.5,y:0.5}} title="Upcoming junction">
+          <View collapsable={false} style={{width:19,height:19,borderRadius:10,
+            borderWidth:4,borderColor:"white",backgroundColor:"#4f46e5"}} />
+        </Marker>}
       {line && line.length > 1 ? <Polyline coordinates={line} strokeColor="#4f46e5" strokeWidth={5} /> : null}
       {actualPickup && !pickup ? <Marker coordinate={{latitude:actualPickup.latitude,longitude:actualPickup.longitude}}
         title="Actual pickup" description="Vehicle location at meter start" pinColor="#7c3aed" /> : null}

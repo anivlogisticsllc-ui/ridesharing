@@ -7,7 +7,7 @@ import { Pressable, View, Platform, useWindowDimensions } from "react-native";
 import { Text } from "./DisplaySize";
 import VehicleTrackingMap from "./VehicleTrackingMap";
 import { LanePreview } from "./LanePreview";
-import { departure, isJunction, maneuverCue, earlierRights, rightChoice, rampText, previewDistance, speedColor, approachLanes, course, limitMph, mph, type Fix, type Crossing, type Limit } from "./navigation";
+import { junctionView, longFollow, departure, isJunction, maneuverCue, earlierRights, rightChoice, rampText, previewDistance, speedColor, approachLanes, course, limitMph, mph, type Fix, type Crossing, type Limit } from "./navigation";
 import { progress, type Step } from "./routeProgress";
 
 type Point = { latitude: number; longitude: number };
@@ -244,13 +244,21 @@ export default function DriverRoute({ actualPickup, address, rideId, pickup, lat
   const near=close && !!match && match.ahead<=(junction ? 240 : highway ? 155 : 105);
   const preview=close && match && next && choiceAhead==="normal" && match.ahead<=previewDistance(next.maneuver,speed)
     ? approachLanes(next.maneuver,next?.intersections?.[0]?.lanes) : null;
+  const panel=trusted && next && match && junction &&
+    match.ahead<=previewDistance(next.maneuver,speed,choiceAhead!=="normal")
+    ? junctionView(next.maneuver,next.intersections?.[0],choiceAhead) : null;
+  const focus=panel && match && next ? next.maneuver as {location?:[number,number]} : null;
+  const point=focus?.location;
+  const junctionPoint=point && Number.isFinite(point[0]) && Number.isFinite(point[1]) &&
+    Math.abs(point[0])<=180 && Math.abs(point[1])<=90 && match
+    ? {latitude:point[1],longitude:point[0],meters:match.ahead} : undefined;
   const limit=useMemo(()=>!displaced && fix && route && speed!=null && match && match.gap<=15 && !retryDelay.current
     ? limitMph(fix,route.geometry.coordinates,route.legs[0]?.annotation?.maxspeed) : null,
     [fix,route,speed,match,message,displaced]);
   const distanceLabel = guided ? (guided.ahead < 160 ? Math.round(guided.ahead * 3.28084)+" ft" :
     (guided.ahead / 1609.344).toFixed(1)+" mi") : "";
   const instruction = guided && next ?
-    (next.maneuver.type!=="arrive" ? rampText(next.maneuver,second && guided.ahead<=966) :
+    (next.maneuver.type!=="arrive" ? (second && guided.ahead<=966 ? rampText(next.maneuver,true) : longFollow(next.maneuver,guided.ahead)) :
       guided.ahead>25 ? (pickup ? "Continue to pickup" : "Continue to destination") :
       pickup ? next.maneuver.instruction.replace(/your destination/i,"Your pickup") : next.maneuver.instruction) :
     phoneActive ? "Phone GPS · Shared view" : status || (!route ? "Checking route…" :
@@ -285,10 +293,12 @@ export default function DriverRoute({ actualPickup, address, rideId, pickup, lat
       {!!address && <Text numberOfLines={1} style={{fontSize:13,color:"#dbeafe"}}>{address}</Text>}
       {voiceError && <Text style={{color:"#fde68a"}}>Voice unavailable</Text>}
       {!!hazard && fix && <Text style={{color:"#fde68a",fontWeight:"700"}}>Reported on route · {hazard}</Text>}
+      {Platform.OS!=="web" && (panel || (preview && trusted)) &&
+        <LanePreview junction={panel} guide={preview} />}
     </View>
     <View>
     <VehicleTrackingMap actualPickup={pickup ? null : actualPickup} location={fix ?? shared} riderOnly={pickup && !fix}
-      navigation={Platform.OS==="web" ? undefined : {heading:fix ? heading : null, near, highway}}
+      navigation={Platform.OS==="web" ? undefined : {heading:fix ? heading : null, near, highway, junctionPoint}}
       height={mapHeight}
       line={line} target={end} pickup={pickup} rider={pickup && fix ? shared : null} />
     {Platform.OS!=="web" && speed!=null && <View pointerEvents="none" style={{position:"absolute",top:10,right:10,flexDirection:"row",gap:5}}>
@@ -301,11 +311,6 @@ export default function DriverRoute({ actualPickup, address, rideId, pickup, lat
         <Text allowFontScaling={false} style={{color:"white",fontWeight:"800",fontSize:22}}>{speed}</Text>
       </View>
     </View>}
-    {Platform.OS!=="web" && close && second && next && match &&
-      match.ahead<=previewDistance(next.maneuver,speed,true) &&
-      <LanePreview secondRight lanes={[]} side={1} label="Take the second right" mapHeight={mapHeight} large />}
-    {Platform.OS!=="web" && preview && match && <LanePreview {...preview}
-      mapHeight={mapHeight} large={match.ahead<=(junction ? 805 : 190)} />}
     </View>
     <View style={{ marginTop: 6, backgroundColor: "#eef2ff", borderRadius: 12, padding: 12, gap: 8 }}>
       <Text style={{ fontWeight: "700" }}>{pickup ? "Route to booked pickup" : "Route to destination"}</Text>
