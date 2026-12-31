@@ -282,3 +282,29 @@ export function longFollow(m:Maneuver,ahead:number) {
   return ahead>3218.688 && /^keep (left|right) to stay on /i.test(m.instruction)
     ? m.instruction.replace(/^keep (left|right) to stay on /i,"Continue on ") : m.instruction;
 }
+
+export function fullJunction(view:ReturnType<typeof junctionView>|null,
+    guide:ReturnType<typeof approachLanes>,close:boolean) {
+  return !!view && close && (!!guide || view.kind==="second" || !!view.arms);
+}
+
+type RefreshOption={duration:number; legs:{steps:{maneuver:Maneuver}[]}[]};
+// Compare only routes returned by this refresh. Never restore a route the
+// provider dropped, or let an old selection block off-route recovery.
+export function refreshChoice(upcoming:{maneuver:Maneuver}[], options:RefreshOption[],
+    pinned:boolean, reset:boolean, ahead:number) {
+  if (reset || !upcoming.length || !options.length) return 0;
+  const expected=upcoming.slice(0,3).map(cueKey);
+  const score=options.map(option=>{
+    const turns=option.legs[0]?.steps.filter(s=>s.maneuver.type!=="depart") ?? [];
+    let n=0;
+    while (n<expected.length && turns[n] && cueKey(turns[n])===expected[n]) n++;
+    return n;
+  });
+  const best=Math.max(...score);
+  if (!best) return 0;
+  const index=score.indexOf(best);
+  const gain=options[index].duration-options[0].duration;
+  if (pinned || ahead<=1000 || gain<120) return index;
+  return 0;
+}

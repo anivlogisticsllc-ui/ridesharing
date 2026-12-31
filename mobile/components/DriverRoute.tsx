@@ -6,8 +6,8 @@ import * as Speech from "expo-speech";
 import { Pressable, View, Platform, useWindowDimensions } from "react-native";
 import { Text } from "./DisplaySize";
 import VehicleTrackingMap from "./VehicleTrackingMap";
-import { LanePreview } from "./LanePreview";
-import { junctionView, longFollow, departure, isJunction, maneuverCue, earlierRights, rightChoice, rampText, previewDistance, speedColor, approachLanes, course, limitMph, mph, type Fix, type Crossing, type Limit } from "./navigation";
+import { FullJunction, LanePreview } from "./LanePreview";
+import { fullJunction, refreshChoice, cueKey, junctionView, longFollow, departure, isJunction, maneuverCue, earlierRights, rightChoice, rampText, previewDistance, speedColor, approachLanes, course, limitMph, mph, type Fix, type Crossing, type Limit } from "./navigation";
 import { progress, type Step } from "./routeProgress";
 
 type Point = { latitude: number; longitude: number };
@@ -54,6 +54,14 @@ export default function DriverRoute({ actualPickup, address, rideId, pickup, lat
     ? { latitude: lat, longitude: lng } : null, [lat, lng]);
   const [routes, setRoutes] = useState<Route[]>([]);
   const [choice, choose] = useState(0);
+  const pinned=useRef(false);
+  const [mapOnly,setMapOnly]=useState("");
+  const [routeNotice,setRouteNotice]=useState("");
+  useEffect(()=>{
+    if (!routeNotice) return;
+    const timer=setTimeout(()=>setRouteNotice(""),10000);
+    return ()=>clearTimeout(timer);
+  },[routeNotice]);
   const [expanded, expand] = useState(false);
   const [message, setMessage] = useState("");
   const [updated, setUpdated] = useState(0);
@@ -176,8 +184,15 @@ export default function DriverRoute({ actualPickup, address, rideId, pickup, lat
         if (!list.length) throw Error();
         if (request.current !== ctl) return;
         retryDelay.current = 0;
+        const upcoming=match && steps ? steps.slice(match.index+1,match.index+4) : [];
+        const index=refreshChoice(upcoming,list,pinned.current,forced || offRoute || displaced,
+          match?.ahead ?? Infinity);
+        const turn=list[index].legs[0]?.steps.find(s=>s.maneuver.type!=="depart");
+        const changed=turn && next && cueKey(turn)!==cueKey(next);
+        if (forced || offRoute || changed) pinned.current=false;
+        if (offRoute || changed) setRouteNotice(offRoute ? "Route recalculated" : "Route updated · New directions");
         setRoutes(list);
-        choose(0);
+        choose(index);
         setUpdated(Date.now());
         setMessage("");
       } catch {
@@ -192,7 +207,7 @@ export default function DriverRoute({ actualPickup, address, rideId, pickup, lat
         if (request.current === ctl) { request.current = null; setBusy(false); }
       }
     })();
-  }, [end, fix, match, retry, displaced]);
+  }, [end, fix, match, retry, displaced, steps, next]);
 
   const status = !end ? "Location unavailable. Confirm the address before driving."
     : !token?.startsWith("pk.") ? "Directions unavailable in this build. Use another navigation app."
@@ -247,6 +262,9 @@ export default function DriverRoute({ actualPickup, address, rideId, pickup, lat
   const panel=trusted && next && match && junction &&
     match.ahead<=previewDistance(next.maneuver,speed,choiceAhead!=="normal")
     ? junctionView(next.maneuver,next.intersections?.[0],choiceAhead) : null;
+  const panelKey=next ? cueKey(next) : "";
+  const canExpand=Platform.OS!=="web" && fullJunction(panel,preview,close);
+  const expandedJunction=canExpand && mapOnly!==panelKey;
   const focus=panel && match && next ? next.maneuver as {location?:[number,number]} : null;
   const point=focus?.location;
   const junctionPoint=point && Number.isFinite(point[0]) && Number.isFinite(point[1]) &&
@@ -293,14 +311,23 @@ export default function DriverRoute({ actualPickup, address, rideId, pickup, lat
       {!!address && <Text numberOfLines={1} style={{fontSize:13,color:"#dbeafe"}}>{address}</Text>}
       {voiceError && <Text style={{color:"#fde68a"}}>Voice unavailable</Text>}
       {!!hazard && fix && <Text style={{color:"#fde68a",fontWeight:"700"}}>Reported on route · {hazard}</Text>}
-      {Platform.OS!=="web" && (panel || (preview && trusted)) &&
+      {!!routeNotice && <Text style={{color:"#fde68a",fontWeight:"700"}}>{routeNotice}</Text>}
+      {Platform.OS!=="web" && !canExpand && (panel || (preview && trusted)) &&
         <LanePreview junction={panel} guide={preview} />}
     </View>
     <View>
+    <View pointerEvents={expandedJunction ? "none" : "auto"} accessibilityElementsHidden={expandedJunction} importantForAccessibility={expandedJunction ? "no-hide-descendants" : "auto"}>
     <VehicleTrackingMap actualPickup={pickup ? null : actualPickup} location={fix ?? shared} riderOnly={pickup && !fix}
       navigation={Platform.OS==="web" ? undefined : {heading:fix ? heading : null, near, highway, junctionPoint}}
       height={mapHeight}
       line={line} target={end} pickup={pickup} rider={pickup && fix ? shared : null} />
+    </View>
+    {expandedJunction && panel && <FullJunction junction={panel} guide={preview} height={mapHeight} />}
+    {canExpand && <Pressable accessibilityRole="button" onPress={()=>setMapOnly(expandedJunction ? panelKey : "")}
+      style={{position:"absolute",top:expandedJunction ? 10 : 68,left:10,minHeight:48,justifyContent:"center",paddingHorizontal:15,
+        borderRadius:12,backgroundColor:"white",borderWidth:1,borderColor:"#cbd5e1"}}>
+      <Text style={{color:"#1d4ed8",fontSize:15,fontWeight:"700"}}>{expandedJunction ? "Show map" : "Show lanes"}</Text>
+    </Pressable>}
     {Platform.OS!=="web" && speed!=null && <View pointerEvents="none" style={{position:"absolute",top:10,right:10,flexDirection:"row",gap:5}}>
       {limit!=null && <View style={{backgroundColor:"white",borderColor:"#111827",borderWidth:2,borderRadius:7,minWidth:52,padding:4,alignItems:"center"}}>
         <Text allowFontScaling={false} style={{color:"#111827",fontWeight:"800",fontSize:11}}>LIMIT</Text>
@@ -320,7 +347,7 @@ export default function DriverRoute({ actualPickup, address, rideId, pickup, lat
       {route && fix ? <>
         {routes.length > 1 ? <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
           {routes.map((r,i) => <Pressable key={i} accessibilityRole="button" accessibilityState={{selected:i===choice}}
-            disabled={busy} onPress={() => { choose(i); misses.current = 0; }} style={{ padding: 10, borderRadius: 12, backgroundColor: choice===i ? "#3730a3" : "white" }}>
+            disabled={busy} onPress={() => { pinned.current=true; choose(i); misses.current = 0; }} style={{ padding: 10, borderRadius: 12, backgroundColor: choice===i ? "#3730a3" : "white" }}>
             <Text style={{color: choice===i ? "white" : "#111827"}}>{i ? "Option "+(i+1) : "Fastest"} · {minutes(r)} min</Text>
           </Pressable>)}
         </View> : null}

@@ -56,3 +56,41 @@ export function LanePreview({junction,guide}:{
     </View>
   </View>;
 }
+
+// One tile per reported approach lane, in left-to-right order.
+// Branches and lanes remain separate so a ramp never implies a lane count.
+export function FullJunction({junction,guide,height}:{
+  junction:Junction; guide:ReturnType<typeof approachLanes>; height:number;
+}) {
+  const paths=pathsFor(junction);
+  const small=height<360;
+  const hint=junction.hint || (guide ? "" : junction.title);
+  return <View pointerEvents="none" accessible
+    accessibilityLabel={[junction.title,hint,guide?.label].filter(Boolean).join(". ")}
+    style={{position:"absolute",top:0,bottom:0,left:0,right:0,backgroundColor:"#0b1c34",
+      paddingTop:70,paddingBottom:small ? 6 : 18,paddingHorizontal:14,gap:small ? 3 : 10}}>
+    <Text numberOfLines={1} adjustsFontSizeToFit style={{textAlign:"center",color:green,
+      fontWeight:"800",fontSize:small ? 19 : 27}}>{junction.title}</Text>
+    {!!hint && hint!==junction.title && <Text numberOfLines={1} adjustsFontSizeToFit
+      style={{textAlign:"center",fontWeight:"700",color:"white",fontSize:small ? 15 : 21}}>{hint}</Text>}
+    {paths.length>0 && <View style={{flex:1,minHeight:0}}>
+      <Svg width="100%" height="100%" viewBox="-2 -2 116 90" preserveAspectRatio="xMidYMid meet">
+        {paths.map((p,i)=><Path key={i} d={p.d} fill={p.fill ? green : "none"}
+          stroke={p.fill ? "none" : p.selected ? green : gray} strokeWidth={p.selected ? 10 : 7} />)}
+      </Svg>
+    </View>}
+    {guide && <>
+      <Text numberOfLines={1} adjustsFontSizeToFit style={{fontWeight:"700",textAlign:"center",
+        color:"white",fontSize:small ? 16 : 22}}>{guide.label}</Text>
+      <View style={{flexDirection:"row",gap:4,...(paths.length ?
+        {height:small ? 52 : Math.min(150,Math.round(height*0.24))} : {flex:1})}}>
+        {guide.lanes.map((lane,i)=><View key={i} style={{flex:1,borderRadius:9,
+          backgroundColor:lane.selected ? green : "#263b56",alignItems:"center",justifyContent:"center"}}>
+          <Text allowFontScaling={false} adjustsFontSizeToFit numberOfLines={1}
+            style={{fontSize:small || guide.lanes.length>6 ? 28 : 42,fontWeight:"800",
+              color:lane.selected ? "#09263a" : "#a6b7cb"}}>{lane.arrow}</Text>
+        </View>)}
+      </View>
+    </>}
+  </View>;
+}
