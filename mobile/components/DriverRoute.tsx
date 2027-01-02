@@ -7,7 +7,7 @@ import { Pressable, View, Platform, useWindowDimensions } from "react-native";
 import { Text } from "./DisplaySize";
 import VehicleTrackingMap from "./VehicleTrackingMap";
 import { FullJunction, LanePreview } from "./LanePreview";
-import { fullJunction, refreshChoice, cueKey, junctionView, longFollow, departure, isJunction, maneuverCue, earlierRights, rightChoice, rampText, previewDistance, speedColor, approachLanes, course, limitMph, mph, type Fix, type Crossing, type Limit } from "./navigation";
+import { interchangeTrace, fullJunction, refreshChoice, cueKey, junctionView, longFollow, departure, isJunction, maneuverCue, earlierRights, rightChoice, rampText, previewDistance, speedColor, approachLanes, course, limitMph, mph, type Fix, type Crossing, type Limit } from "./navigation";
 import { progress, type Step } from "./routeProgress";
 
 type Point = { latitude: number; longitude: number };
@@ -55,7 +55,7 @@ export default function DriverRoute({ actualPickup, address, rideId, pickup, lat
   const [routes, setRoutes] = useState<Route[]>([]);
   const [choice, choose] = useState(0);
   const pinned=useRef(false);
-  const [mapOnly,setMapOnly]=useState("");
+  const [laneKey,setLaneKey]=useState("");
   const [routeNotice,setRouteNotice]=useState("");
   useEffect(()=>{
     if (!routeNotice) return;
@@ -264,7 +264,10 @@ export default function DriverRoute({ actualPickup, address, rideId, pickup, lat
     ? junctionView(next.maneuver,next.intersections?.[0],choiceAhead) : null;
   const panelKey=next ? cueKey(next) : "";
   const canExpand=Platform.OS!=="web" && fullJunction(panel,preview,close);
-  const expandedJunction=canExpand && mapOnly!==panelKey;
+  const expandedJunction=canExpand && laneKey===panelKey;
+  const trace=useMemo(()=>Platform.OS!=="web" && trusted && close && approach && fix && match
+    ? interchangeTrace(approach,next ?? undefined,match.ahead,!!panel,fix) : null,
+    [trusted,close,approach,next,match,!!panel,fix]);
   const focus=panel && match && next ? next.maneuver as {location?:[number,number]} : null;
   const point=focus?.location;
   const junctionPoint=point && Number.isFinite(point[0]) && Number.isFinite(point[1]) &&
@@ -312,18 +315,18 @@ export default function DriverRoute({ actualPickup, address, rideId, pickup, lat
       {voiceError && <Text style={{color:"#fde68a"}}>Voice unavailable</Text>}
       {!!hazard && fix && <Text style={{color:"#fde68a",fontWeight:"700"}}>Reported on route · {hazard}</Text>}
       {!!routeNotice && <Text style={{color:"#fde68a",fontWeight:"700"}}>{routeNotice}</Text>}
-      {Platform.OS!=="web" && !canExpand && (panel || (preview && trusted)) &&
+      {Platform.OS!=="web" && !expandedJunction && (panel || (preview && trusted)) &&
         <LanePreview junction={panel} guide={preview} />}
     </View>
     <View>
     <View pointerEvents={expandedJunction ? "none" : "auto"} accessibilityElementsHidden={expandedJunction} importantForAccessibility={expandedJunction ? "no-hide-descendants" : "auto"}>
     <VehicleTrackingMap actualPickup={pickup ? null : actualPickup} location={fix ?? shared} riderOnly={pickup && !fix}
-      navigation={Platform.OS==="web" ? undefined : {heading:fix ? heading : null, near, highway, junctionPoint}}
+      navigation={Platform.OS==="web" ? undefined : {heading:fix ? heading : null, near, highway, junctionPoint, trace}}
       height={mapHeight}
       line={line} target={end} pickup={pickup} rider={pickup && fix ? shared : null} />
     </View>
     {expandedJunction && panel && <FullJunction junction={panel} guide={preview} height={mapHeight} />}
-    {canExpand && <Pressable accessibilityRole="button" onPress={()=>setMapOnly(expandedJunction ? panelKey : "")}
+    {canExpand && <Pressable accessibilityRole="button" onPress={()=>setLaneKey(expandedJunction ? "" : panelKey)}
       style={{position:"absolute",top:expandedJunction ? 10 : 68,left:10,minHeight:48,justifyContent:"center",paddingHorizontal:15,
         borderRadius:12,backgroundColor:"white",borderWidth:1,borderColor:"#cbd5e1"}}>
       <Text style={{color:"#1d4ed8",fontSize:15,fontWeight:"700"}}>{expandedJunction ? "Show map" : "Show lanes"}</Text>

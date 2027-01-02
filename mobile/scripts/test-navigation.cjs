@@ -183,3 +183,42 @@ assert.equal(api.refreshChoice(currentTurns,faster,false,false,8000),0);
 assert.equal(api.refreshChoice(currentTurns,[plan(800,west)],true,false,500),0);
 assert.equal(api.refreshChoice(currentTurns,[plan(800,east,city),plan(850,east,i5)],false,false,8000),1);
 console.log("PASS exit stability, manual choice, significant savings, dropped route and rerouting");
+
+// Synthetic loop ramp crosses back over the approach, with a long
+// straight after it. No screen-space shortcuts across the loop.
+{
+  const xy=(x,y)=>[x/111320,y/111320];
+  const at=(x,y)=>({longitude:x/111320,latitude:y/111320});
+  const step=(m,...coordinates)=>({maneuver:m,geometry:{coordinates}});
+  const before=step(city,xy(0,-800),xy(0,0));
+  const loop=step(entrance,xy(0,0),xy(0,50),xy(50,100),xy(130,100),
+    xy(160,70),xy(160,20),xy(130,-10),xy(0,-10),xy(-20000,-10));
+  const here=at(0,-200);
+  const trace=api.interchangeTrace(before,loop,200,true,here);
+  assert.ok(trace.path.some(p=>p.longitude===xy(160,70)[0]));
+  assert.ok(trace.path.at(-1).longitude<0);
+  assert.ok(trace.path.at(-1).longitude>-0.003);
+  for (const heading of [0,90,180,270]) {
+    const {camera,arrow}=api.interchangeCamera(trace,here,heading,390,550);
+    assert.equal(arrow.length,3);
+    assert.equal(camera.heading,heading);
+    assert.ok(arrow[1].longitude>arrow[0].longitude);
+    assert.ok(arrow[1].latitude>arrow[2].latitude);
+    const s=Math.sin(heading*Math.PI/180),c=Math.cos(heading*Math.PI/180);
+    for(const p of [here,...trace.path]){
+      const x=(p.longitude-camera.center.longitude)*111320;
+      const y=(p.latitude-camera.center.latitude)*111320;
+      assert.ok(Math.abs(x*c-y*s)<camera.altitude/2.5*390/550);
+      assert.ok(Math.abs(x*s+y*c)<camera.altitude/2.5);
+    }
+  }
+  assert.equal(api.interchangeTrace(before,undefined,200,true,here),null);
+  assert.equal(api.interchangeTrace(before,loop,200,true,at(150,-200)),null);
+  assert.equal(api.interchangeTrace(before,step(exit,xy(100,0),xy(50,5)),200,true,here),null);
+  assert.equal(api.interchangeTrace(before,loop,200,false,here),null);
+  const ramp=step(entrance,xy(0,0),xy(0,20000));
+  const on=api.interchangeTrace(ramp,undefined,19900,false,at(0,100));
+  assert.ok(Math.abs(on.path.at(-1).latitude*111320-700)<0.01);
+  assert.equal(api.interchangeTrace(ramp,undefined,19400,false,at(0,600)),null);
+  console.log("PASS loop ramp, arrow direction, camera framing, ramp handoff and disconnected geometry");
+}

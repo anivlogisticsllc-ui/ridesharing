@@ -308,3 +308,111 @@ export function refreshChoice(upcoming:{maneuver:Maneuver}[], options:RefreshOpt
   if (pinned || ahead<=1000 || gain<120) return index;
   return 0;
 }
+
+// Camera-only geometry. Keep the selected road's bends, even when the ramp
+// loops back across the approach. Never join unrelated or missing segments.
+type MapCoord={latitude:number;longitude:number};
+type MapStep=Approach & {maneuver:Maneuver};
+export function interchangeTrace(current:MapStep, next:MapStep|undefined, ahead:number,
+    approaching:boolean, position:MapCoord) {
+  const points=current.geometry?.coordinates;
+  if (!Array.isArray(points) || points.length<2 || !Number.isFinite(ahead) || ahead<0 ||
+      (!approaching && !isJunction(current.maneuver))) return null;
+  const sx=111320*Math.cos(position.latitude*rad);
+  const valid=(p:XY)=>p && Number.isFinite(p[0]) && Math.abs(p[0])<=180 &&
+    Number.isFinite(p[1]) && Math.abs(p[1])<=90;
+  const distance=(a:XY,b:XY)=>Math.hypot((a[0]-b[0])*sx,(a[1]-b[1])*111320);
+  const mix=(a:XY,b:XY,t:number):XY=>[a[0]+t*(b[0]-a[0]),a[1]+t*(b[1]-a[1])];
+  const end=points[points.length-1];
+  if (!valid(end)) return null;
+  let left=ahead;
+  const tail:XY[]=[end];
+  for(let i=points.length-2;i>=0;i--){
+    const a=points[i+1],b=points[i];
+    if (!valid(b)) return null;
+    const d=distance(a,b);
+    if (d<0.01) continue;
+    if (left<=d) {
+      tail.push(mix(a,b,left/d));
+      left=0;
+      break;
+    }
+    tail.push(b);
+    left-=d;
+  }
+  tail.reverse();
+  if (left>2 || distance(tail[0],[position.longitude,position.latitude])>24) return null;
+  let extra=0;
+  if (approaching) {
+    const out=next?.geometry?.coordinates;
+    if (!out?.length || !valid(out[0]) || distance(end,out[0])>3) return null;
+    for(let i=1;i<out.length;i++){
+      const a=out[i-1],b=out[i];
+      if (!valid(b)) return null;
+      const d=distance(a,b);
+      if (d<0.01) continue;
+      const take=Math.min(d,600-extra);
+      tail.push(mix(a,b,take/d));
+      extra+=take;
+      if (extra>=600) break;
+    }
+    if (extra<10) return null;
+  } else {
+    // Stay in interchange view briefly after entering the ramp, even if
+    // the next instruction is many miles away.
+    let traveled=-ahead;
+    for(let i=1;i<points.length;i++){
+      if (!valid(points[i-1]) || !valid(points[i])) return null;
+      traveled+=distance(points[i-1],points[i]);
+      if (traveled>500) return null;
+    }
+    if (ahead<30) return null;
+  }
+  const path:MapCoord[]=[];
+  let length=0;
+  for(let i=0;i<tail.length;i++){
+    let p=tail[i];
+    if (i>0) {
+      const d=distance(tail[i-1],p);
+      if (length+d>600 && !approaching) {
+        p=mix(tail[i-1],p,(600-length)/d);
+        length=600;
+      } else length+=d;
+    }
+    path.push({longitude:p[0],latitude:p[1]});
+    if (!approaching && length>=600) break;
+  }
+  return {path,arrowAt:approaching ? ahead+Math.min(70,extra*0.65) : Math.min(100,length*0.7)};
+}
+
+export function interchangeCamera(trace:NonNullable<ReturnType<typeof interchangeTrace>>,
+    vehicle:MapCoord,heading:number,width:number,height:number) {
+  const c=Math.cos(heading*rad),s=Math.sin(heading*rad);
+  const sx=111320*Math.max(0.1,Math.cos(vehicle.latitude*rad));
+  const toPoint=(x:number,y:number)=>({latitude:vehicle.latitude+y/111320,longitude:vehicle.longitude+x/sx});
+  let l=0,r=0,t=0,b=0,remain=trace.arrowAt;
+  let arrow:number[]|null=null;
+  let prevX=0,prevY=0;
+  trace.path.forEach((p,i)=>{
+    const x=(p.longitude-vehicle.longitude)*sx, y=(p.latitude-vehicle.latitude)*111320;
+    const right=x*c-y*s,forward=x*s+y*c;
+    l=Math.min(l,right); r=Math.max(r,right); b=Math.min(b,forward); t=Math.max(t,forward);
+    const dx=x-prevX,dy=y-prevY,d=Math.hypot(dx,dy);
+    if (i && d>0 && remain>=0) {
+      if (remain<=d) arrow=[prevX+dx*remain/d,prevY+dy*remain/d,dx/d,dy/d];
+      remain-=d;
+    }
+    prevX=x; prevY=y;
+  });
+  const w=Math.max(240,width), h=Math.max(200,height);
+  const span=Math.max(320,(t-b+110)*1.55,(r-l+110)*h/w*1.42);
+  const across=(l+r)/2,along=(t+b)/2+span*0.055;
+  const camera={center:toPoint(across*c+along*s,along*c-across*s),heading,pitch:24,
+    altitude:span*1.25,zoom:Math.log2(156543.03*sx/111320*h/span)};
+  const chevron=(a:number[])=>{
+    const [x,y,u,v]=a,size=span*13/h;
+    return [toPoint(x-size*(u+0.64*v),y-size*(v-0.64*u)),toPoint(x,y),
+      toPoint(x-size*(u-0.64*v),y-size*(v+0.64*u))];
+  };
+  return {camera,arrow:arrow ? chevron(arrow) : []};
+}

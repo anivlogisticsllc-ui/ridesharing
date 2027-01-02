@@ -1,11 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useMemo, useEffect, useRef, useState } from "react";
+import { interchangeCamera } from "./navigation";
 import { AppState, Pressable, StyleSheet, View } from "react-native";
 import { Text } from "./DisplaySize";
 import MapView, { Marker, Polyline } from "react-native-maps";
 
 type MapPoint = { latitude: number; longitude: number };
 type Props = {
-  navigation?: { heading: number | null; near: boolean; highway: boolean; junctionPoint?: {latitude:number; longitude:number; meters:number} };
+  navigation?: { heading: number | null; near: boolean; highway: boolean; trace?: {path:MapPoint[];arrowAt:number}|null; junctionPoint?: {latitude:number; longitude:number; meters:number} };
   line?: MapPoint[];
   actualPickup?: MapPoint | null;
   target?: MapPoint | null;
@@ -33,6 +34,11 @@ export default function VehicleTrackingMap({ actualPickup, location, height = 28
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const driving = !!navigation;
   const {heading, near, highway, junctionPoint} = navigation ?? {};
+  const [mapWidth,setMapWidth]=useState(360);
+  const trace=navigation?.trace;
+  const frame=useMemo(()=>trace && location && !paused
+    ? interchangeCamera(trace,location,heading ?? 0,mapWidth,height) : null,
+    [trace,location,paused,heading,mapWidth,height]);
   const rampDistance=junctionPoint?.meters;
   const latitude = location?.latitude;
   const longitude = location?.longitude;
@@ -67,6 +73,10 @@ export default function VehicleTrackingMap({ actualPickup, location, height = 28
       map.current?.setCamera({center:{latitude,longitude}, ...(revision && target ? {altitude:460,zoom:17} : {})});
       return;
     }
+    if (frame) {
+      map.current?.setCamera(frame.camera);
+      return;
+    }
     const angle=(heading ?? 0)*Math.PI/180;
     // Retain context past the decision instead of zooming in on the vehicle.
     const span=rampDistance==null ? 0 : Math.max(400,2.3*rampDistance+230);
@@ -77,25 +87,30 @@ export default function VehicleTrackingMap({ actualPickup, location, height = 28
     };
     map.current?.setCamera({center:centerPoint,heading:heading ?? 0,pitch:0,
       altitude:span ? span*1.35 : near ? 330 : highway ? 1150 : 580, zoom:span ? 17-Math.log2(span/400) : near ? 17.5 : highway ? 15.5 : 16.5});
-  },[ready,valid,latitude,longitude,driving,heading,near,highway,rampDistance,paused,revision,height,!!target]);
+  },[ready,valid,latitude,longitude,driving,heading,near,highway,rampDistance,frame,paused,revision,height,!!target]);
 
   if (!valid || !location) {
     return <View style={[styles.waiting, { height }]}>
       <Text style={styles.message}>Waiting for a GPS position…</Text>
     </View>;
   }
-  return <View style={[styles.container, { height }]}>
-    <MapView ref={map} style={StyleSheet.absoluteFill}
+  return <View onLayout={e=>setMapWidth(e.nativeEvent.layout.width)} style={[styles.container, { height }]}>
+    <MapView
+      userInterfaceStyle={driving ? "dark" : undefined} ref={map} style={StyleSheet.absoluteFill}
       initialRegion={{ ...location, latitudeDelta: 0.0036, longitudeDelta: 0.0036 }}
       onPanDrag={explore} rotateEnabled={!driving}
       onMapReady={() => setReady(true)} showsUserLocation={false} showsCompass>
-      {junctionPoint && !paused && rampDistance!=null && rampDistance>55 &&
+      {!frame && junctionPoint && !paused && rampDistance!=null && rampDistance>55 &&
         <Marker coordinate={{latitude:junctionPoint.latitude,longitude:junctionPoint.longitude}}
           anchor={{x:0.5,y:0.5}} title="Upcoming junction">
           <View collapsable={false} style={{width:19,height:19,borderRadius:10,
             borderWidth:4,borderColor:"white",backgroundColor:"#4f46e5"}} />
         </Marker>}
-      {line && line.length > 1 ? <Polyline coordinates={line} strokeColor="#4f46e5" strokeWidth={5} /> : null}
+      {line && line.length > 1 ? <Polyline coordinates={line} strokeColor={frame ? "#46758e" : driving ? "#60adff" : "#4f46e5"} strokeWidth={5} /> : null}
+      {frame && trace && <Polyline coordinates={trace.path} strokeColor="#05364c" strokeWidth={13} zIndex={2} />}
+      {frame && trace && <Polyline coordinates={trace.path} strokeColor="#20e5f4" strokeWidth={8} zIndex={3} />}
+      {frame && frame.arrow.length===3 && <Polyline coordinates={frame.arrow} strokeColor="#043245" strokeWidth={9} zIndex={4} />}
+      {frame && frame.arrow.length===3 && <Polyline coordinates={frame.arrow} strokeColor="#ffffff" strokeWidth={5} zIndex={5} />}
       {actualPickup && !pickup ? <Marker coordinate={{latitude:actualPickup.latitude,longitude:actualPickup.longitude}}
         title="Actual pickup" description="Vehicle location at meter start" pinColor="#7c3aed" /> : null}
       {target ? <Marker coordinate={target} title={pickup ? "Pickup" : "Destination"} pinColor={pickup ? "#059669" : "#dc2626"} /> : null}

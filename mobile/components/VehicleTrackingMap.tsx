@@ -4,7 +4,7 @@ import { Text } from "./DisplaySize";
 
 type MapPoint = { latitude: number; longitude: number };
 type Props = {
-  navigation?: { heading: number | null; near: boolean; highway: boolean; junctionPoint?: {latitude:number; longitude:number; meters:number} };
+  navigation?: { heading: number | null; near: boolean; highway: boolean; trace?: {path:MapPoint[];arrowAt:number}|null; junctionPoint?: {latitude:number; longitude:number; meters:number} };
   line?: MapPoint[];
   actualPickup?: MapPoint | null;
   target?: MapPoint | null;
